@@ -306,6 +306,11 @@ export async function registerUser(params: {
     });
     if (error) return { error: error.message };
     if (!data.user) return { error: "Could not create account." };
+    if (Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+      return {
+        error: "An account with this email already exists. Please sign in or reset your password.",
+      };
+    }
 
     const requiresEmailConfirmation = !data.session;
     const profile = data.session ? await getCurrentUser() : null;
