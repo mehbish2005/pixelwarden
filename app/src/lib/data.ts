@@ -287,10 +287,16 @@ export async function registerUser(params: {
   if (isSupabaseServerConfigured()) {
     const supabase = await createSupabaseServerClient();
     if (!supabase) return { error: "Authentication service unavailable." };
+    const appUrl = (
+      process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000"
+    )
+      .trim()
+      .replace(/\/+$/, "");
     const { data, error } = await supabase.auth.signUp({
       email,
       password: params.password,
       options: {
+        emailRedirectTo: `${appUrl}/auth/callback?next=/dashboard`,
         data: {
           full_name: params.fullName?.trim() || null,
           company_name: params.companyName?.trim() || null,
