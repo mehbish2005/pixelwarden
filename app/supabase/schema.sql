@@ -273,3 +273,15 @@ create policy "Partners view own referrals"
   using (
     partner_code = (select partner_code from public.profiles where id = auth.uid())
   );
+
+-- =============================================================================
+-- EXPLICIT ROLE PRIVILEGES (Required on Supabase 2026 Hardened Postgres)
+-- =============================================================================
+grant usage on schema public to anon, authenticated, service_role;
+revoke all on all tables in schema public from anon;
+grant all on all tables in schema public to service_role;
+grant all on all sequences in schema public to service_role;
+grant all on all routines in schema public to service_role;
+grant select, update on public.profiles to authenticated;
+grant select, insert, update, delete on public.stores to authenticated;
+grant select on public.scans, public.billing_checkouts, public.support_tickets, public.partner_referrals to authenticated;
