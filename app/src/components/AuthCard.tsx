@@ -56,7 +56,9 @@ export function AuthCard({ mode }: AuthCardProps) {
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [localResetLink, setLocalResetLink] = useState<string | null>(null);
-  const googleOAuthEnabled = isSupabaseConfigured();
+  const googleOAuthEnabled =
+    isSupabaseConfigured() &&
+    process.env.NEXT_PUBLIC_GOOGLE_OAUTH_ENABLED === "true";
 
   const preservedQuery = (() => {
     const qs = new URLSearchParams();
