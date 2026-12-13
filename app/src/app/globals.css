@@ -1,0 +1,119 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-display: var(--font-space-grotesk), system-ui, -apple-system, sans-serif;
+  --font-sans: var(--font-inter), system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+:root {
+  color-scheme: light dark;
+}
+
+html {
+  scroll-behavior: smooth;
+  background-color: #0a0a0a;
+  color: #0a0a0a;
+}
+
+body {
+  background-color: #ffffff;
+  color: #0a0a0a;
+  font-family: var(--font-inter), system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+.font-display {
+  font-family: var(--font-space-grotesk), system-ui, sans-serif;
+}
+
+::selection {
+  background-color: #0a0a0a;
+  color: #ffffff;
+}
+
+/* ============================================================================
+ * Minimal Fun Wordmark Font Animation (PixelWarden▪)
+ * - Types out the wordmark character-by-character via crisp step clip
+ * - Vertical caret glides across and snaps cleanly into a Signal Emerald
+ *   rounded pixel block right after the final "n"
+ * - Replays on mount / route change, every 10 seconds, and on hover
+ * ============================================================================ */
+
+@keyframes pw-wordmark-reveal {
+  0% {
+    clip-path: inset(0 100% 0 0);
+  }
+  100% {
+    clip-path: inset(0 0% 0 0);
+  }
+}
+
+@keyframes pw-caret-to-pixel {
+  0% {
+    left: 0%;
+    height: 1.05em;
+    width: 2.5px;
+    bottom: 0.08em;
+    border-radius: 2px;
+  }
+  72% {
+    left: 100%;
+    height: 1.05em;
+    width: 2.5px;
+    bottom: 0.08em;
+    border-radius: 2px;
+  }
+  84% {
+    left: calc(100% + 4px);
+    height: 0.34em;
+    width: 0.34em;
+    bottom: 0.34em;
+    border-radius: 3px;
+  }
+  93% {
+    left: calc(100% + 4px);
+    height: 0.27em;
+    width: 0.27em;
+    bottom: 0.14em;
+    border-radius: 2.5px;
+  }
+  100% {
+    left: calc(100% + 4px);
+    height: 0.28em;
+    width: 0.28em;
+    bottom: 0.16em;
+    border-radius: 2.5px;
+  }
+}
+
+.pw-wordmark-text {
+  display: inline-block;
+  clip-path: inset(0 0 0 0);
+}
+
+.pw-wordmark-animated .pw-wordmark-text {
+  animation: pw-wordmark-reveal 0.85s steps(11, end) 0.06s both;
+}
+
+.pw-wordmark-pixel {
+  position: absolute;
+  left: calc(100% + 4px);
+  bottom: 0.16em;
+  width: 0.28em;
+  height: 0.28em;
+  border-radius: 2.5px;
+}
+
+.pw-wordmark-animated .pw-wordmark-pixel {
+  animation: pw-caret-to-pixel 1.18s cubic-bezier(0.22, 1, 0.36, 1) 0.06s both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pw-wordmark-animated .pw-wordmark-text,
+  .pw-wordmark-animated .pw-wordmark-pixel {
+    animation: none;
+  }
+}

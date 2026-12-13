@@ -1,0 +1,45 @@
+services:
+  - type: web
+    name: pixelwarden
+    runtime: node
+    plan: free
+    region: oregon
+    rootDir: app
+    buildCommand: npm ci && npm run build
+    startCommand: npm run start
+    healthCheckPath: /
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "22.14.0"
+      - key: NEXT_PUBLIC_APP_URL
+        sync: false
+      - key: NEXT_PUBLIC_SUPABASE_URL
+        sync: false
+      - key: NEXT_PUBLIC_SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false
+      - key: MAIL_SENDER_EMAIL
+        value: founder.pixelwarden@gmail.com
+      - key: MAIL_SENDER_NAME
+        value: PixelWarden
+      - key: FOUNDER_ALERT_EMAIL
+        value: founder.pixelwarden@gmail.com
+      - key: GITHUB_REPO
+        value: mehbish2005/pixelwarden
+      - key: GITHUB_ACTIONS_TOKEN
+        sync: false
+      - key: SCANNER_WEBHOOK_SECRET
+        sync: false
+      - key: NEXT_PUBLIC_RAZORPAY_STARTER_LINK
+        sync: false
+      - key: NEXT_PUBLIC_RAZORPAY_AGENCY_LINK
+        sync: false
+      - key: NEXT_PUBLIC_RAZORPAY_SCALE_LINK
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false

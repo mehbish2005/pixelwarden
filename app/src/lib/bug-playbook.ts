@@ -1,0 +1,406 @@
+import type { TelemetryBug, ScanRecord } from "./types";
+
+export interface BugPlaybookGuide {
+  code: string;
+  slug: string;
+  title: string;
+  severity: "critical" | "warning";
+  category: "Meta Pixel" | "GA4" | "DataLayer" | "Consent Mode";
+  shortImpact: string;
+  whyItCostsMoney: string;
+  fixSteps: string[];
+  codeSnippet: string;
+}
+
+export const BUG_PLAYBOOK: BugPlaybookGuide[] = [
+  {
+    code: "META_DUPLICATE_ADDTOCART",
+    slug: "meta-duplicate-add-to-cart",
+    title: "Duplicate Meta Pixel AddToCart Events (Un-deduplicated)",
+    severity: "critical",
+    category: "Meta Pixel",
+    shortImpact:
+      "Every cart click reports 2x AddToCart signals to Meta Ads Manager without matching event_id deduplication, distorting ROAS and mis-training Advantage+ bidding.",
+    whyItCostsMoney:
+      "When both the native Shopify Facebook & Instagram channel and a legacy theme snippet (or GTM tag) fire AddToCart with different event_ids, Meta double-counts upper-funnel intent and allocates spend toward low-converting impressions.",
+    fixSteps: [
+      "Open Shopify Admin > Settings > Customer events and audit all active Meta / Facebook App and Custom Pixels.",
+      "Search your active theme (theme.liquid and cart drawer snippets) for hardcoded fbq('track', 'AddToCart') calls left over from older installs.",
+      "If using Google Tag Manager alongside the Shopify Meta channel, remove the browser AddToCart tag or pass identical event_id values for CAPI deduplication.",
+      "Re-run a PixelWarden live audit to verify exactly 1 AddToCart network request fires per cart mutation.",
+    ],
+    codeSnippet: `// Deduplicated Meta Pixel call when paired with CAPI
+fbq('track', 'AddToCart', {
+  content_ids: [variantId],
+  content_type: 'product',
+  value: 48.00,
+  currency: 'USD'
+}, {
+  eventID: window.__pwEventId // Must match server CAPI event_id
+});`,
+  },
+  {
+    code: "META_DUPLICATE_PAGEVIEW",
+    slug: "meta-duplicate-pageview",
+    title: "Duplicate Meta Pixel PageView on Single Page Load",
+    severity: "critical",
+    category: "Meta Pixel",
+    shortImpact:
+      "Meta Pixel fires multiple PageView hits on the same URL without deduplication, inflating retargeting audience sizes and lowering Event Match Quality.",
+    whyItCostsMoney:
+      "Inflated PageView counts artificially suppress landing-page conversion rates inside Ads Manager and inject noisy duplicate hits into Custom Audiences.",
+    fixSteps: [
+      "Inspect Network requests filtered by facebook.com/tr and verify whether two different Pixel IDs or two initializations of the same ID exist.",
+      "Remove any hardcoded Meta base snippet inside layout/theme.liquid if Shopify's official Facebook & Instagram sales channel is connected.",
+      "In GTM, ensure the Meta base tag fires once per page on Initialization, not on both All Pages and History Change.",
+    ],
+    codeSnippet: `// Ensure only ONE Meta Pixel owner initializes PageView
+// Remove duplicate theme.liquid fbq('init', 'PIXEL_ID') if using Shopify Customer Events`,
+  },
+  {
+    code: "META_DUPLICATE_VIEWCONTENT",
+    slug: "meta-duplicate-viewcontent",
+    title: "Duplicate Meta Pixel ViewContent on Product Pages",
+    severity: "critical",
+    category: "Meta Pixel",
+    shortImpact:
+      "Product pages send duplicate ViewContent events on load, corrupting Dynamic Product Ads (DPA) catalog engagement signals.",
+    whyItCostsMoney:
+      "Catalog retargeting campaigns optimize around ViewContent-to-Purchase ratios. Double-firing ViewContent makes high-performing SKUs look half as efficient.",
+    fixSteps: [
+      "Check Shopify Customer Events alongside third-party pixel apps (Elevar, Stape, Omega, Trackify) to ensure only one fires ViewContent.",
+      "Audit variant-change event listeners so initial page load does not trigger both an initial ViewContent and a variant-select ViewContent.",
+    ],
+    codeSnippet: `// Shopify Web Pixel (Customer Events) single-source subscription
+analytics.subscribe("product_viewed", (event) => {
+  fbq("track", "ViewContent", {
+    content_ids: [event.data.productVariant.id],
+    value: event.data.productVariant.price.amount,
+    currency: event.data.productVariant.price.currencyCode,
+  }, { eventID: event.id });
+});`,
+  },
+  {
+    code: "DATALAYER_ADD_TO_CART_DROPPED",
+    slug: "datalayer-add-to-cart-dropped",
+    title: "DataLayer add_to_cart Pushed, Zero GA4 Network Hit Fired",
+    severity: "critical",
+    category: "DataLayer",
+    shortImpact:
+      "The storefront pushes an add_to_cart event into window.dataLayer, but GTM fails to dispatch the corresponding GA4 collect request.",
+    whyItCostsMoney:
+      "GA4 funnel exploration and Google Ads remarketing audiences silently drop to zero cart events after a theme update, CMP change, or GTM trigger mismatch—leaving media buyers flying blind.",
+    fixSteps: [
+      "Verify the exact event string in window.dataLayer (e.g. add_to_cart vs addToCart) matches your GTM Custom Event trigger character-for-character.",
+      "Check the GA4 Event tag's Consent Settings inside GTM: ensure analytics_storage is granted after clicking Accept on your cookie banner.",
+      "Confirm the GA4 Configuration / Google Tag initializes before the add_to_cart Custom Event fires.",
+    ],
+    codeSnippet: `// Verified GA4 ecommerce push format
+window.dataLayer = window.dataLayer || [];
+window.dataLayer.push({ ecommerce: null });
+window.dataLayer.push({
+  event: "add_to_cart",
+  ecommerce: {
+    currency: "USD",
+    value: 34.00,
+    items: [{ item_id: "SKU-104", item_name: "Starter Kit", price: 34.00, quantity: 1 }]
+  }
+});`,
+  },
+  {
+    code: "GA4_DUPLICATE_PAGEVIEW",
+    slug: "ga4-duplicate-pageview",
+    title: "Duplicate GA4 page_view Events on Product Pages",
+    severity: "critical",
+    category: "GA4",
+    shortImpact:
+      "GA4 records two page_view hits for the same product URL on a single load, artificially slashing reported ecommerce conversion rate and bounce rate.",
+    whyItCostsMoney:
+      "CRO and paid-media teams rely on PDP session conversion rate to decide which landing pages scale. Duplicate page_views cut apparent conversion rate in half.",
+    fixSteps: [
+      "Check whether GA4 is installed in BOTH Shopify's Google & YouTube app AND Google Tag Manager.",
+      "If using GTM, disable 'Page changes based on browser history events' under Enhanced Measurement if your theme mutates ?variant= query strings on load.",
+      "Remove legacy hardcoded gtag('config', 'G-XXXX') scripts from theme.liquid.",
+    ],
+    codeSnippet: `// In GTM Google Tag config settings, prevent duplicate manual page_view firing
+// Parameter: send_page_view = true (ONLY on primary Google Tag, remove duplicate GA4 page_view tag)`,
+  },
+  {
+    code: "GA4_ADD_TO_CART_NOT_FIRING",
+    slug: "ga4-add-to-cart-not-firing",
+    title: "Verified Cart Mutation With Zero GA4 add_to_cart Event",
+    severity: "critical",
+    category: "GA4",
+    shortImpact:
+      "Clicking Add to Cart successfully calls Shopify /cart/add.js, but zero GA4 add_to_cart telemetry is sent to Google Analytics.",
+    whyItCostsMoney:
+      "Missing cart telemetry breaks GA4 checkout funnel attribution and starves Google Ads Performance Max audiences of high-intent shoppers.",
+    fixSteps: [
+      "Confirm your slide-out cart drawer or custom Ajax Add-to-Cart button does not bypass Shopify's native Customer Events product_added_to_cart signal.",
+      "Test inside Shopify Customer Events pixel debugger and confirm /g/collect receives en=add_to_cart with value and currency parameters.",
+    ],
+    codeSnippet: `// Shopify Customer Events listener for GA4 add_to_cart
+analytics.subscribe("product_added_to_cart", (event) => {
+  const line = event.data.cartLine;
+  gtag("event", "add_to_cart", {
+    currency: line.cost.totalAmount.currencyCode,
+    value: Number(line.cost.totalAmount.amount),
+    items: [{ item_id: line.merchandise.id, item_name: line.merchandise.product.title, quantity: line.quantity }]
+  });
+});`,
+  },
+];
+
+export function enrichBugWithPlaybook(bug: TelemetryBug): TelemetryBug {
+  const exact = BUG_PLAYBOOK.find((g) => g.code === bug.code);
+  if (exact) {
+    return {
+      ...bug,
+      severity: bug.severity || exact.severity,
+      plainEnglishImpact: exact.shortImpact,
+      fixSteps: exact.fixSteps,
+    };
+  }
+  if (bug.code.includes("META") && bug.code.includes("INVALID_REVENUE")) {
+    const isConversion =
+      bug.code.includes("ADDTOCART") || bug.code.includes("PURCHASE");
+    return {
+      ...bug,
+      severity: bug.severity || (isConversion ? "critical" : "warning"),
+      plainEnglishImpact: isConversion
+        ? "Meta Pixel sent an AddToCart or Purchase event missing a valid numeric value or ISO currency code, breaking ROAS reporting in Ads Manager."
+        : "Meta Pixel sent a ViewContent event without a positive numeric value or ISO currency code. Fixing this improves dynamic catalog optimization.",
+      fixSteps: [
+        "Verify cd[value] is passed as a positive float (e.g. 42.00, not '$42.00' or 0) and cd[currency] is a 3-letter ISO code (e.g. USD).",
+        "Check your storefront pixel / GTM variable mapping for productVariant.price.amount.",
+      ],
+    };
+  }
+  if (bug.code === "EXPECTED_GA4_PIXEL_MISSING") {
+    return {
+      ...bug,
+      severity: bug.severity || "critical",
+      plainEnglishImpact:
+        "Your store's configured baseline GA4 Measurement ID fired zero hits during the browser sweep—meaning Google Analytics 4 is completely dark after a recent theme, GTM, or consent update.",
+      fixSteps: [
+        "Verify your GTM container or native Google & YouTube channel app is still installed and published in Shopify Admin.",
+        "Confirm your cookie consent banner grants analytics_storage after acceptance and does not suppress gtag / GTM execution.",
+        "Click Retest & Verify Fix after republishing to generate a Verified Resolved receipt.",
+      ],
+    };
+  }
+  if (bug.code === "EXPECTED_META_PIXEL_MISSING") {
+    return {
+      ...bug,
+      severity: bug.severity || "critical",
+      plainEnglishImpact:
+        "Your store's expected Meta Pixel ID fired zero browser hits—cutting off Meta Ads retargeting audiences and browser event_id deduplication signals.",
+      fixSteps: [
+        "Inspect Shopify Admin > Settings > Customer events and the Meta Sales Channel to verify the expected Pixel ID is still connected and active.",
+        "Check whether a recent theme update or CMP banner blocked fbevents.js from loading.",
+        "Click Retest & Verify Fix after restoring the pixel to verify recovery.",
+      ],
+    };
+  }
+  if (bug.code === "UNEXPECTED_PIXEL_DETECTED") {
+    return {
+      ...bug,
+      severity: bug.severity || "warning",
+      plainEnglishImpact:
+        "An unexpected tracking ID fired outside your store's configured baseline—often caused by leftover legacy agency scripts, cloned theme snippets, or third-party apps.",
+      fixSteps: [
+        "Identify whether this tracking ID belongs to an active marketing channel or a retired agency/app integration.",
+        "If legitimate, add it to your Store Expected Baseline in the Dashboard; if obsolete, remove it from theme.liquid or GTM.",
+      ],
+    };
+  }
+  if (bug.code.includes("MISSING_CONTENT_IDS")) {
+    return {
+      ...bug,
+      severity: bug.severity || "warning",
+      plainEnglishImpact:
+        "Meta catalog events without content_ids cannot match products to your Dynamic Product Ads (DPA) catalog for retargeting.",
+      fixSteps: [
+        "Pass content_ids (product or variant SKU array) and content_type='product' inside your Meta Pixel ViewContent and AddToCart payloads.",
+        "Confirm the IDs match your Meta Commerce Manager product catalog feed.",
+      ],
+    };
+  }
+  return {
+    ...bug,
+    severity: bug.severity || "critical",
+    plainEnglishImpact:
+      "Broken tracking telemetry prevents ad platforms and GA4 from measuring true shopper intent, degrading campaign optimization and attribution accuracy.",
+    fixSteps: [
+      "Inspect the exact network request stage listed above inside Chrome DevTools or your tag manager.",
+      "Audit overlapping theme snippets, GTM containers, and Consent Mode v2 storage states.",
+      "Re-run a PixelWarden live audit after publishing your fix to confirm clean telemetry.",
+    ],
+  };
+}
+
+/**
+ * Three anonymized, telemetry-accurate diagnostic samples derived from real Shopify scans
+ * for the interactive homepage viewer & instant /report/sample-* links.
+ */
+export const SAMPLE_AUDITS: Record<string, ScanRecord> = {
+  "sample-meta-dup": {
+    id: "sample-meta-dup",
+    store_id: null,
+    user_id: null,
+    domain: "wellness-dtc-sample.myshopify.com",
+    status: "completed",
+    bug_count: 2,
+    summary: {
+      ga4Ids: ["G-4W8K9R2M1P"],
+      metaIds: ["729684632075757", "939660728663231"],
+      tiktokIds: [],
+      ga4HitCount: 4,
+      metaHitCount: 14,
+      tiktokHitCount: 0,
+      productFound: true,
+      atcConfirmed: true,
+      atcMethod: "network:/cart/add.js (HTTP 200)",
+      consentAccepted: "Implicit / No Blocking CMP",
+      productUrl: "https://wellness-dtc-sample.myshopify.com/products/daily-greens-30pack",
+      ga4SampleHits: [
+        "www.google-analytics.com/g/collect?tid=G-4W8K9R2M1P&en=page_view",
+        "www.google-analytics.com/g/collect?tid=G-4W8K9R2M1P&en=view_item&val=59.95&cu=USD",
+        "www.google-analytics.com/g/collect?tid=G-4W8K9R2M1P&en=add_to_cart&val=59.95&cu=USD",
+      ],
+      metaSampleHits: [
+        "facebook.com/tr?id=729684632075757&ev=PageView (x2 — missing matching event_id)",
+        "facebook.com/tr?id=729684632075757&ev=ViewContent&cd[value]=59.95 (x2 — duplicate)",
+        "facebook.com/tr?id=729684632075757&ev=AddToCart&cd[value]=59.95 (x2 — duplicate)",
+      ],
+      warnings: [],
+      verdict: "fail",
+    },
+    bugs: [
+      enrichBugWithPlaybook({
+        code: "META_DUPLICATE_ADDTOCART",
+        stage: "add_to_cart",
+        pixelId: "729684632075757",
+        severity: "critical",
+        url: "https://wellness-dtc-sample.myshopify.com/products/daily-greens-30pack",
+        detail:
+          "Meta Pixel (729684632075757) fired AddToCart 2x on a single verified /cart/add.js mutation without matching event_id deduplication.",
+      }),
+      enrichBugWithPlaybook({
+        code: "META_DUPLICATE_PAGEVIEW",
+        stage: "product_page",
+        pixelId: "939660728663231",
+        severity: "critical",
+        url: "https://wellness-dtc-sample.myshopify.com/products/daily-greens-30pack",
+        detail:
+          "Meta Pixel (939660728663231) fired PageView 2x for identical path without matching event_id deduplication.",
+      }),
+      enrichBugWithPlaybook({
+        code: "META_DUPLICATE_VIEWCONTENT",
+        stage: "product_page",
+        pixelId: "729684632075757",
+        severity: "warning",
+        url: "https://wellness-dtc-sample.myshopify.com/products/daily-greens-30pack",
+        detail:
+          "Meta Pixel (729684632075757) fired ViewContent 2x on a single product_page load without matching event_id deduplication.",
+      }),
+    ],
+    proof_png_url: null,
+    error_message: null,
+    created_at: "2026-12-12T08:15:00.000Z",
+    completed_at: "2026-12-12T08:15:24.000Z",
+  },
+  "sample-datalayer-drop": {
+    id: "sample-datalayer-drop",
+    store_id: null,
+    user_id: null,
+    domain: "homegoods-sample.myshopify.com",
+    status: "completed",
+    bug_count: 1,
+    summary: {
+      ga4Ids: ["G-26FCHT0DMR"],
+      metaIds: ["978220449921829"],
+      tiktokIds: [],
+      ga4HitCount: 4,
+      metaHitCount: 4,
+      tiktokHitCount: 0,
+      productFound: true,
+      atcConfirmed: true,
+      atcMethod: "network:/cart/add.js (HTTP 200)",
+      consentAccepted: ".cc-btn.cc-allow (Accepted)",
+      productUrl: "https://homegoods-sample.myshopify.com/products/ceramic-diffuser-kit",
+      ga4SampleHits: [
+        "www.google-analytics.com/g/collect?tid=G-26FCHT0DMR&en=page_view",
+        "www.google-analytics.com/g/collect?tid=G-26FCHT0DMR&en=view_item&val=44.00&cu=USD",
+        "MISSING: en=add_to_cart (0 hits dispatched after dataLayer.push)",
+      ],
+      metaSampleHits: [
+        "facebook.com/tr?id=978220449921829&ev=PageView&eid=sh-69c43341",
+        "facebook.com/tr?id=978220449921829&ev=ViewContent&cd[value]=44.00&cu=USD",
+        "facebook.com/tr?id=978220449921829&ev=AddToCart&cd[value]=44.00&cu=USD",
+      ],
+      warnings: [],
+      verdict: "fail",
+    },
+    bugs: [
+      enrichBugWithPlaybook({
+        code: "DATALAYER_ADD_TO_CART_DROPPED",
+        stage: "add_to_cart",
+        url: "https://homegoods-sample.myshopify.com/products/ceramic-diffuser-kit",
+        detail:
+          'window.dataLayer pushed "add_to_cart" after verified cart mutation and accepted CMP consent, GA4 is active, but ZERO GA4 add_to_cart network request fired.',
+      }),
+    ],
+    proof_png_url: null,
+    error_message: null,
+    created_at: "2026-12-12T08:12:00.000Z",
+    completed_at: "2026-12-12T08:12:19.000Z",
+  },
+  "sample-ga4-dup": {
+    id: "sample-ga4-dup",
+    store_id: null,
+    user_id: null,
+    domain: "roastery-sample.myshopify.com",
+    status: "completed",
+    bug_count: 1,
+    summary: {
+      ga4Ids: ["G-EVQC29SQBF"],
+      metaIds: ["991037644363346"],
+      tiktokIds: [],
+      ga4HitCount: 7,
+      metaHitCount: 4,
+      tiktokHitCount: 0,
+      productFound: true,
+      atcConfirmed: true,
+      atcMethod: "network:/cart/add.js (HTTP 200)",
+      consentAccepted: "Implicit / No Blocking CMP",
+      productUrl: "https://roastery-sample.myshopify.com/products/single-origin-reserve",
+      ga4SampleHits: [
+        "analytics.google.com/g/collect?tid=G-EVQC29SQBF&en=page_view (Hit #1 — Shopify Google Channel)",
+        "analytics.google.com/g/collect?tid=G-EVQC29SQBF&en=page_view (Hit #2 — GTM duplicate)",
+        "analytics.google.com/g/collect?tid=G-EVQC29SQBF&en=view_item&val=31.00&cu=USD",
+        "analytics.google.com/g/collect?tid=G-EVQC29SQBF&en=add_to_cart&val=31.00&cu=USD",
+      ],
+      metaSampleHits: [
+        "facebook.com/tr?id=991037644363346&ev=PageView&eid=sh-5f61c117",
+        "facebook.com/tr?id=991037644363346&ev=ViewContent&cd[value]=31.00&cu=USD",
+        "facebook.com/tr?id=991037644363346&ev=AddToCart&cd[value]=31.00&cu=USD",
+      ],
+      warnings: [],
+      verdict: "fail",
+    },
+    bugs: [
+      enrichBugWithPlaybook({
+        code: "GA4_DUPLICATE_PAGEVIEW",
+        stage: "product_page",
+        url: "https://roastery-sample.myshopify.com/products/single-origin-reserve",
+        detail:
+          "GA4 (G-EVQC29SQBF) fired page_view 2x for identical path on a single product_page load, inflating session counts and distorting conversion rate.",
+      }),
+    ],
+    proof_png_url: null,
+    error_message: null,
+    created_at: "2026-12-12T08:05:00.000Z",
+    completed_at: "2026-12-12T08:05:21.000Z",
+  },
+};

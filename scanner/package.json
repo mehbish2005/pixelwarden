@@ -1,0 +1,15 @@
+{
+  "name": "pixelwarden-scanner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "scan": "node scan.mjs",
+    "test": "node --test test.mjs"
+  },
+  "dependencies": {
+    "imapflow": "^2.12.2",
+    "nodemailer": "^10.6.6",
+    "playwright-core": "^1.50.0"
+  }
+}

@@ -1,0 +1,69 @@
+name: PixelWarden Headless Chromium Scanner
+
+on:
+  workflow_dispatch:
+    inputs:
+      scan_id:
+        description: "PixelWarden scan record ID"
+        required: true
+        type: string
+      domain:
+        description: "Target ecommerce storefront domain"
+        required: true
+        type: string
+      store_id:
+        description: "Optional monitored store ID"
+        required: false
+        type: string
+        default: ""
+      pinned_product_url:
+        description: "Optional pinned in-stock product URL on the same domain"
+        required: false
+        type: string
+        default: ""
+  schedule:
+    # Runs every hour and executes a single batched concurrent Chromium sweep for due stores:
+    #   - Scale ($299/mo): 6-hour checks (4x daily, up to 50 stores)
+    #   - Agency ($99/mo): 12-hour checks (twice daily, up to 15 stores)
+    #   - Starter ($49/mo): 24-hour checks (daily, up to 3 stores)
+    # Also keeps Supabase Free Postgres permanently active.
+    - cron: "0 * * * *"
+
+jobs:
+  run-telemetry-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install scanner dependencies & Chromium
+        working-directory: scanner
+        run: |
+          npm ci
+          npx playwright-core install chromium --with-deps
+
+      - name: Run on-demand live telemetry audit (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: scanner
+        env:
+          SCAN_ID: ${{ inputs.scan_id }}
+          DOMAIN: ${{ inputs.domain }}
+          STORE_ID: ${{ inputs.store_id }}
+          PINNED_PRODUCT_URL: ${{ inputs.pinned_product_url }}
+          APP_URL: ${{ secrets.PIXELWARDEN_APP_URL }}
+          WEBHOOK_SECRET: ${{ secrets.SCANNER_WEBHOOK_SECRET }}
+        run: node ci-runner.mjs --mode=single
+
+      - name: Run batched recurring monitoring sweeps (6h / 12h / 24h tiers)
+        if: github.event_name == 'schedule'
+        working-directory: scanner
+        env:
+          APP_URL: ${{ secrets.PIXELWARDEN_APP_URL }}
+          WEBHOOK_SECRET: ${{ secrets.SCANNER_WEBHOOK_SECRET }}
+        run: node ci-runner.mjs --mode=schedule

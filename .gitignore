@@ -1,0 +1,40 @@
+# Dependencies & build caches
+node_modules/
+app/.next/
+app/out/
+*.tsbuildinfo
+
+# Secrets & local runtime data (NEVER commit)
+.env
+.env.*
+!.env.example
+app/.env
+app/.env.*
+!app/.env.example
+app/.data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Private outreach lists, credentials, scraping scripts & local scan outputs
+outreach/
+reports/
+*.docx
+PRODUCT_BLUEPRINT.md
+scanner/build_master_100.mjs
+scanner/discover_*.mjs
+scanner/enrich_*.mjs
+scanner/export_verified_*.mjs
+scanner/extract_*.mjs
+scanner/harvest_*.mjs
+scanner/rerender_proof_cards.mjs
+scanner/scan_agencies.mjs
+scanner/scan_buggy_*.mjs
+scanner/verify_*.mjs
+scanner/targets_boutique_clients.csv
+scanner/stress_targets.csv
+
+# OS & temporary artifacts
+.DS_Store
+*.log
+.qa-*

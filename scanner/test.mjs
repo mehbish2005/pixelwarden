@@ -1,0 +1,234 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  parseGA4Request,
+  parseMetaRequest,
+  parseTikTokRequest,
+  validatePriceValue,
+  analyzeStage,
+  evaluateFunnelIntegrity,
+} from "./parsers.mjs";
+
+test("GA4 parses top-level cu=USD currency without false positive", () => {
+  const url =
+    "https://ss3.zone.ridge.com/g/collect?v=2&tid=G-LV31RDQLDF&en=view_item&epn.value=76.00&cu=USD&dl=https%3A%2F%2Fridge.com%2Fproducts%2Fwallet&gcd=13l3l3l3l1";
+  const events = parseGA4Request(url);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].endpointHost, "ss3.zone.ridge.com");
+  assert.equal(events[0].currency, "USD");
+  assert.equal(events[0].value, "76.00");
+
+  const res = analyzeStage({
+    stage: "product_page",
+    pageUrl: "https://ridge.com/products/wallet",
+    ga4Events: events,
+    siteHasGA4: true,
+  });
+  assert.equal(res.criticalBugs.length, 0);
+});
+
+test("GA4 parses newline-delimited POST batch and pr1 item price cleanly", () => {
+  const url =
+    "https://analytics.google.com/g/collect?v=2&tid=G-TEST12345&cu=USD&dl=https%3A%2F%2Fshop.com%2Fproducts%2Fshoe&gcd=13r3r3r3r5";
+  const body =
+    "en=page_view\r\nen=view_item&pr1=idSKU1~nmRunningShoe~pr120.00~qt1";
+  const events = parseGA4Request(url, body);
+  assert.equal(events.length, 2);
+  assert.equal(events[1].event, "view_item");
+  assert.equal(events[1].itemPrice, "120.00");
+  assert.equal(events[1].currency, "USD");
+
+  const res = analyzeStage({
+    stage: "product_page",
+    pageUrl: "https://shop.com/products/shoe",
+    ga4Events: events,
+    siteHasGA4: true,
+  });
+  assert.equal(res.criticalBugs.length, 0);
+});
+
+test("GA4 does NOT false-positive duplicate page_view across a genuine redirect (different dl paths)", () => {
+  const e1 = parseGA4Request(
+    "https://analytics.google.com/g/collect?v=2&tid=G-TEST12345&en=page_view&dl=https%3A%2F%2Fshop.com%2F&gcd=13r"
+  );
+  const e2 = parseGA4Request(
+    "https://analytics.google.com/g/collect?v=2&tid=G-TEST12345&en=page_view&dl=https%3A%2F%2Fshop.com%2Fen-us&gcd=13r"
+  );
+  const res = analyzeStage({
+    stage: "homepage",
+    pageUrl: "https://shop.com/en-us",
+    ga4Events: [...e1, ...e2],
+    siteHasGA4: true,
+  });
+  assert.equal(res.criticalBugs.length, 0);
+});
+
+test("GA4 DOES flag duplicate page_view on identical dl path", () => {
+  const e1 = parseGA4Request(
+    "https://analytics.google.com/g/collect?v=2&tid=G-TEST12345&en=page_view&dl=https%3A%2F%2Fshop.com%2F&gcd=13r"
+  );
+  const e2 = parseGA4Request(
+    "https://analytics.google.com/g/collect?v=2&tid=G-TEST12345&en=page_view&dl=https%3A%2F%2Fwww.shop.com%2F%3Futm_source%3Dfb&gcd=13r"
+  );
+  const res = analyzeStage({
+    stage: "homepage",
+    pageUrl: "https://shop.com/",
+    ga4Events: [...e1, ...e2],
+    siteHasGA4: true,
+  });
+  assert.equal(res.criticalBugs.length, 1);
+  assert.equal(res.criticalBugs[0].code, "GA4_DUPLICATE_PAGEVIEW");
+});
+
+test("GA4 ignores Google Ads AW- tags when checking GA4 properties", () => {
+  const events = parseGA4Request(
+    "https://www.google.com/g/collect?v=2&tid=AW-930458877&en=page_view"
+  );
+  assert.equal(events.length, 0);
+});
+
+test("Meta Pixel catches currency symbol inside cd[value] ($99.00) & missing content_ids", () => {
+  const m = parseMetaRequest(
+    "https://www.facebook.com/tr/?id=123456&ev=ViewContent&cd[value]=%2499.00&cd[currency]=USD&dl=https%3A%2F%2Fshop.com%2Fproducts%2Fa"
+  );
+  assert.ok(m);
+  const res = analyzeStage({
+    stage: "product_page",
+    pageUrl: "https://shop.com/products/a",
+    metaEvents: [m],
+    siteHasMeta: true,
+  });
+  const codes = res.criticalBugs.map((b) => b.code);
+  assert.ok(codes.includes("META_VIEWCONTENT_INVALID_REVENUE"));
+  assert.ok(codes.includes("META_VIEWCONTENT_MISSING_CONTENT_IDS"));
+});
+
+test("Meta Pixel allows duplicate ViewContent ONLY if identical eid deduplication exists", () => {
+  const m1 = parseMetaRequest(
+    "https://www.facebook.com/tr/?id=123456&ev=ViewContent&cd[value]=50&cd[currency]=USD&cd[content_ids]=[1]&eid=evt_same_123"
+  );
+  const m2 = parseMetaRequest(
+    "https://www.facebook.com/tr/?id=123456&ev=ViewContent&cd[value]=50&cd[currency]=USD&cd[content_ids]=[1]&eid=evt_same_123"
+  );
+  const resDedup = analyzeStage({
+    stage: "product_page",
+    pageUrl: "https://shop.com/products/a",
+    metaEvents: [m1, m2],
+    siteHasMeta: true,
+  });
+  assert.equal(resDedup.criticalBugs.length, 0);
+
+  const m3 = parseMetaRequest(
+    "https://www.facebook.com/tr/?id=123456&ev=ViewContent&cd[value]=50&cd[currency]=USD&cd[content_ids]=[1]&eid=evt_diff_999"
+  );
+  const resDup = analyzeStage({
+    stage: "product_page",
+    pageUrl: "https://shop.com/products/a",
+    metaEvents: [m1, m3],
+    siteHasMeta: true,
+  });
+  assert.ok(
+    resDup.criticalBugs.some((b) => b.code === "META_DUPLICATE_VIEWCONTENT")
+  );
+});
+
+test("DataLayer pushed add_to_cart with ZERO GA4 network hit triggers DATALAYER_ADD_TO_CART_DROPPED", () => {
+  const bugs = evaluateFunnelIntegrity({
+    productUrl: "https://shop.com/products/a",
+    allProductGa4Events: [],
+    allProductMetaEvents: [],
+    productDataLayerEvents: [],
+    atcDataLayerEvents: ["add_to_cart"],
+    cartMutationConfirmed: true,
+    siteHasGA4: true,
+    siteHasMeta: false,
+  });
+  assert.ok(bugs.some((b) => b.code === "DATALAYER_ADD_TO_CART_DROPPED"));
+});
+
+test("Delayed GA4 view_item arriving after 5s batch flush does NOT false-positive DATALAYER_VIEW_ITEM_DROPPED", () => {
+  const delayedHit = parseGA4Request(
+    "https://analytics.google.com/g/collect?v=2&tid=G-TEST12345&en=view_item&epn.value=76&cu=USD"
+  );
+  const bugs = evaluateFunnelIntegrity({
+    productUrl: "https://ridge.com/products/wallet",
+    allProductGa4Events: delayedHit,
+    allProductMetaEvents: [],
+    productDataLayerEvents: ["view_item"],
+    atcDataLayerEvents: [],
+    cartMutationConfirmed: false,
+    siteHasGA4: true,
+    siteHasMeta: false,
+  });
+  assert.equal(bugs.length, 0);
+});
+
+test("Meta PageView with identical eid (e.g., ob3_plugin-set) does NOT false-positive duplicate", () => {
+  const m1 = parseMetaRequest(
+    "https://www.facebook.com/tr/?id=830625&ev=PageView&eid=ob3_plugin-set&dl=https%3A%2F%2Fmvmt.com%2F"
+  );
+  const m2 = parseMetaRequest(
+    "https://www.facebook.com/tr/?id=830625&ev=PageView&eid=ob3_plugin-set&dl=https%3A%2F%2Fmvmt.com%2F"
+  );
+  const res = analyzeStage({
+    stage: "homepage",
+    pageUrl: "https://mvmt.com/",
+    metaEvents: [m1, m2],
+    siteHasMeta: true,
+  });
+  assert.equal(res.criticalBugs.length, 0);
+});
+
+test("Add-to-cart silence does NOT false-positive if cartMutationConfirmed is false", () => {
+  const bugs = evaluateFunnelIntegrity({
+    productUrl: "https://shop.com/products/a",
+    allProductGa4Events: [],
+    allProductMetaEvents: [],
+    productDataLayerEvents: [],
+    atcDataLayerEvents: [],
+    cartMutationConfirmed: false,
+    siteHasGA4: true,
+    siteHasMeta: true,
+  });
+  assert.equal(bugs.length, 0);
+});
+
+test("Add-to-cart silence DOES fire when cartMutationConfirmed is true and pixels are active", () => {
+  const bugs = evaluateFunnelIntegrity({
+    productUrl: "https://shop.com/products/a",
+    allProductGa4Events: [],
+    allProductMetaEvents: [],
+    productDataLayerEvents: [],
+    atcDataLayerEvents: [],
+    cartMutationConfirmed: true,
+    siteHasGA4: true,
+    siteHasMeta: true,
+  });
+  const codes = bugs.map((b) => b.code);
+  assert.ok(codes.includes("GA4_ADD_TO_CART_NOT_FIRING"));
+  assert.ok(codes.includes("META_ADD_TO_CART_NOT_FIRING"));
+});
+
+test("TikTok Pixel parser extracts JSON payload cleanly", () => {
+  const tt = parseTikTokRequest(
+    "https://analytics.tiktok.com/api/v2/pixel",
+    JSON.stringify({
+      event: "AddToCart",
+      event_id: "tt_1",
+      context: { pixel: { code: "C123456" } },
+      properties: { value: 49.5, currency: "USD" },
+    })
+  );
+  assert.ok(tt);
+  assert.equal(tt.pixelId, "C123456");
+  assert.equal(tt.value, "49.5");
+});
+
+test("validatePriceValue catches all corrupted formats", () => {
+  assert.equal(validatePriceValue("49.99").valid, true);
+  assert.equal(validatePriceValue("$49.99").valid, false);
+  assert.equal(validatePriceValue("NaN").valid, false);
+  assert.equal(validatePriceValue("0").valid, false);
+  assert.equal(validatePriceValue("").valid, false);
+  assert.equal(validatePriceValue("1,299.00").valid, false);
+});

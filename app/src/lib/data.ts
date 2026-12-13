@@ -1,0 +1,2399 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { cookies } from "next/headers";
+import {
+  createSupabaseServerClient,
+  isSupabaseServerConfigured,
+} from "./supabase/server";
+import { createSupabaseAdminClient } from "./supabase/admin";
+import {
+  getLocalSqlite,
+  hashPasswordScrypt,
+  signSessionToken,
+  verifyPasswordScrypt,
+  verifySessionToken,
+} from "./local-sqlite";
+import { SAMPLE_AUDITS, enrichBugWithPlaybook } from "./bug-playbook";
+import { computeCriticalFingerprint, evaluateScanCoverage } from "./diagnostics";
+import {
+  PLAN_LIMITS,
+  normalizePlanTier,
+  type MonitoredStore,
+  type PartnerReferral,
+  type PlanTier,
+  type ScanRecord,
+  type ScanSummary,
+  type SupportTicket,
+  type TelemetryBug,
+  type UserProfile,
+} from "./types";
+
+export const LOCAL_SESSION_COOKIE = "pw_session";
+export const REFERRAL_COOKIE = "pw_ref";
+const LOCAL_PROOFS_DIR = path.resolve(process.cwd(), ".data/proofs");
+const ON_DEMAND_LEASE_MS = 5 * 60 * 1000;
+const SCHEDULED_LEASE_MS = 25 * 60 * 1000;
+
+function requireCloudAdmin() {
+  const admin = createSupabaseAdminClient();
+  if (!admin) {
+    throw new Error(
+      "Cloud persistence error: SUPABASE_SERVICE_ROLE_KEY is required when Supabase cloud mode is enabled."
+    );
+  }
+  return admin;
+}
+
+export function normalizeDomain(input: string): string {
+  const cleaned = input
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, "")
+    .replace(/^www\./, "")
+    .replace(/\/.*$/, "")
+    .replace(/[:?#].*$/, "");
+  return cleaned;
+}
+
+export function isValidDomain(domain: string): boolean {
+  return /^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]?\.[a-z]{2,12}(\.[a-z]{2,6})?$/.test(domain);
+}
+
+function generateId(prefix = ""): string {
+  const rand = crypto.randomBytes(8).toString("hex");
+  return prefix ? `${prefix}_${rand}` : rand;
+}
+
+function rowToProfile(row: Record<string, unknown>): UserProfile {
+  return {
+    id: String(row.id),
+    email: String(row.email),
+    full_name: row.full_name ? String(row.full_name) : null,
+    company_name: row.company_name ? String(row.company_name) : null,
+    plan_tier: normalizePlanTier(row.plan_tier),
+    plan_status: (row.plan_status as UserProfile["plan_status"]) || "active",
+    store_limit: Number(row.store_limit ?? 0),
+    razorpay_customer_id: row.razorpay_customer_id ? String(row.razorpay_customer_id) : null,
+    razorpay_subscription_id: row.razorpay_subscription_id
+      ? String(row.razorpay_subscription_id)
+      : null,
+    current_period_end: row.current_period_end ? String(row.current_period_end) : null,
+    referred_by_code: row.referred_by_code ? String(row.referred_by_code) : null,
+    is_partner: Boolean(row.is_partner),
+    partner_code: row.partner_code ? String(row.partner_code) : null,
+    created_at: String(row.created_at),
+  };
+}
+
+function parseIdList(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return [...new Set(raw.map((s) => String(s || "").trim()).filter(Boolean))];
+  }
+  const s = String(raw || "").trim();
+  if (!s) return [];
+  return [...new Set(s.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean))];
+}
+
+function serializeIdList(ids: string[] | undefined): string {
+  if (!ids || ids.length === 0) return "";
+  return [...new Set(ids.map((s) => s.trim()).filter(Boolean))].slice(0, 10).join(",");
+}
+
+export function normalizePinnedProductUrl(
+  rawInput: string | null | undefined,
+  domain: string
+): { url: string | null; error?: string } {
+  const raw = String(rawInput || "").trim();
+  if (!raw) return { url: null };
+  try {
+    const candidate = raw.startsWith("http://") || raw.startsWith("https://")
+      ? raw
+      : `https://${domain}${raw.startsWith("/") ? "" : "/"}${raw}`;
+    const u = new URL(candidate);
+    if (u.protocol !== "https:" && u.protocol !== "http:") {
+      return { url: null, error: "Pinned product URL must use https://." };
+    }
+    const cleanHost = u.hostname.replace(/^www\./i, "").toLowerCase();
+    const cleanDomain = domain.replace(/^www\./i, "").toLowerCase();
+    if (cleanHost !== cleanDomain && !cleanHost.endsWith(`.${cleanDomain}`)) {
+      return {
+        url: null,
+        error: `Pinned product URL must be on ${domain}.`,
+      };
+    }
+    return { url: u.href };
+  } catch {
+    return { url: null, error: "Enter a valid product URL on this store domain." };
+  }
+}
+
+function rowToStore(row: Record<string, unknown>): MonitoredStore {
+  return {
+    id: String(row.id),
+    user_id: String(row.user_id),
+    domain: String(row.domain),
+    label: String(row.label),
+    alert_email: String(row.alert_email),
+    alerts_enabled: Boolean(row.alerts_enabled),
+    expected_ga4_ids: parseIdList(row.expected_ga4_ids),
+    expected_meta_ids: parseIdList(row.expected_meta_ids),
+    pinned_product_url: row.pinned_product_url ? String(row.pinned_product_url) : null,
+    last_status: (row.last_status as MonitoredStore["last_status"]) || "pending",
+    last_bug_count: Number(row.last_bug_count ?? 0),
+    last_scan_id: row.last_scan_id ? String(row.last_scan_id) : null,
+    last_scanned_at: row.last_scanned_at ? String(row.last_scanned_at) : null,
+    last_attempt_at: row.last_attempt_at ? String(row.last_attempt_at) : null,
+    consecutive_failures: Number(row.consecutive_failures ?? 0),
+    last_alerted_fingerprint: row.last_alerted_fingerprint
+      ? String(row.last_alerted_fingerprint)
+      : null,
+    last_alerted_at: row.last_alerted_at ? String(row.last_alerted_at) : null,
+    created_at: String(row.created_at),
+  };
+}
+
+function rowToScan(row: Record<string, unknown>): ScanRecord {
+  const summaryRaw = row.summary_json ?? row.summary;
+  const bugsRaw = row.bugs_json ?? row.bugs;
+  let summary: ScanSummary | null = null;
+  let bugs: TelemetryBug[] = [];
+  if (typeof summaryRaw === "string" && summaryRaw) {
+    try {
+      summary = JSON.parse(summaryRaw);
+    } catch {
+      summary = null;
+    }
+  } else if (summaryRaw && typeof summaryRaw === "object") {
+    summary = summaryRaw as ScanSummary;
+  }
+  if (typeof bugsRaw === "string" && bugsRaw) {
+    try {
+      bugs = (JSON.parse(bugsRaw) as TelemetryBug[]).map(enrichBugWithPlaybook);
+    } catch {
+      bugs = [];
+    }
+  } else if (Array.isArray(bugsRaw)) {
+    bugs = (bugsRaw as TelemetryBug[]).map(enrichBugWithPlaybook);
+  }
+  return {
+    id: String(row.id),
+    store_id: row.store_id ? String(row.store_id) : null,
+    user_id: row.user_id ? String(row.user_id) : null,
+    retest_of_scan_id: row.retest_of_scan_id ? String(row.retest_of_scan_id) : null,
+    execution_mode:
+      row.execution_mode === "scheduled" ? "scheduled" : "ondemand",
+    lease_expires_at: row.lease_expires_at ? String(row.lease_expires_at) : null,
+    domain: String(row.domain),
+    status: (row.status as ScanRecord["status"]) || "queued",
+    bug_count: Number(row.bug_count ?? 0),
+    summary,
+    bugs,
+    proof_png_url: row.proof_png_url ? String(row.proof_png_url) : null,
+    error_message: row.error_message ? String(row.error_message) : null,
+    created_at: String(row.created_at),
+    completed_at: row.completed_at ? String(row.completed_at) : null,
+  };
+}
+
+/**
+ * Redacts internal owner/store identifiers from shareable public report payloads
+ * whenever the viewer is not the authenticated owner of the scan.
+ */
+export function toPublicScanDto(
+  scan: ScanRecord,
+  viewerUserId?: string | null
+): ScanRecord {
+  const isOwner = Boolean(viewerUserId && scan.user_id && viewerUserId === scan.user_id);
+  if (isOwner) return scan;
+  return {
+    ...scan,
+    user_id: null,
+    store_id: null,
+  };
+}
+
+/* ============================================================================
+ * AUTHENTICATION (Dynamic Enterprise Postgres via Supabase OR Local SQLite)
+ * ============================================================================ */
+
+export async function getCurrentUser(): Promise<UserProfile | null> {
+  if (isSupabaseServerConfigured()) {
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) return null;
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (!user) return null;
+
+    const { data: profile } = await supabase
+      .from("profiles")
+      .select("*")
+      .eq("id", user.id)
+      .single();
+
+    if (profile) return rowToProfile(profile);
+
+    // Defensive auto-provision if trigger hasn't populated yet
+    const cookieStore = await cookies();
+    const ref = cookieStore.get(REFERRAL_COOKIE)?.value || null;
+    const admin = createSupabaseAdminClient();
+    const client = admin || supabase;
+    const { data: created } = await client
+      .from("profiles")
+      .upsert({
+        id: user.id,
+        email: user.email!,
+        full_name: user.user_metadata?.full_name || user.user_metadata?.name || null,
+        plan_tier: "free",
+        plan_status: "active",
+        store_limit: 0,
+        referred_by_code: ref,
+      })
+      .select("*")
+      .single();
+
+    return created ? rowToProfile(created) : null;
+  }
+
+  // Local SQLite verification (HTTP-only signed cookie)
+  const cookieStore = await cookies();
+  const token = cookieStore.get(LOCAL_SESSION_COOKIE)?.value;
+  const session = verifySessionToken(token);
+  if (!session) return null;
+
+  const db = getLocalSqlite();
+  const row = db
+    .prepare("SELECT * FROM profiles WHERE id = ?")
+    .get(session.uid) as Record<string, unknown> | undefined;
+  return row ? rowToProfile(row) : null;
+}
+
+export async function registerUser(params: {
+  email: string;
+  password: string;
+  fullName?: string;
+  companyName?: string;
+  referredByCode?: string | null;
+}): Promise<{ user?: UserProfile; requiresEmailConfirmation?: boolean; error?: string }> {
+  const email = params.email.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return { error: "Please enter a valid work email address." };
+  }
+  if (!params.password || params.password.length < 8) {
+    return { error: "Password must be at least 8 characters long." };
+  }
+
+  if (isSupabaseServerConfigured()) {
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) return { error: "Authentication service unavailable." };
+    const { data, error } = await supabase.auth.signUp({
+      email,
+      password: params.password,
+      options: {
+        data: {
+          full_name: params.fullName?.trim() || null,
+          company_name: params.companyName?.trim() || null,
+          referred_by_code: params.referredByCode || null,
+        },
+      },
+    });
+    if (error) return { error: error.message };
+    if (!data.user) return { error: "Could not create account." };
+
+    const requiresEmailConfirmation = !data.session;
+    const profile = data.session ? await getCurrentUser() : null;
+    return {
+      requiresEmailConfirmation,
+      user:
+        profile || {
+          id: data.user.id,
+          email,
+          full_name: params.fullName?.trim() || null,
+          company_name: params.companyName?.trim() || null,
+          plan_tier: "free",
+          plan_status: "active",
+          store_limit: 0,
+          razorpay_customer_id: null,
+          razorpay_subscription_id: null,
+          current_period_end: null,
+          referred_by_code: params.referredByCode || null,
+          is_partner: false,
+          partner_code: null,
+          created_at: new Date().toISOString(),
+        },
+    };
+  }
+
+  // Local SQLite dynamic account creation (per-user salted scrypt hash)
+  const db = getLocalSqlite();
+  const existing = db.prepare("SELECT id FROM auth_users WHERE email = ?").get(email);
+  if (existing) {
+    return { error: "An account with this email already exists. Please sign in." };
+  }
+
+  const uid = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const passHash = hashPasswordScrypt(params.password);
+
+  db.prepare(
+    "INSERT INTO auth_users (id, email, password_hash, email_verified, created_at) VALUES (?, ?, ?, 1, ?)"
+  ).run(uid, email, passHash, now);
+
+  db.prepare(
+    `INSERT INTO profiles
+     (id, email, full_name, company_name, plan_tier, plan_status, store_limit, referred_by_code, is_partner, created_at)
+     VALUES (?, ?, ?, ?, 'free', 'active', 0, ?, 0, ?)`
+  ).run(
+    uid,
+    email,
+    params.fullName?.trim() || null,
+    params.companyName?.trim() || null,
+    params.referredByCode || null,
+    now
+  );
+
+  const token = signSessionToken({
+    uid,
+    email,
+    exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+  });
+  const isHttps = (process.env.NEXT_PUBLIC_APP_URL || "").startsWith("https://");
+  const cookieStore = await cookies();
+  cookieStore.set(LOCAL_SESSION_COOKIE, token, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: isHttps,
+    path: "/",
+    maxAge: 7 * 24 * 60 * 60,
+  });
+
+  const row = db.prepare("SELECT * FROM profiles WHERE id = ?").get(uid) as Record<string, unknown>;
+  return { user: rowToProfile(row) };
+}
+
+export async function loginUser(params: {
+  email: string;
+  password: string;
+}): Promise<{ user?: UserProfile; error?: string }> {
+  const email = params.email.trim().toLowerCase();
+  if (!email || !params.password) {
+    return { error: "Please enter both your email and password." };
+  }
+
+  if (isSupabaseServerConfigured()) {
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) return { error: "Authentication service unavailable." };
+    const { error } = await supabase.auth.signInWithPassword({
+      email,
+      password: params.password,
+    });
+    if (error) return { error: "Invalid email or password." };
+    const user = await getCurrentUser();
+    return user ? { user } : { error: "Session could not be established." };
+  }
+
+  const db = getLocalSqlite();
+  const authRow = db
+    .prepare("SELECT id, email, password_hash FROM auth_users WHERE email = ?")
+    .get(email) as { id: string; email: string; password_hash: string } | undefined;
+
+  if (!authRow || !verifyPasswordScrypt(params.password, authRow.password_hash)) {
+    return { error: "Invalid email or password." };
+  }
+
+  const token = signSessionToken({
+    uid: authRow.id,
+    email: authRow.email,
+    exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+  });
+  const isHttps = (process.env.NEXT_PUBLIC_APP_URL || "").startsWith("https://");
+  const cookieStore = await cookies();
+  cookieStore.set(LOCAL_SESSION_COOKIE, token, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: isHttps,
+    path: "/",
+    maxAge: 7 * 24 * 60 * 60,
+  });
+
+  const profileRow = db
+    .prepare("SELECT * FROM profiles WHERE id = ?")
+    .get(authRow.id) as Record<string, unknown>;
+  return { user: rowToProfile(profileRow) };
+}
+
+export async function logoutUser(): Promise<void> {
+  if (isSupabaseServerConfigured()) {
+    const supabase = await createSupabaseServerClient();
+    await supabase?.auth.signOut();
+    return;
+  }
+  const cookieStore = await cookies();
+  cookieStore.delete(LOCAL_SESSION_COOKIE);
+}
+
+/**
+ * Generates a single-use cryptographic password reset token in local SQLite mode
+ * (stored strictly as a SHA-256 digest with a 30-minute expiration window).
+ */
+export function createLocalPasswordResetToken(emailInput: string): {
+  token: string | null;
+  expiresAt: string | null;
+} {
+  if (isSupabaseServerConfigured()) {
+    throw new Error("Local reset tokens are disabled in Supabase cloud mode.");
+  }
+  const email = emailInput.trim().toLowerCase();
+  const db = getLocalSqlite();
+  const user = db
+    .prepare("SELECT id FROM auth_users WHERE email = ?")
+    .get(email) as { id?: string } | undefined;
+  if (!user?.id) return { token: null, expiresAt: null };
+
+  const token = crypto.randomBytes(32).toString("hex");
+  const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
+  const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+  db.prepare(
+    "UPDATE auth_users SET reset_token = ?, reset_token_expires = ? WHERE id = ?"
+  ).run(tokenHash, expiresAt, user.id);
+
+  return { token, expiresAt };
+}
+
+/**
+ * Completes a local SQLite password reset using a verified single-use token,
+ * replacing the salted scrypt hash and revoking token reuse immediately.
+ */
+export function completeLocalPasswordReset(params: {
+  token: string;
+  newPassword: string;
+}): { ok: boolean; error?: string } {
+  if (isSupabaseServerConfigured()) {
+    return { ok: false, error: "Use cloud recovery session to update password." };
+  }
+  const rawToken = params.token.trim();
+  if (!/^[a-f0-9]{64}$/i.test(rawToken)) {
+    return { ok: false, error: "Invalid or expired password reset link." };
+  }
+  if (!params.newPassword || params.newPassword.length < 8) {
+    return { ok: false, error: "New password must be at least 8 characters long." };
+  }
+
+  const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
+  const db = getLocalSqlite();
+  const row = db
+    .prepare(
+      "SELECT id, reset_token_expires FROM auth_users WHERE reset_token = ?"
+    )
+    .get(tokenHash) as { id?: string; reset_token_expires?: string } | undefined;
+
+  if (!row?.id || !row.reset_token_expires) {
+    return { ok: false, error: "Invalid or expired password reset link." };
+  }
+  if (Date.now() > Date.parse(row.reset_token_expires)) {
+    db.prepare(
+      "UPDATE auth_users SET reset_token = NULL, reset_token_expires = NULL WHERE id = ?"
+    ).run(row.id);
+    return { ok: false, error: "This password reset link has expired. Request a new one." };
+  }
+
+  const nextHash = hashPasswordScrypt(params.newPassword);
+  db.prepare(
+    "UPDATE auth_users SET password_hash = ?, reset_token = NULL, reset_token_expires = NULL WHERE id = ?"
+  ).run(nextHash, row.id);
+  return { ok: true };
+}
+
+/* ============================================================================
+ * STORES (Server-side + Database-enforced Plan Quotas)
+ * ============================================================================ */
+
+export async function listUserStores(userId: string): Promise<MonitoredStore[]> {
+  if (isSupabaseServerConfigured()) {
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) return [];
+    const { data } = await supabase
+      .from("stores")
+      .select("*")
+      .eq("user_id", userId)
+      .order("created_at", { ascending: false });
+    return (data || []).map((r) => rowToStore(r as Record<string, unknown>));
+  }
+  const db = getLocalSqlite();
+  const rows = db
+    .prepare("SELECT * FROM stores WHERE user_id = ? ORDER BY created_at DESC")
+    .all(userId) as Record<string, unknown>[];
+  return rows.map(rowToStore);
+}
+
+export async function getMonitoredStoreById(storeId: string): Promise<MonitoredStore | null> {
+  if (!storeId) return null;
+  if (isSupabaseServerConfigured()) {
+    const admin = createSupabaseAdminClient();
+    const client = admin || (await createSupabaseServerClient());
+    if (!client) return null;
+    const { data } = await client.from("stores").select("*").eq("id", storeId).single();
+    return data ? rowToStore(data as Record<string, unknown>) : null;
+  }
+  const db = getLocalSqlite();
+  const row = db.prepare("SELECT * FROM stores WHERE id = ?").get(storeId) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? rowToStore(row) : null;
+}
+
+export async function addMonitoredStore(params: {
+  user: UserProfile;
+  domain: string;
+  label?: string;
+  alertEmail?: string;
+  expectedGa4Ids?: string[];
+  expectedMetaIds?: string[];
+  pinnedProductUrl?: string | null;
+}): Promise<{ store?: MonitoredStore; error?: string; code?: string }> {
+  const domain = normalizeDomain(params.domain);
+  if (!isValidDomain(domain)) {
+    return { error: "Enter a valid store domain (e.g. yourbrand.com)." };
+  }
+
+  const pinnedCheck = normalizePinnedProductUrl(params.pinnedProductUrl, domain);
+  if (pinnedCheck.error) {
+    return { error: pinnedCheck.error };
+  }
+
+  const existing = await listUserStores(params.user.id);
+  const limit = PLAN_LIMITS[params.user.plan_tier].storeLimit;
+
+  if (limit === 0) {
+    return {
+      error:
+        "Scheduled monitoring requires Starter ($49/mo), Agency ($99/mo), or Scale ($299/mo). Upgrade in Billing to add monitored stores.",
+      code: "UPGRADE_REQUIRED",
+    };
+  }
+  if (existing.length >= limit) {
+    return {
+      error: `Plan limit reached (${existing.length}/${limit} monitored stores). Upgrade to Agency ($99/mo · 15 stores) or Scale ($299/mo · 50 stores) in Billing.`,
+      code: "QUOTA_EXCEEDED",
+    };
+  }
+  if (existing.some((s) => s.domain === domain)) {
+    return { error: `${domain} is already in your monitored stores.` };
+  }
+
+  const id = generateId("st");
+  const now = new Date().toISOString();
+  const label = params.label?.trim() || domain;
+  const alertEmail = params.alertEmail?.trim().toLowerCase() || params.user.email;
+  const expGa4 = serializeIdList(params.expectedGa4Ids);
+  const expMeta = serializeIdList(params.expectedMetaIds);
+
+  if (isSupabaseServerConfigured()) {
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) return { error: "Database unavailable." };
+    const { data, error } = await supabase
+      .from("stores")
+      .insert({
+        id,
+        user_id: params.user.id,
+        domain,
+        label,
+        alert_email: alertEmail,
+        alerts_enabled: true,
+        expected_ga4_ids: expGa4,
+        expected_meta_ids: expMeta,
+        pinned_product_url: pinnedCheck.url,
+        last_status: "pending",
+        last_bug_count: 0,
+      })
+      .select("*")
+      .single();
+    if (error) return { error: error.message };
+    return { store: rowToStore(data as Record<string, unknown>) };
+  }
+
+  const db = getLocalSqlite();
+  db.prepare(
+    `INSERT INTO stores (id, user_id, domain, label, alert_email, alerts_enabled, expected_ga4_ids, expected_meta_ids, pinned_product_url, last_status, last_bug_count, created_at)
+     VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, 'pending', 0, ?)`
+  ).run(
+    id,
+    params.user.id,
+    domain,
+    label,
+    alertEmail,
+    expGa4,
+    expMeta,
+    pinnedCheck.url,
+    now
+  );
+
+  const row = db.prepare("SELECT * FROM stores WHERE id = ?").get(id) as Record<string, unknown>;
+  return { store: rowToStore(row) };
+}
+
+export async function removeMonitoredStore(userId: string, storeId: string): Promise<boolean> {
+  if (isSupabaseServerConfigured()) {
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) return false;
+    const { error } = await supabase
+      .from("stores")
+      .delete()
+      .eq("id", storeId)
+      .eq("user_id", userId);
+    return !error;
+  }
+  const db = getLocalSqlite();
+  const res = db
+    .prepare("DELETE FROM stores WHERE id = ? AND user_id = ?")
+    .run(storeId, userId);
+  return Number(res.changes) > 0;
+}
+
+export async function updateMonitoredStore(params: {
+  userId: string;
+  storeId: string;
+  alertsEnabled?: boolean;
+  alertEmail?: string;
+  label?: string;
+  expectedGa4Ids?: string[];
+  expectedMetaIds?: string[];
+  pinnedProductUrl?: string | null;
+}): Promise<{ store?: MonitoredStore; error?: string }> {
+  if (
+    params.alertEmail !== undefined &&
+    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(params.alertEmail.trim().toLowerCase())
+  ) {
+    return { error: "Enter a valid alert email address." };
+  }
+
+  if (isSupabaseServerConfigured()) {
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) return { error: "Database unavailable." };
+
+    const { data: existing } = await supabase
+      .from("stores")
+      .select("domain")
+      .eq("id", params.storeId)
+      .eq("user_id", params.userId)
+      .single();
+    if (!existing) return { error: "Store not found." };
+
+    const updateObj: Record<string, unknown> = {};
+    if (params.alertsEnabled !== undefined) updateObj.alerts_enabled = params.alertsEnabled;
+    if (params.alertEmail !== undefined) updateObj.alert_email = params.alertEmail.trim().toLowerCase();
+    if (params.label !== undefined) updateObj.label = params.label.trim().slice(0, 80);
+    if (params.expectedGa4Ids !== undefined)
+      updateObj.expected_ga4_ids = serializeIdList(params.expectedGa4Ids);
+    if (params.expectedMetaIds !== undefined)
+      updateObj.expected_meta_ids = serializeIdList(params.expectedMetaIds);
+    if (params.pinnedProductUrl !== undefined) {
+      const check = normalizePinnedProductUrl(params.pinnedProductUrl, String(existing.domain));
+      if (check.error) return { error: check.error };
+      updateObj.pinned_product_url = check.url;
+    }
+
+    const { data, error } = await supabase
+      .from("stores")
+      .update(updateObj)
+      .eq("id", params.storeId)
+      .eq("user_id", params.userId)
+      .select("*")
+      .single();
+    if (error || !data) return { error: "Store not found." };
+    return { store: rowToStore(data as Record<string, unknown>) };
+  }
+
+  const db = getLocalSqlite();
+  const current = db
+    .prepare("SELECT * FROM stores WHERE id = ? AND user_id = ?")
+    .get(params.storeId, params.userId) as Record<string, unknown> | undefined;
+  if (!current) return { error: "Store not found." };
+
+  const domain = String(current.domain);
+  const nextAlerts =
+    params.alertsEnabled !== undefined
+      ? params.alertsEnabled
+        ? 1
+        : 0
+      : Number(current.alerts_enabled);
+  const nextEmail =
+    params.alertEmail !== undefined
+      ? params.alertEmail.trim().toLowerCase()
+      : String(current.alert_email);
+  const nextLabel =
+    params.label !== undefined
+      ? params.label.trim().slice(0, 80) || domain
+      : String(current.label);
+  const nextExpGa4 =
+    params.expectedGa4Ids !== undefined
+      ? serializeIdList(params.expectedGa4Ids)
+      : String(current.expected_ga4_ids || "");
+  const nextExpMeta =
+    params.expectedMetaIds !== undefined
+      ? serializeIdList(params.expectedMetaIds)
+      : String(current.expected_meta_ids || "");
+
+  let nextPinned = current.pinned_product_url ? String(current.pinned_product_url) : null;
+  if (params.pinnedProductUrl !== undefined) {
+    const check = normalizePinnedProductUrl(params.pinnedProductUrl, domain);
+    if (check.error) return { error: check.error };
+    nextPinned = check.url;
+  }
+
+  db.prepare(
+    `UPDATE stores
+     SET alerts_enabled = ?, alert_email = ?, label = ?, expected_ga4_ids = ?, expected_meta_ids = ?, pinned_product_url = ?
+     WHERE id = ? AND user_id = ?`
+  ).run(
+    nextAlerts,
+    nextEmail,
+    nextLabel,
+    nextExpGa4,
+    nextExpMeta,
+    nextPinned,
+    params.storeId,
+    params.userId
+  );
+
+  const updated = db
+    .prepare("SELECT * FROM stores WHERE id = ? AND user_id = ?")
+    .get(params.storeId, params.userId) as Record<string, unknown>;
+  return { store: rowToStore(updated) };
+}
+
+export async function recordPartnerClick(partnerCode: string): Promise<void> {
+  const clean = partnerCode.trim().toLowerCase();
+  if (!/^[a-z0-9_-]{3,24}$/.test(clean)) return;
+
+  if (isSupabaseServerConfigured()) {
+    const admin = createSupabaseAdminClient();
+    if (!admin) return;
+    await admin.from("partner_clicks").insert({
+      id: generateId("clk"),
+      partner_code: clean,
+    });
+    return;
+  }
+
+  const db = getLocalSqlite();
+  db.prepare("INSERT INTO partner_clicks (id, partner_code, created_at) VALUES (?, ?, ?)").run(
+    generateId("clk"),
+    clean,
+    new Date().toISOString()
+  );
+}
+
+/* ============================================================================
+ * SCANS (Public Free Hero Audits + Protected Store Scans + Recurring Cron)
+ * ============================================================================ */
+
+async function recoverStaleScanIfNeeded(scan: ScanRecord): Promise<ScanRecord> {
+  if (scan.status !== "queued" && scan.status !== "running") {
+    return scan;
+  }
+
+  // Respect explicit worker lease expiration so active scheduled batches (up to 25m)
+  // are NEVER prematurely marked failed by a 5-minute dashboard read.
+  const leaseMs = scan.lease_expires_at
+    ? Date.parse(scan.lease_expires_at)
+    : Date.parse(scan.created_at) +
+      (scan.execution_mode === "scheduled" ? SCHEDULED_LEASE_MS : ON_DEMAND_LEASE_MS);
+
+  if (!Number.isFinite(leaseMs) || Date.now() <= leaseMs) {
+    return scan;
+  }
+
+  const timeoutMsg =
+    "Browser scan lease expired waiting for the headless runner to finish. Click Re-run or Scan to retry.";
+  await updateScanRecord(scan.id, {
+    status: "failed",
+    errorMessage: timeoutMsg,
+    storeId: scan.store_id,
+    domain: scan.domain,
+  });
+
+  return {
+    ...scan,
+    status: "failed",
+    error_message: timeoutMsg,
+    completed_at: new Date().toISOString(),
+  };
+}
+
+export async function hasActiveStoreScan(storeId: string): Promise<boolean> {
+  const nowIso = new Date().toISOString();
+  if (isSupabaseServerConfigured()) {
+    const admin = requireCloudAdmin();
+    const { data, error } = await admin
+      .from("scans")
+      .select("id, created_at, execution_mode, lease_expires_at")
+      .eq("store_id", storeId)
+      .in("status", ["queued", "running"])
+      .limit(5);
+    if (error) throw new Error(`Cloud scan lock lookup failed: ${error.message}`);
+    const nowMs = Date.now();
+    return (data || []).some((row) => {
+      const leaseMs = row.lease_expires_at
+        ? Date.parse(String(row.lease_expires_at))
+        : Date.parse(String(row.created_at)) +
+          (row.execution_mode === "scheduled" ? SCHEDULED_LEASE_MS : ON_DEMAND_LEASE_MS);
+      return Number.isFinite(leaseMs) && leaseMs > nowMs;
+    });
+  }
+
+  const db = getLocalSqlite();
+  const row = db
+    .prepare(
+      `SELECT id FROM scans
+       WHERE store_id = ?
+         AND status IN ('queued', 'running')
+         AND (lease_expires_at IS NULL OR lease_expires_at > ?)
+       LIMIT 1`
+    )
+    .get(storeId, nowIso);
+  return Boolean(row);
+}
+
+export async function createScanRecord(params: {
+  domain: string;
+  userId?: string | null;
+  storeId?: string | null;
+  requesterIp?: string | null;
+  retestOfScanId?: string | null;
+  executionMode?: "ondemand" | "scheduled";
+  initialStatus?: ScanRecord["status"];
+}): Promise<ScanRecord> {
+  const id = generateId("rpt");
+  const domain = normalizeDomain(params.domain);
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  const initialStatus = params.initialStatus || "queued";
+  const executionMode = params.executionMode || "ondemand";
+  const leaseExpiresAt = new Date(
+    nowMs + (executionMode === "scheduled" ? SCHEDULED_LEASE_MS : ON_DEMAND_LEASE_MS)
+  ).toISOString();
+
+  if (isSupabaseServerConfigured()) {
+    const admin = requireCloudAdmin();
+    const { data, error } = await admin
+      .from("scans")
+      .insert({
+        id,
+        domain,
+        user_id: params.userId || null,
+        store_id: params.storeId || null,
+        requester_ip: params.requesterIp || null,
+        retest_of_scan_id: params.retestOfScanId || null,
+        execution_mode: executionMode,
+        lease_expires_at: leaseExpiresAt,
+        status: initialStatus,
+        bug_count: 0,
+        bugs_json: [],
+      })
+      .select("*")
+      .single();
+    if (error || !data) {
+      throw new Error(
+        `Cloud scan persistence failed: ${error?.message || "No row returned"}`
+      );
+    }
+    return rowToScan(data as Record<string, unknown>);
+  }
+
+  const db = getLocalSqlite();
+  db.prepare(
+    `INSERT INTO scans (id, store_id, user_id, requester_ip, retest_of_scan_id, execution_mode, lease_expires_at, domain, status, bug_count, bugs_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '[]', ?)`
+  ).run(
+    id,
+    params.storeId || null,
+    params.userId || null,
+    params.requesterIp || null,
+    params.retestOfScanId || null,
+    executionMode,
+    leaseExpiresAt,
+    domain,
+    initialStatus,
+    now
+  );
+
+  const row = db.prepare("SELECT * FROM scans WHERE id = ?").get(id) as Record<string, unknown>;
+  return rowToScan(row);
+}
+
+/**
+ * Persistent rolling 24-hour audit counter backed by Postgres/SQLite so the
+ * advertised "3 live audits / day" Free quota is enforced reliably across restarts
+ * and serverless instances.
+ */
+export async function countRecentScans24h(params: {
+  userId?: string | null;
+  requesterIp?: string | null;
+}): Promise<number> {
+  const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+
+  if (isSupabaseServerConfigured()) {
+    const admin = requireCloudAdmin();
+
+    if (params.userId) {
+      const { count, error } = await admin
+        .from("scans")
+        .select("id", { count: "exact", head: true })
+        .eq("user_id", params.userId)
+        .eq("execution_mode", "ondemand")
+        .gte("created_at", sinceIso);
+      if (error) throw new Error(`Cloud quota check failed: ${error.message}`);
+      return count || 0;
+    }
+
+    if (params.requesterIp) {
+      const { count, error } = await admin
+        .from("scans")
+        .select("id", { count: "exact", head: true })
+        .eq("requester_ip", params.requesterIp)
+        .eq("execution_mode", "ondemand")
+        .gte("created_at", sinceIso);
+      if (error) throw new Error(`Cloud quota check failed: ${error.message}`);
+      return count || 0;
+    }
+    return 0;
+  }
+
+  const db = getLocalSqlite();
+  if (params.userId) {
+    const row = db
+      .prepare(
+        "SELECT COUNT(*) as c FROM scans WHERE user_id = ? AND execution_mode = 'ondemand' AND created_at >= ?"
+      )
+      .get(params.userId, sinceIso) as { c: number } | undefined;
+    return Number(row?.c || 0);
+  }
+  if (params.requesterIp) {
+    const row = db
+      .prepare(
+        "SELECT COUNT(*) as c FROM scans WHERE requester_ip = ? AND execution_mode = 'ondemand' AND created_at >= ?"
+      )
+      .get(params.requesterIp, sinceIso) as { c: number } | undefined;
+    return Number(row?.c || 0);
+  }
+  return 0;
+}
+
+export async function getScanRecord(scanId: string): Promise<ScanRecord | null> {
+  if (SAMPLE_AUDITS[scanId]) {
+    return SAMPLE_AUDITS[scanId];
+  }
+
+  if (isSupabaseServerConfigured()) {
+    const admin = requireCloudAdmin();
+    const { data, error } = await admin.from("scans").select("*").eq("id", scanId).single();
+    if (error || !data) return null;
+    return recoverStaleScanIfNeeded(rowToScan(data as Record<string, unknown>));
+  }
+
+  const db = getLocalSqlite();
+  const row = db.prepare("SELECT * FROM scans WHERE id = ?").get(scanId) as
+    | Record<string, unknown>
+    | undefined;
+  if (!row) return null;
+  return recoverStaleScanIfNeeded(rowToScan(row));
+}
+
+export async function listUserScans(userId: string, limit = 20): Promise<ScanRecord[]> {
+  if (isSupabaseServerConfigured()) {
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) return [];
+    const { data } = await supabase
+      .from("scans")
+      .select("*")
+      .eq("user_id", userId)
+      .order("created_at", { ascending: false })
+      .limit(limit);
+    const parsed = (data || []).map((r) => rowToScan(r as Record<string, unknown>));
+    return Promise.all(parsed.map(recoverStaleScanIfNeeded));
+  }
+  const db = getLocalSqlite();
+  const rows = db
+    .prepare("SELECT * FROM scans WHERE user_id = ? ORDER BY created_at DESC LIMIT ?")
+    .all(userId, limit) as Record<string, unknown>[];
+  const parsed = rows.map(rowToScan);
+  return Promise.all(parsed.map(recoverStaleScanIfNeeded));
+}
+
+export type AlertDecision =
+  | "send_regression"
+  | "send_recovery"
+  | "suppress_duplicate"
+  | "none";
+
+/**
+ * Updates scan status & store health WITHOUT suppressing alerts prior to confirmed delivery.
+ * - Failed scans update `last_attempt_at` & `consecutive_failures` WITHOUT advancing
+ *   `last_scanned_at`, allowing automatic independent retries.
+ * - Callers MUST invoke `commitStoreAlertDelivery()` ONLY AFTER `sendTransactionalEmail()`
+ *   returns `{ sent: true }`, guaranteeing failed emails never suppress incidents for 24h.
+ */
+export async function updateScanRecord(
+  scanId: string,
+  patch: {
+    status: ScanRecord["status"];
+    bugCount?: number;
+    summary?: ScanSummary | null;
+    bugs?: TelemetryBug[];
+    proofPngUrl?: string | null;
+    errorMessage?: string | null;
+    storeId?: string | null;
+    domain?: string | null;
+  }
+): Promise<{
+  alertEmail: string | null;
+  alertsEnabled: boolean;
+  alertDecision: AlertDecision;
+  pendingFingerprint: string | null;
+}> {
+  const completedAt =
+    patch.status === "completed" || patch.status === "failed"
+      ? new Date().toISOString()
+      : null;
+
+  let resolvedHealth: MonitoredStore["last_status"] | null = null;
+  let resolvedCriticalCount = patch.bugCount ?? 0;
+  const currentFingerprint =
+    patch.status === "completed"
+      ? computeCriticalFingerprint(patch.bugs ?? [])
+      : "";
+
+  if (patch.status === "completed") {
+    const coverage = evaluateScanCoverage({
+      domain: patch.domain || "",
+      status: "completed",
+      summary: patch.summary ?? null,
+      bugs: patch.bugs ?? [],
+      bug_count: patch.bugCount ?? 0,
+    });
+    resolvedHealth = coverage.storeHealthStatus;
+    resolvedCriticalCount = coverage.criticalCount;
+  } else if (patch.status === "failed") {
+    resolvedHealth = "warn";
+  }
+
+  const evaluateStoreTransition = (storeRow: Record<string, unknown> | undefined) => {
+    const alertEmail = storeRow?.alert_email ? String(storeRow.alert_email) : null;
+    const alertsEnabled = Boolean(storeRow?.alerts_enabled);
+    const prevFp = storeRow?.last_alerted_fingerprint
+      ? String(storeRow.last_alerted_fingerprint)
+      : "";
+    const prevAlertedMs = storeRow?.last_alerted_at
+      ? Date.parse(String(storeRow.last_alerted_at))
+      : 0;
+    const hoursSinceAlert =
+      prevAlertedMs && Number.isFinite(prevAlertedMs)
+        ? (Date.now() - prevAlertedMs) / (60 * 60 * 1000)
+        : 999;
+
+    let alertDecision: AlertDecision = "none";
+    let pendingFingerprint: string | null = null;
+
+    if (patch.status === "completed") {
+      if (currentFingerprint) {
+        if (currentFingerprint !== prevFp || hoursSinceAlert >= 24) {
+          alertDecision = alertsEnabled && alertEmail ? "send_regression" : "none";
+          pendingFingerprint = currentFingerprint;
+        } else {
+          alertDecision = "suppress_duplicate";
+          pendingFingerprint = prevFp;
+        }
+      } else if (resolvedHealth === "pass" && prevFp) {
+        alertDecision = alertsEnabled && alertEmail ? "send_recovery" : "none";
+        pendingFingerprint = null;
+      }
+    }
+
+    const curExpGa4 = parseIdList(storeRow?.expected_ga4_ids);
+    const curExpMeta = parseIdList(storeRow?.expected_meta_ids);
+    const nextExpGa4 =
+      curExpGa4.length > 0
+        ? serializeIdList(curExpGa4)
+        : patch.status === "completed" && (patch.summary?.ga4Ids?.length || 0) > 0
+          ? serializeIdList(patch.summary?.ga4Ids)
+          : "";
+    const nextExpMeta =
+      curExpMeta.length > 0
+        ? serializeIdList(curExpMeta)
+        : patch.status === "completed" && (patch.summary?.metaIds?.length || 0) > 0
+          ? serializeIdList(patch.summary?.metaIds)
+          : "";
+
+    const curPinned = storeRow?.pinned_product_url
+      ? String(storeRow.pinned_product_url)
+      : null;
+    const nextPinned =
+      curPinned ||
+      (patch.status === "completed" &&
+      patch.summary?.productFound &&
+      patch.summary?.atcConfirmed &&
+      patch.summary?.productUrl
+        ? patch.summary.productUrl
+        : null);
+
+    const prevConsecFailures = Number(storeRow?.consecutive_failures ?? 0);
+    const nextConsecFailures =
+      patch.status === "failed"
+        ? prevConsecFailures + 1
+        : patch.status === "completed"
+          ? 0
+          : prevConsecFailures;
+    const nextLastScannedAt =
+      patch.status === "completed"
+        ? completedAt
+        : storeRow?.last_scanned_at
+          ? String(storeRow.last_scanned_at)
+          : null;
+
+    return {
+      alertEmail,
+      alertsEnabled,
+      alertDecision,
+      pendingFingerprint,
+      nextExpGa4,
+      nextExpMeta,
+      nextPinned,
+      nextConsecFailures,
+      nextLastScannedAt,
+    };
+  };
+
+  if (isSupabaseServerConfigured()) {
+    const admin = requireCloudAdmin();
+    const { error: scanErr } = await admin
+      .from("scans")
+      .update({
+        status: patch.status,
+        bug_count: resolvedCriticalCount,
+        summary_json: patch.summary ?? null,
+        bugs_json: patch.bugs ?? [],
+        proof_png_url: patch.proofPngUrl ?? null,
+        error_message: patch.errorMessage ?? null,
+        completed_at: completedAt,
+      })
+      .eq("id", scanId);
+    if (scanErr) throw new Error(`Cloud scan update failed: ${scanErr.message}`);
+
+    if (patch.storeId) {
+      const { data: st } = await admin
+        .from("stores")
+        .select("*")
+        .eq("id", patch.storeId)
+        .single();
+      const meta = evaluateStoreTransition(
+        (st as Record<string, unknown>) || undefined
+      );
+
+      if (resolvedHealth) {
+        const { error: stErr } = await admin
+          .from("stores")
+          .update({
+            last_status: resolvedHealth,
+            last_bug_count: resolvedCriticalCount,
+            last_scan_id: scanId,
+            last_scanned_at: meta.nextLastScannedAt,
+            last_attempt_at: completedAt,
+            consecutive_failures: meta.nextConsecFailures,
+            expected_ga4_ids: meta.nextExpGa4,
+            expected_meta_ids: meta.nextExpMeta,
+            pinned_product_url: meta.nextPinned,
+          })
+          .eq("id", patch.storeId);
+        if (stErr) throw new Error(`Cloud store update failed: ${stErr.message}`);
+      }
+      return {
+        alertEmail: meta.alertEmail,
+        alertsEnabled: meta.alertsEnabled,
+        alertDecision: meta.alertDecision,
+        pendingFingerprint: meta.pendingFingerprint,
+      };
+    }
+    return {
+      alertEmail: null,
+      alertsEnabled: false,
+      alertDecision: "none",
+      pendingFingerprint: null,
+    };
+  }
+
+  const db = getLocalSqlite();
+  db.prepare(
+    `UPDATE scans
+     SET status = ?, bug_count = ?, summary_json = ?, bugs_json = ?, proof_png_url = ?, error_message = ?, completed_at = ?
+     WHERE id = ?`
+  ).run(
+    patch.status,
+    resolvedCriticalCount,
+    patch.summary ? JSON.stringify(patch.summary) : null,
+    JSON.stringify(patch.bugs ?? []),
+    patch.proofPngUrl ?? null,
+    patch.errorMessage ?? null,
+    completedAt,
+    scanId
+  );
+
+  if (patch.storeId) {
+    const st = db
+      .prepare("SELECT * FROM stores WHERE id = ?")
+      .get(patch.storeId) as Record<string, unknown> | undefined;
+    const meta = evaluateStoreTransition(st);
+
+    if (resolvedHealth) {
+      db.prepare(
+        `UPDATE stores
+         SET last_status = ?, last_bug_count = ?, last_scan_id = ?, last_scanned_at = ?,
+             last_attempt_at = ?, consecutive_failures = ?,
+             expected_ga4_ids = ?, expected_meta_ids = ?, pinned_product_url = ?
+         WHERE id = ?`
+      ).run(
+        resolvedHealth,
+        resolvedCriticalCount,
+        scanId,
+        meta.nextLastScannedAt,
+        completedAt,
+        meta.nextConsecFailures,
+        meta.nextExpGa4,
+        meta.nextExpMeta,
+        meta.nextPinned,
+        patch.storeId
+      );
+    }
+
+    return {
+      alertEmail: meta.alertEmail,
+      alertsEnabled: meta.alertsEnabled,
+      alertDecision: meta.alertDecision,
+      pendingFingerprint: meta.pendingFingerprint,
+    };
+  }
+  return {
+    alertEmail: null,
+    alertsEnabled: false,
+    alertDecision: "none",
+    pendingFingerprint: null,
+  };
+}
+
+/**
+ * Two-phase alert commit: persists `last_alerted_fingerprint` & `last_alerted_at`
+ * ONLY AFTER the email provider actually accepts delivery (`mailRes.sent === true`).
+ */
+export async function commitStoreAlertDelivery(
+  storeId: string,
+  params: { fingerprint: string | null; sentAt?: string }
+): Promise<void> {
+  const sentAt = params.sentAt || new Date().toISOString();
+  if (isSupabaseServerConfigured()) {
+    const admin = requireCloudAdmin();
+    const { error } = await admin
+      .from("stores")
+      .update({
+        last_alerted_fingerprint: params.fingerprint,
+        last_alerted_at: sentAt,
+      })
+      .eq("id", storeId);
+    if (error) throw new Error(`Cloud alert delivery commit failed: ${error.message}`);
+    return;
+  }
+
+  const db = getLocalSqlite();
+  db.prepare(
+    "UPDATE stores SET last_alerted_fingerprint = ?, last_alerted_at = ? WHERE id = ?"
+  ).run(params.fingerprint, sentAt, storeId);
+}
+
+/**
+ * Validates and persists a Proof Card PNG received from the remote GitHub Actions
+ * scanner webhook (uploads to Supabase Storage `pixelwarden-proofs` in cloud, or
+ * saves to `.data/proofs/` locally — NEVER silently forks cloud data onto local disk).
+ */
+export async function persistProofPngFromBase64(
+  scanId: string,
+  rawBase64: string
+): Promise<string | null> {
+  if (!/^[a-zA-Z0-9_-]{4,48}$/.test(scanId)) {
+    return null;
+  }
+  const cleanB64 = rawBase64
+    .trim()
+    .replace(/^data:image\/png;base64,/i, "")
+    .replace(/\s+/g, "");
+  if (!cleanB64) return null;
+
+  const buf = Buffer.from(cleanB64, "base64");
+  const isPngHeader =
+    buf.length >= 32 &&
+    buf.length <= 2_500_000 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a;
+
+  if (!isPngHeader) {
+    return null;
+  }
+
+  if (isSupabaseServerConfigured()) {
+    const admin = requireCloudAdmin();
+    const storagePath = `${scanId}.png`;
+    const { error } = await admin.storage
+      .from("pixelwarden-proofs")
+      .upload(storagePath, buf, {
+        contentType: "image/png",
+        upsert: true,
+      });
+    if (error) {
+      throw new Error(`Cloud Proof PNG upload failed: ${error.message}`);
+    }
+    const { data } = admin.storage
+      .from("pixelwarden-proofs")
+      .getPublicUrl(storagePath);
+    return data?.publicUrl || null;
+  }
+
+  try {
+    fs.mkdirSync(LOCAL_PROOFS_DIR, { recursive: true });
+    fs.writeFileSync(path.join(LOCAL_PROOFS_DIR, `${scanId}.png`), buf);
+    return `/api/proofs/${scanId}`;
+  } catch {
+    return null;
+  }
+}
+
+export interface DueMonitoredStoreJob {
+  scanId: string;
+  storeId: string;
+  domain: string;
+  pinnedProductUrl: string | null;
+  alertEmail: string | null;
+  alertsEnabled: boolean;
+  planTier: PlanTier;
+}
+
+const PLAN_SWEEP_INTERVAL_MS: Record<Exclude<PlanTier, "free">, number> = {
+  scale: 355 * 60 * 1000, // 6h sweeps (4x daily, sustainable unit economics)
+  agency: 715 * 60 * 1000, // 12h sweeps (twice daily + fair-use deploy retests)
+  starter: 1435 * 60 * 1000, // 24h sweeps (daily)
+};
+const FAILURE_RETRY_DELAY_MS = 55 * 60 * 1000; // Independent 1h retry for transient failures (max 3 retries)
+
+/**
+ * Atomically claims all active paid monitored stores due for a scheduled sweep
+ * (Scale = 6h, Agency = 12h, Starter = 24h) OR eligible for an independent failure retry,
+ * respects full 25-minute batch leases, and returns the claimed jobs.
+ */
+export async function listDueMonitoredStoresAndCreateScans(
+  maxBatch = 40
+): Promise<DueMonitoredStoreJob[]> {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const leaseExpiresAt = new Date(nowMs + SCHEDULED_LEASE_MS).toISOString();
+
+  type CandidateStore = {
+    id: string;
+    user_id: string;
+    domain: string;
+    pinned_product_url: string | null;
+    alert_email: string | null;
+    alerts_enabled: boolean;
+    last_scanned_at: string | null;
+    last_attempt_at: string | null;
+    consecutive_failures: number;
+    plan_tier: PlanTier;
+  };
+
+  const isStoreDue = (st: CandidateStore): boolean => {
+    if (st.plan_tier === "free") return false;
+    // Independent failure retry: retry failed stores after ~1h (up to 3 consecutive retries)
+    if (st.consecutive_failures > 0 && st.consecutive_failures < 3) {
+      const attemptMs = st.last_attempt_at ? Date.parse(st.last_attempt_at) : 0;
+      if (!attemptMs || !Number.isFinite(attemptMs) || nowMs - attemptMs >= FAILURE_RETRY_DELAY_MS) {
+        return true;
+      }
+    }
+    const intervalMs = PLAN_SWEEP_INTERVAL_MS[st.plan_tier];
+    const lastMs = st.last_scanned_at ? Date.parse(st.last_scanned_at) : 0;
+    return !st.last_scanned_at || !Number.isFinite(lastMs) || nowMs - lastMs >= intervalMs;
+  };
+
+  if (isSupabaseServerConfigured()) {
+    const admin = requireCloudAdmin();
+    const [{ data: profiles }, { data: stores }, { data: activeScans }] =
+      await Promise.all([
+        admin
+          .from("profiles")
+          .select("id, plan_tier, plan_status")
+          .eq("plan_status", "active")
+          .in("plan_tier", ["starter", "agency", "scale", "store"]),
+        admin
+          .from("stores")
+          .select(
+            "id, user_id, domain, pinned_product_url, alert_email, alerts_enabled, last_scanned_at, last_attempt_at, consecutive_failures"
+          ),
+        admin
+          .from("scans")
+          .select("store_id, created_at, execution_mode, lease_expires_at")
+          .in("status", ["queued", "running"])
+          .not("store_id", "is", null),
+      ]);
+
+    const tierByUser = new Map<string, PlanTier>();
+    for (const p of profiles || []) {
+      const t = normalizePlanTier(p.plan_tier);
+      if (t !== "free") tierByUser.set(String(p.id), t);
+    }
+
+    const inFlightStoreIds = new Set<string>();
+    for (const sc of activeScans || []) {
+      const leaseMs = sc.lease_expires_at
+        ? Date.parse(String(sc.lease_expires_at))
+        : Date.parse(String(sc.created_at)) +
+          (sc.execution_mode === "scheduled" ? SCHEDULED_LEASE_MS : ON_DEMAND_LEASE_MS);
+      if (sc.store_id && Number.isFinite(leaseMs) && leaseMs > nowMs) {
+        inFlightStoreIds.add(String(sc.store_id));
+      }
+    }
+
+    const candidates: CandidateStore[] = [];
+    for (const st of stores || []) {
+      const tier = tierByUser.get(String(st.user_id));
+      if (!tier) continue;
+      candidates.push({
+        id: String(st.id),
+        user_id: String(st.user_id),
+        domain: String(st.domain),
+        pinned_product_url: st.pinned_product_url ? String(st.pinned_product_url) : null,
+        alert_email: st.alert_email ? String(st.alert_email) : null,
+        alerts_enabled: Boolean(st.alerts_enabled),
+        last_scanned_at: st.last_scanned_at ? String(st.last_scanned_at) : null,
+        last_attempt_at: st.last_attempt_at ? String(st.last_attempt_at) : null,
+        consecutive_failures: Number(st.consecutive_failures ?? 0),
+        plan_tier: tier,
+      });
+    }
+
+    candidates.sort((a, b) => {
+      const ta = a.last_scanned_at ? Date.parse(a.last_scanned_at) : 0;
+      const tb = b.last_scanned_at ? Date.parse(b.last_scanned_at) : 0;
+      return ta - tb;
+    });
+
+    const dueJobs: DueMonitoredStoreJob[] = [];
+    for (const st of candidates) {
+      if (dueJobs.length >= maxBatch) break;
+      if (inFlightStoreIds.has(st.id) || !isStoreDue(st)) continue;
+
+      const scan = await createScanRecord({
+        domain: st.domain,
+        userId: st.user_id,
+        storeId: st.id,
+        executionMode: "scheduled",
+        initialStatus: "running",
+      });
+      dueJobs.push({
+        scanId: scan.id,
+        storeId: st.id,
+        domain: st.domain,
+        pinnedProductUrl: st.pinned_product_url,
+        alertEmail: st.alerts_enabled ? st.alert_email : null,
+        alertsEnabled: st.alerts_enabled,
+        planTier: st.plan_tier,
+      });
+    }
+    return dueJobs;
+  }
+
+  // Local SQLite atomic transactional claim (prevents duplicate claims on simultaneous cron calls)
+  const db = getLocalSqlite();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const rows = db
+      .prepare(
+        `SELECT s.id, s.user_id, s.domain, s.pinned_product_url, s.alert_email, s.alerts_enabled,
+                s.last_scanned_at, s.last_attempt_at, s.consecutive_failures, p.plan_tier
+         FROM stores s
+         INNER JOIN profiles p ON p.id = s.user_id
+         WHERE p.plan_status = 'active' AND p.plan_tier IN ('starter', 'agency', 'scale', 'store')`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const activeRows = db
+      .prepare(
+        `SELECT DISTINCT store_id FROM scans
+         WHERE store_id IS NOT NULL
+           AND status IN ('queued', 'running')
+           AND (lease_expires_at IS NULL OR lease_expires_at > ?)`
+      )
+      .all(nowIso) as Array<{ store_id?: string }>;
+
+    const inFlightStoreIds = new Set<string>();
+    for (const r of activeRows) {
+      if (r.store_id) inFlightStoreIds.add(String(r.store_id));
+    }
+
+    const candidates: CandidateStore[] = [];
+    for (const r of rows) {
+      const tier = normalizePlanTier(r.plan_tier);
+      if (tier === "free") continue;
+      candidates.push({
+        id: String(r.id),
+        user_id: String(r.user_id),
+        domain: String(r.domain),
+        pinned_product_url: r.pinned_product_url ? String(r.pinned_product_url) : null,
+        alert_email: r.alert_email ? String(r.alert_email) : null,
+        alerts_enabled: Boolean(r.alerts_enabled),
+        last_scanned_at: r.last_scanned_at ? String(r.last_scanned_at) : null,
+        last_attempt_at: r.last_attempt_at ? String(r.last_attempt_at) : null,
+        consecutive_failures: Number(r.consecutive_failures ?? 0),
+        plan_tier: tier,
+      });
+    }
+
+    candidates.sort((a, b) => {
+      const ta = a.last_scanned_at ? Date.parse(a.last_scanned_at) : 0;
+      const tb = b.last_scanned_at ? Date.parse(b.last_scanned_at) : 0;
+      return ta - tb;
+    });
+
+    const insertScanStmt = db.prepare(
+      `INSERT INTO scans (id, store_id, user_id, execution_mode, lease_expires_at, domain, status, bug_count, bugs_json, created_at)
+       VALUES (?, ?, ?, 'scheduled', ?, ?, 'running', 0, '[]', ?)`
+    );
+
+    const dueJobs: DueMonitoredStoreJob[] = [];
+    for (const st of candidates) {
+      if (dueJobs.length >= maxBatch) break;
+      if (inFlightStoreIds.has(st.id) || !isStoreDue(st)) continue;
+
+      const scanId = generateId("rpt");
+      insertScanStmt.run(scanId, st.id, st.user_id, leaseExpiresAt, st.domain, nowIso);
+      dueJobs.push({
+        scanId,
+        storeId: st.id,
+        domain: st.domain,
+        pinnedProductUrl: st.pinned_product_url,
+        alertEmail: st.alerts_enabled ? st.alert_email : null,
+        alertsEnabled: st.alerts_enabled,
+        planTier: st.plan_tier,
+      });
+    }
+    db.exec("COMMIT");
+    return dueJobs;
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {}
+    throw err;
+  }
+}
+
+export interface StoreIncidentEvent {
+  code: string;
+  pixelId: string | null;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  resolvedAt: string | null;
+  status: "active" | "resolved";
+  scanId: string;
+}
+
+export interface StoreHealthHistory {
+  store: MonitoredStore;
+  recentScans: ScanRecord[];
+  metrics7d: {
+    totalChecks: number;
+    verifiedPasses: number;
+    criticalFailures: number;
+    partialOrFailed: number;
+    cleanRatePct: number;
+  };
+  incidents: StoreIncidentEvent[];
+  weeklySummaryText: string;
+}
+
+/**
+ * Strict Evidence Gate for Incident Resolution (P0 Trust Fix):
+ * An open incident may ONLY be marked resolved when a later completed scan
+ * actually exercised the exact funnel stage and tracking system that failed.
+ * A homepage-only or partial scan NEVER resolves an Add-to-Cart or missing-pixel incident.
+ */
+function didScanExerciseIncidentStage(
+  scan: ScanRecord,
+  incidentCode: string,
+  incidentPixelId: string | null
+): boolean {
+  if (scan.status !== "completed" || !scan.summary) return false;
+  const cov = evaluateScanCoverage(scan);
+  const summary = scan.summary;
+  const code = incidentCode.toUpperCase();
+
+  // Baseline missing-pixel bugs require observing THAT EXACT pixel ID firing again
+  if (code === "EXPECTED_GA4_PIXEL_MISSING") {
+    if (!incidentPixelId) return summary.ga4Ids.length > 0 && summary.ga4HitCount > 0;
+    return summary.ga4Ids
+      .map((id) => id.toUpperCase())
+      .includes(incidentPixelId.toUpperCase());
+  }
+  if (code === "EXPECTED_META_PIXEL_MISSING") {
+    if (!incidentPixelId) return summary.metaIds.length > 0 && summary.metaHitCount > 0;
+    return summary.metaIds.includes(incidentPixelId);
+  }
+
+  // Cart / AddToCart / DataLayer bugs require CONFIRMED cart mutation + relevant pixel family
+  if (
+    code.includes("ADDTOCART") ||
+    code.includes("ADD_TO_CART") ||
+    code.includes("DATALAYER")
+  ) {
+    if (!cov.productPageVerified || !cov.cartMutationVerified) return false;
+    if (code.startsWith("META_")) return summary.metaHitCount > 0;
+    if (code.startsWith("GA4_") || code.startsWith("DATALAYER_")) {
+      return summary.ga4HitCount > 0;
+    }
+    return cov.pixelsDetected;
+  }
+
+  // Product-page / ViewContent bugs require product page verified + relevant tag family
+  if (code.includes("VIEWCONTENT") || code.includes("VIEW_ITEM")) {
+    if (!cov.productPageVerified) return false;
+    if (code.startsWith("META_")) return summary.metaHitCount > 0;
+    if (code.startsWith("GA4_")) return summary.ga4HitCount > 0;
+    return cov.pixelsDetected;
+  }
+
+  // PageView / GTM / general bugs require full 4/4 verified coverage OR confirmed pixel activity on homepage+PDP
+  if (code.startsWith("META_")) {
+    return cov.productPageVerified && summary.metaHitCount > 0;
+  }
+  if (code.startsWith("GA4_")) {
+    return cov.productPageVerified && summary.ga4HitCount > 0;
+  }
+  return cov.verdict === "pass";
+}
+
+/**
+ * Returns full 7-day reliability metrics (including failed runs, never truncated at 30 rows),
+ * strict stage-verified regression history, and an honest Weekly Client Health Summary.
+ */
+export async function getStoreHealthHistory(
+  userId: string,
+  storeId: string
+): Promise<StoreHealthHistory | null> {
+  const stores = await listUserStores(userId);
+  const store = stores.find((s) => s.id === storeId);
+  if (!store) return null;
+
+  const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  const sevenDaysAgoIso = new Date(sevenDaysAgoMs).toISOString();
+  const thirtyDaysAgoIso = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+
+  let rawScans: ScanRecord[] = [];
+  if (isSupabaseServerConfigured()) {
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) return null;
+    const { data, error } = await supabase
+      .from("scans")
+      .select("*")
+      .eq("store_id", storeId)
+      .gte("created_at", thirtyDaysAgoIso)
+      .order("created_at", { ascending: false })
+      .limit(500);
+    if (error) throw new Error(`Cloud store history fetch failed: ${error.message}`);
+    rawScans = (data || []).map((r) => rowToScan(r as Record<string, unknown>));
+  } else {
+    const db = getLocalSqlite();
+    const rows = db
+      .prepare(
+        "SELECT * FROM scans WHERE store_id = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 500"
+      )
+      .all(storeId, thirtyDaysAgoIso) as Record<string, unknown>[];
+    rawScans = rows.map(rowToScan);
+  }
+
+  const allWindowScans = await Promise.all(rawScans.map(recoverStaleScanIfNeeded));
+  const recentScans = allWindowScans.slice(0, 30);
+
+  // Full 7-day reliability metrics INCLUDING failed runs (only exclude currently running jobs)
+  const scans7d = allWindowScans.filter(
+    (s) =>
+      (s.status === "completed" || s.status === "failed") &&
+      Date.parse(s.created_at) >= sevenDaysAgoMs
+  );
+
+  let verifiedPasses = 0;
+  let criticalFailures = 0;
+  let partialOrFailed = 0;
+
+  for (const sc of scans7d) {
+    if (sc.status === "failed") {
+      partialOrFailed += 1;
+      continue;
+    }
+    const cov = evaluateScanCoverage(sc);
+    if (cov.verdict === "pass") verifiedPasses += 1;
+    else if (cov.verdict === "fail") criticalFailures += 1;
+    else partialOrFailed += 1;
+  }
+
+  const totalChecks = scans7d.length;
+  const cleanRatePct =
+    totalChecks > 0 ? Math.round((verifiedPasses / totalChecks) * 100) : 0;
+
+  // Chronological incident timeline (oldest -> newest across 30d window)
+  const chrono = [...allWindowScans]
+    .filter((s) => s.status === "completed")
+    .reverse();
+
+  const incidentMap = new Map<string, StoreIncidentEvent>();
+  for (const sc of chrono) {
+    const critSet = new Set<string>();
+    const critBugs = (sc.bugs || []).filter((b) => b.severity !== "warning");
+    const ts = sc.completed_at || sc.created_at;
+
+    for (const b of critBugs) {
+      const key = `${b.code}::${b.pixelId || "global"}`;
+      critSet.add(key);
+      const existing = incidentMap.get(key);
+      if (!existing) {
+        incidentMap.set(key, {
+          code: b.code,
+          pixelId: b.pixelId || null,
+          firstSeenAt: ts,
+          lastSeenAt: ts,
+          resolvedAt: null,
+          status: "active",
+          scanId: sc.id,
+        });
+      } else {
+        existing.lastSeenAt = ts;
+        existing.status = "active";
+        existing.resolvedAt = null;
+        existing.scanId = sc.id;
+      }
+    }
+
+    // Resolve open incidents ONLY when this completed scan strictly exercised the exact failed stage & tag family
+    for (const [key, inc] of incidentMap.entries()) {
+      if (
+        inc.status === "active" &&
+        !critSet.has(key) &&
+        didScanExerciseIncidentStage(sc, inc.code, inc.pixelId)
+      ) {
+        inc.status = "resolved";
+        inc.resolvedAt = ts;
+      }
+    }
+  }
+
+  const incidents = [...incidentMap.values()].sort(
+    (a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt)
+  );
+
+  const activeIncidents = incidents.filter((i) => i.status === "active");
+  const resolved7d = incidents.filter(
+    (i) =>
+      i.status === "resolved" &&
+      i.resolvedAt &&
+      Date.parse(i.resolvedAt) >= sevenDaysAgoMs
+  );
+
+  const dateLabel = new Date().toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+
+  // Honest Weekly Status Line — NEVER claims "ALL CLEAR" without recent 4/4 verified coverage!
+  let statusLine: string;
+  if (activeIncidents.length > 0) {
+    statusLine = `Status: ACTION REQUIRED — Active critical issue(s): ${activeIncidents
+      .map((i) => `${i.code}${i.pixelId ? ` (${i.pixelId})` : ""}`)
+      .join(", ")}`;
+  } else if (totalChecks === 0) {
+    statusLine =
+      "Status: NO CHECKS RECORDED — No completed browser funnel checks ran in the last 7 days.";
+  } else if (verifiedPasses === 0) {
+    statusLine = `Status: COVERAGE INCOMPLETE — 0 full 4/4 funnel passes completed in the last 7 days (${partialOrFailed} partial or failed run${partialOrFailed === 1 ? "" : "s"}). Pin an in-stock product URL to verify Add-to-Cart tracking.`;
+  } else if (partialOrFailed > 0 || criticalFailures > 0) {
+    statusLine = `Status: PARTIAL COVERAGE — ${verifiedPasses}/${totalChecks} checks verified clean (${cleanRatePct}%), with ${partialOrFailed} partial/failed run${partialOrFailed === 1 ? "" : "s"} and ${criticalFailures} earlier critical alert${criticalFailures === 1 ? "" : "s"} resolved.`;
+  } else {
+    statusLine = `Status: ALL CLEAR — ${verifiedPasses}/${totalChecks} automated browser funnel checks verified clean across Homepage, CMP, Product Page & Add-to-Cart.`;
+  }
+
+  const weeklySummaryText = [
+    `PixelWarden Weekly Telemetry Health Summary — ${store.label} (${store.domain})`,
+    `Report Date: ${dateLabel}`,
+    `--------------------------------------------------`,
+    `• Automated browser checks (last 7 days): ${totalChecks} (Window since ${sevenDaysAgoIso.slice(0, 10)})`,
+    `• Verified clean 4/4 funnel passes: ${verifiedPasses}/${totalChecks}${totalChecks > 0 ? ` (${cleanRatePct}%)` : ""}`,
+    `• Partial or failed check runs: ${partialOrFailed}`,
+    `• Active critical tracking issues: ${activeIncidents.length}`,
+    `• Issues caught & verified resolved this week: ${resolved7d.length}`,
+    store.expected_ga4_ids.length > 0
+      ? `• Monitored GA4 Baseline: ${store.expected_ga4_ids.join(", ")}`
+      : null,
+    store.expected_meta_ids.length > 0
+      ? `• Monitored Meta Pixel Baseline: ${store.expected_meta_ids.join(", ")}`
+      : null,
+    "",
+    statusLine,
+    store.last_scan_id
+      ? `Latest Verification Proof: ${(process.env.NEXT_PUBLIC_APP_URL || "https://pixelwarden.pages.dev").replace(/\/+$/, "")}/report/${store.last_scan_id}`
+      : null,
+  ]
+    .filter((line) => line !== null)
+    .join("\n");
+
+  return {
+    store,
+    recentScans,
+    metrics7d: {
+      totalChecks,
+      verifiedPasses,
+      criticalFailures,
+      partialOrFailed,
+      cleanRatePct,
+    },
+    incidents,
+    weeklySummaryText,
+  };
+}
+
+/* ============================================================================
+ * ENTERPRISE BILLING (Server-Owned Checkouts, Idempotency & Lifecycle Sync)
+ * ============================================================================ */
+
+export interface BillingCheckoutRecord {
+  id: string;
+  user_id: string;
+  plan_tier: Exclude<PlanTier, "free">;
+  expected_currency: string;
+  expected_amount_cents: number;
+  status: "pending" | "paid" | "canceled" | "expired";
+  provider_payment_id: string | null;
+  created_at: string;
+}
+
+export async function createBillingCheckout(params: {
+  userId: string;
+  planTier: Exclude<PlanTier, "free">;
+}): Promise<BillingCheckoutRecord> {
+  const id = generateId("chk");
+  const expectedAmountCents = PLAN_LIMITS[params.planTier].priceUsd * 100;
+  const now = new Date().toISOString();
+
+  if (isSupabaseServerConfigured()) {
+    const admin = requireCloudAdmin();
+    const { data, error } = await admin
+      .from("billing_checkouts")
+      .insert({
+        id,
+        user_id: params.userId,
+        plan_tier: params.planTier,
+        expected_currency: "USD",
+        expected_amount_cents: expectedAmountCents,
+        status: "pending",
+      })
+      .select("*")
+      .single();
+    if (error || !data) {
+      throw new Error(`Cloud checkout creation failed: ${error?.message || "Unknown"}`);
+    }
+    return data as BillingCheckoutRecord;
+  }
+
+  const db = getLocalSqlite();
+  db.prepare(
+    `INSERT INTO billing_checkouts (id, user_id, plan_tier, expected_currency, expected_amount_cents, status, created_at)
+     VALUES (?, ?, ?, 'USD', ?, 'pending', ?)`
+  ).run(id, params.userId, params.planTier, expectedAmountCents, now);
+
+  const row = db
+    .prepare("SELECT * FROM billing_checkouts WHERE id = ?")
+    .get(id) as Record<string, unknown>;
+  return {
+    id: String(row.id),
+    user_id: String(row.user_id),
+    plan_tier: row.plan_tier as BillingCheckoutRecord["plan_tier"],
+    expected_currency: String(row.expected_currency),
+    expected_amount_cents: Number(row.expected_amount_cents),
+    status: row.status as BillingCheckoutRecord["status"],
+    provider_payment_id: row.provider_payment_id ? String(row.provider_payment_id) : null,
+    created_at: String(row.created_at),
+  };
+}
+
+export async function getBillingCheckout(
+  checkoutId: string
+): Promise<BillingCheckoutRecord | null> {
+  if (!checkoutId) return null;
+  if (isSupabaseServerConfigured()) {
+    const admin = requireCloudAdmin();
+    const { data } = await admin
+      .from("billing_checkouts")
+      .select("*")
+      .eq("id", checkoutId)
+      .single();
+    return (data as BillingCheckoutRecord) || null;
+  }
+
+  const db = getLocalSqlite();
+  const row = db
+    .prepare("SELECT * FROM billing_checkouts WHERE id = ?")
+    .get(checkoutId) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return {
+    id: String(row.id),
+    user_id: String(row.user_id),
+    plan_tier: row.plan_tier as BillingCheckoutRecord["plan_tier"],
+    expected_currency: String(row.expected_currency),
+    expected_amount_cents: Number(row.expected_amount_cents),
+    status: row.status as BillingCheckoutRecord["status"],
+    provider_payment_id: row.provider_payment_id ? String(row.provider_payment_id) : null,
+    created_at: String(row.created_at),
+  };
+}
+
+/**
+ * Transactional Webhook Idempotency Guard:
+ * Atomically claims `(eventId, paymentId)` so duplicate/replayed Razorpay webhooks
+ * NEVER repeat upgrades or double-credit 35% partner commissions.
+ */
+export async function claimBillingWebhookEvent(params: {
+  eventId: string;
+  eventType: string;
+  paymentId?: string | null;
+  userId?: string | null;
+  planTier?: string | null;
+  amountCents?: number | null;
+  currency?: string | null;
+}): Promise<{ claimed: boolean }> {
+  const now = new Date().toISOString();
+
+  if (isSupabaseServerConfigured()) {
+    const admin = requireCloudAdmin();
+    const { error } = await admin.from("billing_events").insert({
+      id: params.eventId,
+      event_type: params.eventType,
+      payment_id: params.paymentId || null,
+      user_id: params.userId || null,
+      plan_tier: params.planTier || null,
+      amount_cents: params.amountCents ?? null,
+      currency: params.currency || null,
+      processed_at: now,
+    });
+    if (error) {
+      if (error.code === "23505" || /duplicate|unique/i.test(error.message)) {
+        return { claimed: false };
+      }
+      throw new Error(`Cloud billing idempotency check failed: ${error.message}`);
+    }
+    return { claimed: true };
+  }
+
+  const db = getLocalSqlite();
+  try {
+    db.prepare(
+      `INSERT INTO billing_events (id, event_type, payment_id, user_id, plan_tier, amount_cents, currency, processed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      params.eventId,
+      params.eventType,
+      params.paymentId || null,
+      params.userId || null,
+      params.planTier || null,
+      params.amountCents ?? null,
+      params.currency || null,
+      now
+    );
+    return { claimed: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/unique|constraint/i.test(msg)) {
+      return { claimed: false };
+    }
+    throw err;
+  }
+}
+
+export async function applyPlanUpgrade(params: {
+  userId: string;
+  planTier: PlanTier;
+  razorpayCustomerId?: string | null;
+  razorpaySubscriptionId?: string | null;
+  periodEndIso?: string | null;
+  paymentId?: string | null;
+  checkoutId?: string | null;
+}): Promise<UserProfile | null> {
+  const limit = PLAN_LIMITS[params.planTier].storeLimit;
+  const periodEnd =
+    params.periodEndIso ||
+    new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+  const now = new Date().toISOString();
+
+  if (isSupabaseServerConfigured()) {
+    const admin = requireCloudAdmin();
+    const { data: updated, error } = await admin
+      .from("profiles")
+      .update({
+        plan_tier: params.planTier,
+        plan_status: "active",
+        store_limit: limit,
+        razorpay_customer_id: params.razorpayCustomerId || null,
+        razorpay_subscription_id: params.razorpaySubscriptionId || null,
+        current_period_end: periodEnd,
+      })
+      .eq("id", params.userId)
+      .select("*")
+      .single();
+    if (error) throw new Error(`Cloud entitlement upgrade failed: ${error.message}`);
+
+    if (params.checkoutId) {
+      await admin
+        .from("billing_checkouts")
+        .update({
+          status: "paid",
+          provider_payment_id: params.paymentId || null,
+          completed_at: now,
+        })
+        .eq("id", params.checkoutId);
+    }
+
+    if (updated && updated.referred_by_code && params.planTier !== "free") {
+      const amt = PLAN_LIMITS[params.planTier].priceUsd;
+      await admin.from("partner_referrals").upsert(
+        {
+          id: generateId("ref"),
+          partner_code: updated.referred_by_code,
+          referred_user_email: updated.email,
+          plan_tier: params.planTier,
+          amount_usd: amt,
+          commission_usd: Number((amt * 0.35).toFixed(2)),
+          payment_id: params.paymentId || null,
+          status: "pending",
+        },
+        { onConflict: "payment_id", ignoreDuplicates: true }
+      );
+    }
+    return updated ? rowToProfile(updated as Record<string, unknown>) : null;
+  }
+
+  const db = getLocalSqlite();
+  db.prepare(
+    `UPDATE profiles
+     SET plan_tier = ?, plan_status = 'active', store_limit = ?,
+         razorpay_customer_id = COALESCE(?, razorpay_customer_id),
+         razorpay_subscription_id = COALESCE(?, razorpay_subscription_id),
+         current_period_end = ?
+     WHERE id = ?`
+  ).run(
+    params.planTier,
+    limit,
+    params.razorpayCustomerId || null,
+    params.razorpaySubscriptionId || null,
+    periodEnd,
+    params.userId
+  );
+
+  if (params.checkoutId) {
+    db.prepare(
+      `UPDATE billing_checkouts
+       SET status = 'paid', provider_payment_id = COALESCE(?, provider_payment_id), completed_at = ?
+       WHERE id = ?`
+    ).run(params.paymentId || null, now, params.checkoutId);
+  }
+
+  const row = db
+    .prepare("SELECT * FROM profiles WHERE id = ?")
+    .get(params.userId) as Record<string, unknown> | undefined;
+  if (!row) return null;
+
+  if (row.referred_by_code && params.planTier !== "free") {
+    const amt = PLAN_LIMITS[params.planTier].priceUsd;
+    db.prepare(
+      `INSERT OR IGNORE INTO partner_referrals (id, partner_code, referred_user_email, plan_tier, amount_usd, commission_usd, payment_id, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+    ).run(
+      generateId("ref"),
+      String(row.referred_by_code),
+      String(row.email),
+      params.planTier,
+      amt,
+      Number((amt * 0.35).toFixed(2)),
+      params.paymentId || null,
+      now
+    );
+  }
+  return rowToProfile(row);
+}
+
+/**
+ * Handles subscription cancellations, payment failures (past_due), and refunds
+ * (revokes paid entitlement and voids partner commission on refunded payments).
+ */
+export async function updateBillingEntitlementStatus(params: {
+  userId?: string | null;
+  razorpaySubscriptionId?: string | null;
+  paymentId?: string | null;
+  action: "cancel" | "past_due" | "refund";
+}): Promise<UserProfile | null> {
+  const isRevoke = params.action === "cancel" || params.action === "refund";
+  const nextStatus: UserProfile["plan_status"] = isRevoke ? "canceled" : "past_due";
+
+  if (isSupabaseServerConfigured()) {
+    const admin = requireCloudAdmin();
+    let query = admin.from("profiles").select("id");
+    if (params.userId) query = query.eq("id", params.userId);
+    else if (params.razorpaySubscriptionId)
+      query = query.eq("razorpay_subscription_id", params.razorpaySubscriptionId);
+    else return null;
+
+    const { data: match } = await query.single();
+    if (!match?.id) return null;
+
+    const updateFields: Record<string, unknown> = { plan_status: nextStatus };
+    if (isRevoke) {
+      updateFields.plan_tier = "free";
+      updateFields.store_limit = 0;
+    }
+
+    const { data: updated, error } = await admin
+      .from("profiles")
+      .update(updateFields)
+      .eq("id", match.id)
+      .select("*")
+      .single();
+    if (error) throw new Error(`Cloud entitlement revocation failed: ${error.message}`);
+
+    if (params.action === "refund" && params.paymentId) {
+      await admin
+        .from("partner_referrals")
+        .update({ status: "voided" })
+        .eq("payment_id", params.paymentId);
+    }
+    return updated ? rowToProfile(updated as Record<string, unknown>) : null;
+  }
+
+  const db = getLocalSqlite();
+  let targetRow: Record<string, unknown> | undefined;
+  if (params.userId) {
+    targetRow = db
+      .prepare("SELECT * FROM profiles WHERE id = ?")
+      .get(params.userId) as Record<string, unknown> | undefined;
+  } else if (params.razorpaySubscriptionId) {
+    targetRow = db
+      .prepare("SELECT * FROM profiles WHERE razorpay_subscription_id = ?")
+      .get(params.razorpaySubscriptionId) as Record<string, unknown> | undefined;
+  }
+  if (!targetRow?.id) return null;
+
+  if (isRevoke) {
+    db.prepare(
+      "UPDATE profiles SET plan_tier = 'free', store_limit = 0, plan_status = 'canceled' WHERE id = ?"
+    ).run(String(targetRow.id));
+  } else {
+    db.prepare("UPDATE profiles SET plan_status = 'past_due' WHERE id = ?").run(
+      String(targetRow.id)
+    );
+  }
+
+  if (params.action === "refund" && params.paymentId) {
+    db.prepare("UPDATE partner_referrals SET status = 'voided' WHERE payment_id = ?").run(
+      params.paymentId
+    );
+  }
+
+  const updated = db
+    .prepare("SELECT * FROM profiles WHERE id = ?")
+    .get(String(targetRow.id)) as Record<string, unknown>;
+  return rowToProfile(updated);
+}
+
+/* ============================================================================
+ * SUPPORT TICKETS (Customer Care & SLA Tracking)
+ * ============================================================================ */
+
+export async function createSupportTicketRecord(params: {
+  user: UserProfile | null;
+  email: string;
+  category: string;
+  storeDomain?: string;
+  subject: string;
+  message: string;
+}): Promise<SupportTicket> {
+  const id = generateId("tkt");
+  const ticketCode = `PW-${crypto.randomInt(1000, 9999)}`;
+  const tier: PlanTier = params.user?.plan_tier || "free";
+  const priority: SupportTicket["priority"] =
+    tier === "agency" || tier === "scale"
+      ? "agency_priority"
+      : tier === "starter"
+        ? "store_standard"
+        : "general";
+  const now = new Date().toISOString();
+
+  if (isSupabaseServerConfigured()) {
+    const admin = requireCloudAdmin();
+    const { data, error } = await admin
+      .from("support_tickets")
+      .insert({
+        id,
+        ticket_code: ticketCode,
+        user_id: params.user?.id || null,
+        email: params.email.trim().toLowerCase(),
+        plan_tier: tier,
+        priority,
+        category: params.category,
+        store_domain: params.storeDomain ? normalizeDomain(params.storeDomain) : null,
+        subject: params.subject.trim(),
+        message: params.message.trim(),
+        status: "open",
+      })
+      .select("*")
+      .single();
+    if (error || !data) {
+      throw new Error(`Cloud support ticket creation failed: ${error?.message || "Unknown"}`);
+    }
+    return data as SupportTicket;
+  }
+
+  const db = getLocalSqlite();
+  db.prepare(
+    `INSERT INTO support_tickets
+     (id, ticket_code, user_id, email, plan_tier, priority, category, store_domain, subject, message, status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)`
+  ).run(
+    id,
+    ticketCode,
+    params.user?.id || null,
+    params.email.trim().toLowerCase(),
+    tier,
+    priority,
+    params.category,
+    params.storeDomain ? normalizeDomain(params.storeDomain) : null,
+    params.subject.trim(),
+    params.message.trim(),
+    now
+  );
+
+  const rawTicket = db
+    .prepare("SELECT * FROM support_tickets WHERE id = ?")
+    .get(id) as Record<string, unknown>;
+  return { ...rawTicket } as unknown as SupportTicket;
+}
+
+export async function listUserSupportTickets(userId: string): Promise<SupportTicket[]> {
+  if (isSupabaseServerConfigured()) {
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) return [];
+    const { data } = await supabase
+      .from("support_tickets")
+      .select("*")
+      .eq("user_id", userId)
+      .order("created_at", { ascending: false });
+    return (data || []) as SupportTicket[];
+  }
+  const db = getLocalSqlite();
+  const rows = db
+    .prepare("SELECT * FROM support_tickets WHERE user_id = ? ORDER BY created_at DESC")
+    .all(userId) as Record<string, unknown>[];
+  return rows.map((r) => ({ ...r })) as unknown as SupportTicket[];
+}
+
+/* ============================================================================
+ * PARTNER / CREATOR PROGRAM (35% Lifetime Recurring)
+ * ============================================================================ */
+
+export async function activatePartnerAccount(
+  user: UserProfile,
+  desiredCode?: string
+): Promise<{ partnerCode?: string; error?: string }> {
+  const baseSlug = (
+    desiredCode ||
+    user.full_name ||
+    user.email.split("@")[0]
+  )
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "")
+    .slice(0, 18);
+  const code = baseSlug.length >= 3 ? baseSlug : `pw${crypto.randomInt(100, 999)}`;
+
+  if (isSupabaseServerConfigured()) {
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) return { error: "Database unavailable." };
+    const { error } = await supabase
+      .from("profiles")
+      .update({ is_partner: true, partner_code: code })
+      .eq("id", user.id);
+    if (error) return { error: "Partner code is already taken. Try a different handle." };
+    return { partnerCode: code };
+  }
+
+  const db = getLocalSqlite();
+  try {
+    db.prepare(
+      "UPDATE profiles SET is_partner = 1, partner_code = ? WHERE id = ?"
+    ).run(code, user.id);
+    return { partnerCode: code };
+  } catch {
+    return { error: "Partner code is already taken. Try a different handle." };
+  }
+}
+
+export async function getPartnerPortalData(partnerCode: string): Promise<{
+  clicks: number;
+  referrals: PartnerReferral[];
+  monthlyRecurringUsd: number;
+}> {
+  if (isSupabaseServerConfigured()) {
+    const admin = createSupabaseAdminClient();
+    const client = admin || (await createSupabaseServerClient());
+    if (!client) return { clicks: 0, referrals: [], monthlyRecurringUsd: 0 };
+    const [{ count: clicks }, { data: refs }] = await Promise.all([
+      client
+        .from("partner_clicks")
+        .select("*", { count: "exact", head: true })
+        .eq("partner_code", partnerCode),
+      client
+        .from("partner_referrals")
+        .select("*")
+        .eq("partner_code", partnerCode)
+        .order("created_at", { ascending: false }),
+    ]);
+    const list = (refs || []) as PartnerReferral[];
+    const monthlyRecurringUsd = Number(
+      list.reduce((sum, r) => sum + Number(r.commission_usd || 0), 0).toFixed(2)
+    );
+    return { clicks: clicks || 0, referrals: list, monthlyRecurringUsd };
+  }
+
+  const db = getLocalSqlite();
+  const clickRow = db
+    .prepare("SELECT COUNT(*) as c FROM partner_clicks WHERE partner_code = ?")
+    .get(partnerCode) as { c: number };
+  const rawReferrals = db
+    .prepare(
+      "SELECT * FROM partner_referrals WHERE partner_code = ? ORDER BY created_at DESC"
+    )
+    .all(partnerCode) as Record<string, unknown>[];
+  const referrals = rawReferrals.map((r) => ({
+    ...r,
+    amount_usd: Number(r.amount_usd ?? 0),
+    commission_usd: Number(r.commission_usd ?? 0),
+  })) as unknown as PartnerReferral[];
+  const monthlyRecurringUsd = Number(
+    referrals.reduce((sum, r) => sum + Number(r.commission_usd || 0), 0).toFixed(2)
+  );
+  return { clicks: Number(clickRow?.c || 0), referrals, monthlyRecurringUsd };
+}

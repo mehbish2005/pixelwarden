@@ -1,0 +1,489 @@
+import { enrichBugWithPlaybook } from "./bug-playbook";
+import type {
+  DiagnosticVerdict,
+  ScanRecord,
+  ScanSummary,
+  StoreHealthStatus,
+  TelemetryBug,
+} from "./types";
+
+/**
+ * Only genuinely ROAS-breaking or conversion-corrupting defects are classified as Critical.
+ * Upper-funnel catalog/metadata gaps (e.g. missing ViewContent content_ids or missing eid)
+ * are classified honestly as Warnings/Advisories so reports stay surgical and noise-free.
+ */
+const CRITICAL_CODES = new Set<string>([
+  "GTM_CONTAINER_HTTP_ERROR",
+  "GA4_DUPLICATE_PAGEVIEW",
+  "META_DUPLICATE_PAGEVIEW",
+  "META_DUPLICATE_ADDTOCART",
+  "GA4_DUPLICATE_ADD_TO_CART",
+  "META_ADDTOCART_INVALID_REVENUE",
+  "GA4_ADD_TO_CART_INVALID_REVENUE",
+  "DATALAYER_ADD_TO_CART_DROPPED",
+  "GA4_ADD_TO_CART_NOT_FIRING",
+  "META_ADD_TO_CART_NOT_FIRING",
+  "EXPECTED_GA4_PIXEL_MISSING",
+  "EXPECTED_META_PIXEL_MISSING",
+]);
+
+export function classifyBugSeverity(code: string): "critical" | "warning" {
+  return CRITICAL_CODES.has(code) ? "critical" : "warning";
+}
+
+export function extractPixelIdFromDetail(detail: string): string | undefined {
+  const ga4 = detail.match(/\b(G-[A-Z0-9]{6,14})\b/);
+  if (ga4) return ga4[1];
+  const meta = detail.match(/Meta Pixel \(([^)]+)\)/i);
+  if (meta && meta[1] && meta[1] !== "UNKNOWN") return meta[1];
+  const tt = detail.match(/TikTok Pixel \(([^)]+)\)/i);
+  if (tt && tt[1]) return tt[1];
+  return undefined;
+}
+
+/**
+ * Deduplicates and groups noisy repeated raw scanner findings by (code + pixelId)
+ * across stages and duplicate firings, returning a concise, executive-ready list.
+ */
+export function consolidateAndEnrichBugs(
+  rawBugs: TelemetryBug[],
+  rawWarnings: Array<string | TelemetryBug> = []
+): {
+  criticalBugs: TelemetryBug[];
+  advisoryBugs: TelemetryBug[];
+  allBugs: TelemetryBug[];
+} {
+  const grouped = new Map<
+    string,
+    {
+      bug: TelemetryBug;
+      stages: Set<string>;
+      count: number;
+    }
+  >();
+
+  const ingest = (raw: TelemetryBug, forcedSeverity?: "critical" | "warning") => {
+    const code = String(raw.code || "UNKNOWN_ISSUE");
+    const detail = String(raw.detail || "");
+    const pixelId = raw.pixelId || extractPixelIdFromDetail(detail);
+    const severity = forcedSeverity || classifyBugSeverity(code);
+    const key = `${code}::${pixelId || "global"}`;
+
+    const existing = grouped.get(key);
+    if (existing) {
+      existing.count += Math.max(1, Number(raw.occurrences || 1));
+      if (raw.stage) existing.stages.add(raw.stage);
+      for (const s of raw.affectedStages || []) existing.stages.add(s);
+      // Upgrade to critical if any merged item is critical
+      if (severity === "critical") existing.bug.severity = "critical";
+      return;
+    }
+
+    const enriched = enrichBugWithPlaybook({
+      ...raw,
+      code,
+      detail,
+      pixelId,
+      severity,
+    });
+    const stages = new Set<string>();
+    if (raw.stage) stages.add(raw.stage);
+    for (const s of raw.affectedStages || []) stages.add(s);
+
+    grouped.set(key, {
+      bug: { ...enriched, pixelId, severity },
+      stages,
+      count: Math.max(1, Number(raw.occurrences || 1)),
+    });
+  };
+
+  for (const b of rawBugs || []) {
+    if (b && typeof b === "object" && b.code) ingest(b);
+  }
+
+  for (const w of rawWarnings || []) {
+    if (w && typeof w === "object" && "code" in w && w.code) {
+      ingest(w, "warning");
+    }
+  }
+
+  const allBugs: TelemetryBug[] = [];
+  for (const entry of grouped.values()) {
+    const stageList = [...entry.stages];
+    allBugs.push({
+      ...entry.bug,
+      occurrences: entry.count,
+      affectedStages: stageList,
+      stage: stageList.join(", ") || entry.bug.stage,
+    });
+  }
+
+  // Sort critical first, then by occurrences descending
+  allBugs.sort((a, b) => {
+    const sevA = a.severity === "warning" ? 1 : 0;
+    const sevB = b.severity === "warning" ? 1 : 0;
+    if (sevA !== sevB) return sevA - sevB;
+    return (b.occurrences || 1) - (a.occurrences || 1);
+  });
+
+  const criticalBugs = allBugs.filter((b) => b.severity !== "warning");
+  const rawAdvisoryBugs = allBugs.filter((b) => b.severity === "warning");
+
+  // Consolidate repetitive advisories across multiple legacy pixel IDs at the same code+stage
+  // (e.g., 4 legacy Meta pixels firing identical ViewContent metadata warnings -> 1 clean grouped advisory)
+  const advisoryGrouped = new Map<
+    string,
+    { bug: TelemetryBug; pixelIds: Set<string>; stages: Set<string>; count: number }
+  >();
+  for (const adv of rawAdvisoryBugs) {
+    const key = `${adv.code}::${adv.stage}`;
+    const existing = advisoryGrouped.get(key);
+    if (existing) {
+      existing.count += Math.max(1, adv.occurrences || 1);
+      if (adv.pixelId) existing.pixelIds.add(adv.pixelId);
+      for (const s of adv.affectedStages || [adv.stage]) if (s) existing.stages.add(s);
+    } else {
+      const pixelIds = new Set<string>();
+      if (adv.pixelId) pixelIds.add(adv.pixelId);
+      const stages = new Set<string>(adv.affectedStages || [adv.stage]);
+      advisoryGrouped.set(key, {
+        bug: adv,
+        pixelIds,
+        stages,
+        count: Math.max(1, adv.occurrences || 1),
+      });
+    }
+  }
+
+  const advisoryBugs: TelemetryBug[] = [];
+  for (const entry of advisoryGrouped.values()) {
+    const pids = [...entry.pixelIds];
+    const stageList = [...entry.stages];
+    const isMultiPixel = pids.length > 1;
+    advisoryBugs.push({
+      ...entry.bug,
+      pixelId: isMultiPixel ? `${pids.length} pixels: ${pids.slice(0, 3).join(", ")}${pids.length > 3 ? ` +${pids.length - 3}` : ""}` : pids[0] || entry.bug.pixelId,
+      occurrences: entry.count,
+      affectedStages: stageList,
+      stage: stageList.join(", ") || entry.bug.stage,
+      detail: isMultiPixel
+        ? `${pids.length} pixels (${pids.join(", ")}) triggered ${entry.bug.code} on ${stageList.join(", ")}.`
+        : entry.bug.detail,
+    });
+  }
+
+  const mergedAll = [...criticalBugs, ...advisoryBugs];
+  return { criticalBugs, advisoryBugs, allBugs: mergedAll };
+}
+
+/**
+ * Store-Specific Expected Baseline Drift Evaluator:
+ * Compares observed GA4 & Meta IDs against the store's configured/auto-captured baseline.
+ * - Missing expected GA4/Meta ID -> CRITICAL (catches full pixel wipeouts after theme deploys!)
+ * - Unexpected rogue pixel ID (when baseline is configured) -> WARNING advisory
+ */
+export function evaluateBaselineDrift(params: {
+  domain: string;
+  productUrl?: string;
+  expectedGa4Ids: string[];
+  expectedMetaIds: string[];
+  observedGa4Ids: string[];
+  observedMetaIds: string[];
+}): TelemetryBug[] {
+  const drift: TelemetryBug[] = [];
+  const targetUrl = params.productUrl || `https://${params.domain}`;
+  const obsGa4 = new Set(params.observedGa4Ids.map((id) => id.trim().toUpperCase()).filter(Boolean));
+  const obsMeta = new Set(params.observedMetaIds.map((id) => id.trim()).filter(Boolean));
+  const expGa4 = params.expectedGa4Ids.map((id) => id.trim().toUpperCase()).filter(Boolean);
+  const expMeta = params.expectedMetaIds.map((id) => id.trim()).filter(Boolean);
+
+  for (const expected of expGa4) {
+    if (!obsGa4.has(expected)) {
+      drift.push({
+        code: "EXPECTED_GA4_PIXEL_MISSING",
+        stage: "baseline_check",
+        url: targetUrl,
+        pixelId: expected,
+        severity: "critical",
+        detail: `Expected GA4 property (${expected}) from this store's baseline fired ZERO network requests during the browser funnel check.`,
+      });
+    }
+  }
+
+  for (const expected of expMeta) {
+    if (!obsMeta.has(expected)) {
+      drift.push({
+        code: "EXPECTED_META_PIXEL_MISSING",
+        stage: "baseline_check",
+        url: targetUrl,
+        pixelId: expected,
+        severity: "critical",
+        detail: `Expected Meta Pixel (${expected}) from this store's baseline fired ZERO network requests during the browser funnel check.`,
+      });
+    }
+  }
+
+  if (expGa4.length > 0) {
+    const expGa4Set = new Set(expGa4);
+    for (const observed of obsGa4) {
+      if (!expGa4Set.has(observed)) {
+        drift.push({
+          code: "UNEXPECTED_PIXEL_DETECTED",
+          stage: "baseline_check",
+          url: targetUrl,
+          pixelId: observed,
+          severity: "warning",
+          detail: `Unrecognized GA4 property (${observed}) fired on ${params.domain} outside the store's expected baseline (${expGa4.join(", ")}).`,
+        });
+      }
+    }
+  }
+
+  if (expMeta.length > 0) {
+    const expMetaSet = new Set(expMeta);
+    for (const observed of obsMeta) {
+      if (!expMetaSet.has(observed)) {
+        drift.push({
+          code: "UNEXPECTED_PIXEL_DETECTED",
+          stage: "baseline_check",
+          url: targetUrl,
+          pixelId: observed,
+          severity: "warning",
+          detail: `Unrecognized Meta Pixel (${observed}) fired on ${params.domain} outside the store's expected baseline (${expMeta.join(", ")}).`,
+        });
+      }
+    }
+  }
+
+  return drift;
+}
+
+/**
+ * Deterministic fingerprint of active critical defects for smart alert deduplication
+ * (prevents repeating identical emails every sweep while still firing on new/changed bugs or recovery).
+ */
+export function computeCriticalFingerprint(bugs: TelemetryBug[]): string {
+  const keys = bugs
+    .filter((b) => b.severity !== "warning")
+    .map((b) => `${b.code}:${b.pixelId || "global"}`)
+    .sort();
+  return [...new Set(keys)].join("|");
+}
+
+export interface RetestReceiptComparison {
+  status: "resolved" | "partial_fix" | "still_failing" | "inconclusive";
+  resolvedBugs: TelemetryBug[];
+  remainingBugs: TelemetryBug[];
+  newBugs: TelemetryBug[];
+  baselineCriticalCount: number;
+  retestCriticalCount: number;
+  durationLabel: string;
+}
+
+function bugIdentity(b: TelemetryBug): string {
+  return `${b.code}::${b.pixelId || "global"}`;
+}
+
+function formatDurationBetween(startIso: string | null, endIso: string | null): string {
+  if (!startIso || !endIso) return "Verified live";
+  const diffMs = Math.max(0, Date.parse(endIso) - Date.parse(startIso));
+  if (!Number.isFinite(diffMs)) return "Verified live";
+  const mins = Math.round(diffMs / 60_000);
+  if (mins < 1) return "Under 1 minute";
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hrs < 24) return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+  const days = Math.floor(hrs / 24);
+  const remHrs = hrs % 24;
+  return remHrs > 0 ? `${days}d ${remHrs}h` : `${days}d`;
+}
+
+/**
+ * "Find It, Explain It, Prove The Fix" — Before/After Client Resolution Receipt Diff
+ */
+export function compareRetestAgainstBaseline(
+  baseline: ScanRecord,
+  retest: ScanRecord
+): RetestReceiptComparison {
+  const baseCrit = (baseline.bugs || []).filter((b) => b.severity !== "warning");
+  const retestCrit = (retest.bugs || []).filter((b) => b.severity !== "warning");
+
+  const baseMap = new Map(baseCrit.map((b) => [bugIdentity(b), b]));
+  const retestMap = new Map(retestCrit.map((b) => [bugIdentity(b), b]));
+
+  const resolvedBugs: TelemetryBug[] = [];
+  const remainingBugs: TelemetryBug[] = [];
+  const newBugs: TelemetryBug[] = [];
+
+  for (const [key, bug] of baseMap.entries()) {
+    if (retestMap.has(key)) remainingBugs.push(retestMap.get(key)!);
+    else resolvedBugs.push(bug);
+  }
+  for (const [key, bug] of retestMap.entries()) {
+    if (!baseMap.has(key)) newBugs.push(bug);
+  }
+
+  const retestCoverage = evaluateScanCoverage(retest);
+  let status: RetestReceiptComparison["status"] = "inconclusive";
+
+  if (
+    baseCrit.length > 0 &&
+    remainingBugs.length === 0 &&
+    newBugs.length === 0 &&
+    retestCoverage.verdict === "pass"
+  ) {
+    status = "resolved";
+  } else if (remainingBugs.length === 0 && newBugs.length === 0) {
+    // Bugs are not observed, but funnel coverage was partial/unverified — stay honest!
+    status = "inconclusive";
+  } else if (resolvedBugs.length > 0) {
+    status = "partial_fix";
+  } else {
+    status = "still_failing";
+  }
+
+  return {
+    status,
+    resolvedBugs,
+    remainingBugs,
+    newBugs,
+    baselineCriticalCount: baseCrit.length,
+    retestCriticalCount: retestCrit.length,
+    durationLabel: formatDurationBetween(
+      baseline.completed_at || baseline.created_at,
+      retest.completed_at || retest.created_at
+    ),
+  };
+}
+
+function hasSpecificProductPath(productUrl: string | undefined, domain: string): boolean {
+  if (!productUrl) return false;
+  try {
+    const u = new URL(productUrl);
+    const path = u.pathname.replace(/\/+$/, "");
+    if (!path || path === "") return false;
+    return u.hostname.replace(/^www\./i, "").toLowerCase().endsWith(domain.replace(/^www\./i, "").toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export interface CoverageEvaluation {
+  verdict: DiagnosticVerdict;
+  storeHealthStatus: StoreHealthStatus;
+  homepageLoaded: boolean;
+  pixelsDetected: boolean;
+  productPageVerified: boolean;
+  cartMutationVerified: boolean;
+  criticalCount: number;
+  advisoryCount: number;
+  missingSteps: string[];
+  headline: string;
+  explanation: string;
+}
+
+/**
+ * Honest Funnel Coverage Evaluator:
+ * Guarantees a scan NEVER displays a fake green "PASS" when a site had no pixels,
+ * no product page, or no verified Add-to-Cart mutation (e.g. example.com or bot-blocked sites).
+ */
+export function evaluateScanCoverage(
+  scan: Pick<ScanRecord, "domain" | "status" | "summary" | "bugs" | "bug_count">
+): CoverageEvaluation {
+  const summary: ScanSummary | null = scan.summary;
+  const criticalBugs = (scan.bugs || []).filter((b) => b.severity !== "warning");
+  const advisoryBugs = (scan.bugs || []).filter((b) => b.severity === "warning");
+  const criticalCount =
+    scan.bugs && scan.bugs.length > 0 ? criticalBugs.length : scan.bug_count || 0;
+  const advisoryCount = advisoryBugs.length;
+
+  const homepageLoaded = scan.status === "completed";
+  const pixelsDetected = Boolean(
+    summary &&
+      (summary.ga4HitCount > 0 ||
+        summary.metaHitCount > 0 ||
+        summary.tiktokHitCount > 0 ||
+        summary.ga4Ids.length > 0 ||
+        summary.metaIds.length > 0 ||
+        summary.tiktokIds.length > 0)
+  );
+  const productPageVerified = Boolean(
+    summary &&
+      (summary.productFound === true ||
+        (summary.productFound !== false &&
+          hasSpecificProductPath(summary.productUrl, scan.domain)))
+  );
+  const cartMutationVerified = Boolean(summary?.atcConfirmed);
+
+  const missingSteps: string[] = [];
+  if (!pixelsDetected) missingSteps.push("No GA4, Meta, or TikTok tracking requests observed");
+  if (!productPageVerified) missingSteps.push("No ecommerce product page URL discovered");
+  if (!cartMutationVerified) missingSteps.push("Add-to-Cart mutation was not confirmed");
+
+  if (criticalCount > 0) {
+    return {
+      verdict: "fail",
+      storeHealthStatus: "fail",
+      homepageLoaded,
+      pixelsDetected,
+      productPageVerified,
+      cartMutationVerified,
+      criticalCount,
+      advisoryCount,
+      missingSteps,
+      headline: `FAIL · ${criticalCount} CRITICAL ${criticalCount === 1 ? "ISSUE" : "ISSUES"}`,
+      explanation:
+        "Confirmed high-impact tracking defects were captured during live browser execution.",
+    };
+  }
+
+  if (pixelsDetected && productPageVerified && cartMutationVerified) {
+    return {
+      verdict: "pass",
+      storeHealthStatus: "pass",
+      homepageLoaded,
+      pixelsDetected,
+      productPageVerified,
+      cartMutationVerified,
+      criticalCount: 0,
+      advisoryCount,
+      missingSteps: [],
+      headline: "VERIFIED PASS · 0 CRITICAL ISSUES",
+      explanation:
+        "PixelWarden verified your homepage, product page, cookie consent state, and live Add-to-Cart mutation with zero critical GA4 or Meta Pixel defects.",
+    };
+  }
+
+  if (pixelsDetected) {
+    return {
+      verdict: "partial",
+      storeHealthStatus: "warn",
+      homepageLoaded,
+      pixelsDetected,
+      productPageVerified,
+      cartMutationVerified,
+      criticalCount: 0,
+      advisoryCount,
+      missingSteps,
+      headline: "PARTIAL CHECK · NOT FULLY TESTED",
+      explanation:
+        "Tracking tags were observed on the loaded pages with zero critical issues so far, but the full product and Add-to-Cart funnel could not be verified automatically. PixelWarden does not issue a green Pass without confirmed cart coverage.",
+    };
+  }
+
+  return {
+    verdict: "unverified",
+    storeHealthStatus: "warn",
+    homepageLoaded,
+    pixelsDetected: false,
+    productPageVerified,
+    cartMutationVerified,
+    criticalCount: 0,
+    advisoryCount,
+    missingSteps,
+    headline: "NOT TESTED · NO PIXELS OR FUNNEL OBSERVED",
+    explanation:
+      "No GA4, Meta Pixel, or TikTok tracking traffic and no verified store checkout funnel were observed on this domain. This is not a passing audit—confirm the domain is an active ecommerce storefront and that bot-protection or geo-blocking did not suppress scripts.",
+  };
+}
