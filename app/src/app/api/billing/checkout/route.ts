@@ -29,23 +29,20 @@ export async function POST(req: Request) {
     const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
     const planMeta = PLAN_LIMITS[targetPlan];
 
-    // 1. Preferred Production Path: Server-side Razorpay Payment Link API (tamper-proof USD amount + bound notes)
+    // 1. Preferred Production Path: Server-side Razorpay Orders API + Embedded Standard Checkout Modal
+    //    (Works cleanly for International USD cards without forcing phone collection upfront,
+    //     locks exact server-owned USD amount/plan/notes, and verifies via both HMAC + Razorpay API + Webhook.)
     if (razorpayKeyId && razorpayKeySecret) {
       const checkout = await createBillingCheckout({
         userId: user.id,
         planTier: targetPlan,
       });
-      const appUrl = (
-        process.env.NEXT_PUBLIC_APP_URL || "https://pixelwarden.onrender.com"
-      )
-        .trim()
-        .replace(/\/+$/, "");
 
       const authHeader = Buffer.from(
         `${razorpayKeyId}:${razorpayKeySecret}`
       ).toString("base64");
 
-      const rzpRes = await fetch("https://api.razorpay.com/v1/payment_links", {
+      const rzpRes = await fetch("https://api.razorpay.com/v1/orders", {
         method: "POST",
         headers: {
           Authorization: `Basic ${authHeader}`,
@@ -54,15 +51,7 @@ export async function POST(req: Request) {
         body: JSON.stringify({
           amount: checkout.expected_amount_cents,
           currency: "USD",
-          accept_partial: false,
-          reference_id: checkout.id,
-          description: `PixelWarden ${planMeta.name} Plan (${planMeta.storeLimit} stores · ${planMeta.sweepCadence})`,
-          customer: {
-            name: user.full_name || user.company_name || user.email.split("@")[0],
-            email: user.email,
-          },
-          notify: { sms: false, email: true },
-          reminder_enable: false,
+          receipt: checkout.id,
           notes: {
             checkout_id: checkout.id,
             user_id: user.id,
@@ -71,18 +60,18 @@ export async function POST(req: Request) {
               ? { referred_by_code: user.referred_by_code }
               : {}),
           },
-          callback_url: `${appUrl}/dashboard?upgraded=1`,
-          callback_method: "get",
         }),
       });
 
       const rzpJson = (await rzpRes.json().catch(() => ({}))) as {
-        short_url?: string;
+        id?: string;
+        amount?: number;
+        currency?: string;
         error?: { description?: string };
       };
-      if (!rzpRes.ok || !rzpJson.short_url) {
+      if (!rzpRes.ok || !rzpJson.id) {
         console.error(
-          "[Razorpay Checkout API Error]",
+          "[Razorpay Order API Error]",
           rzpRes.status,
           rzpJson?.error?.description || "unknown"
         );
@@ -90,16 +79,25 @@ export async function POST(req: Request) {
           {
             error:
               rzpJson?.error?.description ||
-              "Could not create Razorpay checkout session. Please try again.",
+              "Could not create Razorpay checkout order. Please try again.",
           },
           { status: 502 }
         );
       }
 
       return NextResponse.json({
-        mode: "razorpay-live",
+        mode: "razorpay-order",
         checkoutId: checkout.id,
-        checkoutUrl: rzpJson.short_url,
+        orderId: rzpJson.id,
+        keyId: razorpayKeyId,
+        amount: checkout.expected_amount_cents,
+        currency: "USD",
+        name: "PixelWarden",
+        description: `${planMeta.name} Plan · ${planMeta.storeLimit} stores · ${planMeta.sweepCadence}`,
+        prefill: {
+          name: user.full_name || user.company_name || user.email.split("@")[0],
+          email: user.email,
+        },
       });
     }
 

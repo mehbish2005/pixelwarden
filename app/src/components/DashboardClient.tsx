@@ -395,6 +395,84 @@ export function DashboardClient({
         setUpgradingTier(null);
         return;
       }
+      if (data.mode === "razorpay-order" && data.orderId && data.keyId) {
+        const loadRazorpayScript = () =>
+          new Promise<boolean>((resolve) => {
+            if (typeof window === "undefined") return resolve(false);
+            if ((window as unknown as { Razorpay?: unknown }).Razorpay) {
+              return resolve(true);
+            }
+            const script = document.createElement("script");
+            script.src = "https://checkout.razorpay.com/v1/checkout.js";
+            script.async = true;
+            script.onload = () => resolve(true);
+            script.onerror = () => resolve(false);
+            document.body.appendChild(script);
+          });
+
+        const loaded = await loadRazorpayScript();
+        const RazorpayCtor = (
+          window as unknown as {
+            Razorpay?: new (opts: Record<string, unknown>) => { open: () => void };
+          }
+        ).Razorpay;
+
+        if (!loaded || !RazorpayCtor) {
+          setBillingMessage("Could not load Razorpay checkout. Please disable script blockers and retry.");
+          return;
+        }
+
+        const rzp = new RazorpayCtor({
+          key: data.keyId,
+          amount: data.amount,
+          currency: data.currency || "USD",
+          name: data.name || "PixelWarden",
+          description: data.description || `PixelWarden ${PLAN_LIMITS[targetTier].name} Plan`,
+          order_id: data.orderId,
+          prefill: data.prefill || { email: user.email },
+          theme: { color: "#0A0A0A" },
+          modal: {
+            ondismiss: () => setUpgradingTier(null),
+          },
+          handler: async (rzpResponse: {
+            razorpay_order_id: string;
+            razorpay_payment_id: string;
+            razorpay_signature: string;
+          }) => {
+            try {
+              const verifyRes = await fetch("/api/billing/verify", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  checkoutId: data.checkoutId,
+                  ...rzpResponse,
+                }),
+              });
+              const verifyData = await verifyRes.json();
+              if (verifyRes.ok && verifyData.user) {
+                setUser(verifyData.user);
+                setBillingMessage(
+                  `Payment verified! Workspace upgraded to ${PLAN_LIMITS[targetTier].name} ($${PLAN_LIMITS[targetTier].priceUsd}/mo · ${PLAN_LIMITS[targetTier].storeLimit} monitored stores unlocked).`
+                );
+              } else {
+                setBillingMessage(
+                  verifyData.message ||
+                    verifyData.error ||
+                    "Payment received — refreshing your workspace entitlement..."
+                );
+              }
+            } catch {
+              setBillingMessage(
+                "Payment submitted — refresh in a few seconds if your plan hasn't updated."
+              );
+            } finally {
+              setUpgradingTier(null);
+            }
+          },
+        });
+        rzp.open();
+        return;
+      }
       if (data.mode === "razorpay-live" && data.checkoutUrl) {
         window.location.href = data.checkoutUrl;
         return;
