@@ -25,6 +25,85 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Invalid plan tier." }, { status: 400 });
     }
 
+    const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim();
+    const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
+    const planMeta = PLAN_LIMITS[targetPlan];
+
+    // 1. Preferred Production Path: Server-side Razorpay Payment Link API (tamper-proof USD amount + bound notes)
+    if (razorpayKeyId && razorpayKeySecret) {
+      const checkout = await createBillingCheckout({
+        userId: user.id,
+        planTier: targetPlan,
+      });
+      const appUrl = (
+        process.env.NEXT_PUBLIC_APP_URL || "https://pixelwarden.onrender.com"
+      )
+        .trim()
+        .replace(/\/+$/, "");
+
+      const authHeader = Buffer.from(
+        `${razorpayKeyId}:${razorpayKeySecret}`
+      ).toString("base64");
+
+      const rzpRes = await fetch("https://api.razorpay.com/v1/payment_links", {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${authHeader}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          amount: checkout.expected_amount_cents,
+          currency: "USD",
+          accept_partial: false,
+          reference_id: checkout.id,
+          description: `PixelWarden ${planMeta.name} Plan (${planMeta.storeLimit} stores · ${planMeta.sweepCadence})`,
+          customer: {
+            name: user.full_name || user.company_name || user.email.split("@")[0],
+            email: user.email,
+          },
+          notify: { sms: false, email: true },
+          reminder_enable: false,
+          notes: {
+            checkout_id: checkout.id,
+            user_id: user.id,
+            plan_tier: targetPlan,
+            ...(user.referred_by_code
+              ? { referred_by_code: user.referred_by_code }
+              : {}),
+          },
+          callback_url: `${appUrl}/dashboard?upgraded=1`,
+          callback_method: "get",
+        }),
+      });
+
+      const rzpJson = (await rzpRes.json().catch(() => ({}))) as {
+        short_url?: string;
+        error?: { description?: string };
+      };
+      if (!rzpRes.ok || !rzpJson.short_url) {
+        console.error(
+          "[Razorpay Checkout API Error]",
+          rzpRes.status,
+          rzpJson?.error?.description || "unknown"
+        );
+        return NextResponse.json(
+          {
+            error:
+              rzpJson?.error?.description ||
+              "Could not create Razorpay checkout session. Please try again.",
+          },
+          { status: 502 }
+        );
+      }
+
+      return NextResponse.json({
+        mode: "razorpay-live",
+        checkoutId: checkout.id,
+        checkoutUrl: rzpJson.short_url,
+      });
+    }
+
+    // 2. Fallback: Static Razorpay Payment Page URLs if configured
     const starterLink =
       process.env.NEXT_PUBLIC_RAZORPAY_STARTER_LINK ||
       process.env.NEXT_PUBLIC_RAZORPAY_STORE_LINK;
