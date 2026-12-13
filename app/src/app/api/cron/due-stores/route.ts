@@ -33,10 +33,15 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Invalid cron signature." }, { status: 401 });
   }
 
-  const due = await listDueMonitoredStoresAndCreateScans();
-  return NextResponse.json({
-    ok: true,
-    count: due.length,
-    due,
-  });
+  try {
+    const due = await listDueMonitoredStoresAndCreateScans();
+    return NextResponse.json({
+      ok: true,
+      count: due.length,
+      due,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Failed to load due stores.";
+    return NextResponse.json({ error: message }, { status: 500 });
+  }
 }

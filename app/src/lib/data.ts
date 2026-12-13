@@ -940,22 +940,34 @@ export async function countRecentScans24h(params: {
     if (params.userId) {
       const { count, error } = await admin
         .from("scans")
-        .select("id", { count: "exact", head: true })
+        .select("id", { count: "exact" })
         .eq("user_id", params.userId)
         .eq("execution_mode", "ondemand")
-        .gte("created_at", sinceIso);
-      if (error) throw new Error(`Cloud quota check failed: ${error.message}`);
+        .gte("created_at", sinceIso)
+        .limit(1);
+      if (error) {
+        const detail = [error.code, error.message, error.details, error.hint]
+          .filter(Boolean)
+          .join(" | ");
+        throw new Error(`Cloud quota check failed: ${detail || "unknown Supabase error"}`);
+      }
       return count || 0;
     }
 
     if (params.requesterIp) {
       const { count, error } = await admin
         .from("scans")
-        .select("id", { count: "exact", head: true })
+        .select("id", { count: "exact" })
         .eq("requester_ip", params.requesterIp)
         .eq("execution_mode", "ondemand")
-        .gte("created_at", sinceIso);
-      if (error) throw new Error(`Cloud quota check failed: ${error.message}`);
+        .gte("created_at", sinceIso)
+        .limit(1);
+      if (error) {
+        const detail = [error.code, error.message, error.details, error.hint]
+          .filter(Boolean)
+          .join(" | ");
+        throw new Error(`Cloud quota check failed: ${detail || "unknown Supabase error"}`);
+      }
       return count || 0;
     }
     return 0;
@@ -1429,7 +1441,7 @@ export async function listDueMonitoredStoresAndCreateScans(
 
   if (isSupabaseServerConfigured()) {
     const admin = requireCloudAdmin();
-    const [{ data: profiles }, { data: stores }, { data: activeScans }] =
+    const [profilesRes, storesRes, activeScansRes] =
       await Promise.all([
         admin
           .from("profiles")
@@ -1447,6 +1459,17 @@ export async function listDueMonitoredStoresAndCreateScans(
           .in("status", ["queued", "running"])
           .not("store_id", "is", null),
       ]);
+
+    const firstError = profilesRes.error || storesRes.error || activeScansRes.error;
+    if (firstError) {
+      const detail = [firstError.code, firstError.message, firstError.details, firstError.hint]
+        .filter(Boolean)
+        .join(" | ");
+      throw new Error(`Cloud cron query failed: ${detail || "unknown Supabase error"}`);
+    }
+    const profiles = profilesRes.data;
+    const stores = storesRes.data;
+    const activeScans = activeScansRes.data;
 
     const tierByUser = new Map<string, PlanTier>();
     for (const p of profiles || []) {
