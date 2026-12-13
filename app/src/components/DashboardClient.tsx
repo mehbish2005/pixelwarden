@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
@@ -132,6 +132,33 @@ export function DashboardClient({
   // Billing upgrade state
   const [upgradingTier, setUpgradingTier] = useState<PlanTier | null>(null);
   const [billingMessage, setBillingMessage] = useState<string | null>(null);
+  const autoCheckoutTriggeredRef = useRef(false);
+
+  // Auto-open Razorpay Checkout immediately when arriving from a homepage pricing CTA (?checkout=1)
+  useEffect(() => {
+    if (autoCheckoutTriggeredRef.current) return;
+    if (searchParams.get("checkout") !== "1") return;
+    const rawHighlight = (searchParams.get("highlight") || "").toLowerCase();
+    if (
+      rawHighlight !== "starter" &&
+      rawHighlight !== "agency" &&
+      rawHighlight !== "scale"
+    ) {
+      return;
+    }
+    const target = rawHighlight as "starter" | "agency" | "scale";
+    if (user.plan_tier === target) return;
+
+    autoCheckoutTriggeredRef.current = true;
+    setTab("billing");
+    if (typeof window !== "undefined") {
+      const cleaned = new URL(window.location.href);
+      cleaned.searchParams.delete("checkout");
+      window.history.replaceState({}, "", cleaned.pathname + cleaned.search);
+    }
+    void handleUpgrade(target);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams, user.plan_tier]);
 
   const planInfo = PLAN_LIMITS[user.plan_tier];
   const failingCount = stores.filter((s) => s.last_status === "fail").length;

@@ -288,7 +288,7 @@ export default async function HomePage(props: {
                   tierKey === "free"
                     ? "/#audit"
                     : user
-                      ? `/dashboard?tab=billing&highlight=${tierKey}`
+                      ? `/dashboard?tab=billing&highlight=${tierKey}&checkout=1`
                       : `/signup?plan=${tierKey}`;
 
                 return (

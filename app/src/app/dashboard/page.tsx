@@ -22,9 +22,11 @@ export default async function DashboardPage() {
   ]);
 
   const liveRazorpayConfigured = Boolean(
-    (process.env.NEXT_PUBLIC_RAZORPAY_STARTER_LINK ||
-      process.env.NEXT_PUBLIC_RAZORPAY_STORE_LINK) &&
-      process.env.NEXT_PUBLIC_RAZORPAY_AGENCY_LINK
+    (process.env.RAZORPAY_KEY_ID?.trim() &&
+      process.env.RAZORPAY_KEY_SECRET?.trim()) ||
+      ((process.env.NEXT_PUBLIC_RAZORPAY_STARTER_LINK ||
+        process.env.NEXT_PUBLIC_RAZORPAY_STORE_LINK) &&
+        process.env.NEXT_PUBLIC_RAZORPAY_AGENCY_LINK)
   );
 
   return (

@@ -74,7 +74,7 @@ export function AuthCard({ mode }: AuthCardProps) {
     if (pendingPlan) {
       const normalized = normalizePlanTier(pendingPlan);
       if (normalized !== "free") {
-        return `/dashboard?tab=billing&highlight=${normalized}`;
+        return `/dashboard?tab=billing&highlight=${normalized}&checkout=1`;
       }
     }
     if (pendingDomain) {
