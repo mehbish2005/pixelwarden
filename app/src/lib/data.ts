@@ -1004,6 +1004,25 @@ export async function countRecentScans24h(params: {
   return 0;
 }
 
+export async function countRetestsForBaseline(baselineScanId: string): Promise<number> {
+  if (!baselineScanId) return 0;
+  if (isSupabaseServerConfigured()) {
+    const admin = requireCloudAdmin();
+    const { count, error } = await admin
+      .from("scans")
+      .select("id", { count: "exact" })
+      .eq("retest_of_scan_id", baselineScanId)
+      .limit(1);
+    if (error) return 1; // fail closed on complimentary retest check
+    return count || 0;
+  }
+  const db = getLocalSqlite();
+  const row = db
+    .prepare("SELECT COUNT(*) as c FROM scans WHERE retest_of_scan_id = ?")
+    .get(baselineScanId) as { c: number } | undefined;
+  return Number(row?.c || 0);
+}
+
 export async function getScanRecord(scanId: string): Promise<ScanRecord | null> {
   if (SAMPLE_AUDITS[scanId]) {
     return SAMPLE_AUDITS[scanId];

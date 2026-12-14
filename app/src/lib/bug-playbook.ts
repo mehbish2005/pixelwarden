@@ -128,16 +128,16 @@ window.dataLayer.push({
   {
     code: "GA4_ADD_TO_CART_NOT_FIRING",
     slug: "ga4-add-to-cart-not-firing",
-    title: "Verified Cart Mutation With Zero GA4 add_to_cart Event",
-    severity: "critical",
+    title: "Browser GA4 add_to_cart Not Observed (Verify sGTM / Cart Trigger)",
+    severity: "warning",
     category: "GA4",
     shortImpact:
-      "Clicking Add to Cart successfully calls Shopify /cart/add.js, but zero GA4 add_to_cart telemetry is sent to Google Analytics.",
+      "Clicking Add to Cart confirmed a cart mutation, but no browser-side GA4 add_to_cart network call was observed. Confirm whether server-side GTM handles this event or if the browser cart trigger dropped.",
     whyItCostsMoney:
-      "Missing cart telemetry breaks GA4 checkout funnel attribution and starves Google Ads Performance Max audiences of high-intent shoppers.",
+      "If server-side GTM is not compensating for the missing browser event, GA4 funnel attribution and Google Ads audiences miss high-intent cart activity.",
     fixSteps: [
-      "Confirm your slide-out cart drawer or custom Ajax Add-to-Cart button does not bypass Shopify's native Customer Events product_added_to_cart signal.",
-      "Test inside Shopify Customer Events pixel debugger and confirm /g/collect receives en=add_to_cart with value and currency parameters.",
+      "Check GA4 DebugView or your server-side GTM container to verify whether add_to_cart is delivered purely server-side or suppressed by anti-bot rules.",
+      "If browser tracking is expected, confirm your cart drawer does not bypass Shopify Customer Events product_added_to_cart and re-run PixelWarden to verify.",
     ],
     codeSnippet: `// Shopify Customer Events listener for GA4 add_to_cart
 analytics.subscribe("product_added_to_cart", (event) => {
@@ -148,6 +148,28 @@ analytics.subscribe("product_added_to_cart", (event) => {
     items: [{ item_id: line.merchandise.id, item_name: line.merchandise.product.title, quantity: line.quantity }]
   });
 });`,
+  },
+  {
+    code: "META_ADD_TO_CART_NOT_FIRING",
+    slug: "meta-add-to-cart-not-firing",
+    title: "Browser Meta AddToCart Not Observed (Verify CAPI / Theme Trigger)",
+    severity: "warning",
+    category: "Meta Pixel",
+    shortImpact:
+      "A verified cart mutation completed while Meta Pixel was active on the page, but no browser-side Meta AddToCart hit was observed. External browser audits cannot see server-side CAPI or anti-bot suppressed requests.",
+    whyItCostsMoney:
+      "Even when server-side CAPI runs, missing browser AddToCart breaks dual browser+CAPI deduplication and can weaken Event Match Quality if the storefront trigger silently broke.",
+    fixSteps: [
+      "Check Meta Events Manager (Test Events) to confirm whether server-side CAPI is still delivering AddToCart or if both browser and server events dropped.",
+      "Verify whether anti-bot protection filtered headless traffic or whether a recent cart-drawer / Customer Events change removed the browser AddToCart trigger, then run a repeat check.",
+    ],
+    codeSnippet: `// Verify dual browser + CAPI deduplication on AddToCart
+fbq("track", "AddToCart", {
+  value: 49.00,
+  currency: "USD",
+  content_ids: ["SKU_123"],
+  content_type: "product",
+}, { eventID: sharedEventId });`,
   },
 ];
 

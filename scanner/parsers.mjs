@@ -500,17 +500,24 @@ export function evaluateFunnelIntegrity({
   cartMutationConfirmed = false,
   siteHasGA4 = false,
   siteHasMeta = false,
+  botSignalDetected = false,
 }) {
-  const criticalBugs = [];
+  const findings = [];
   const ga4EventNames = new Set(allProductGa4Events.map((e) => e.event));
   const metaEventNames = new Set(allProductMetaEvents.map((e) => e.event));
   const prodDl = new Set(productDataLayerEvents.map((s) => String(s).toLowerCase()));
   const atcDl = new Set(atcDataLayerEvents.map((s) => String(s).toLowerCase()));
 
+  const BOT_EVENT_RE = /(bot_detect|bot_challenge|captcha|turnstile|perimeterx|datadome|px_captcha|akamai_bot)/i;
+  const observedBotSignal =
+    Boolean(botSignalDetected) ||
+    [...ga4EventNames, ...prodDl, ...atcDl].some((ev) => BOT_EVENT_RE.test(String(ev || "")));
+
   if (siteHasGA4 && prodDl.has("view_item") && !ga4EventNames.has("view_item")) {
-    criticalBugs.push({
+    findings.push({
       code: "DATALAYER_VIEW_ITEM_DROPPED",
       stage: "product_page",
+      severity: "critical",
       url: productUrl,
       detail: `window.dataLayer pushed "view_item", GA4 is active on this site, but ZERO GA4 view_item network request fired after full flush`,
     });
@@ -519,33 +526,40 @@ export function evaluateFunnelIntegrity({
   if (cartMutationConfirmed) {
     if (siteHasGA4 && !ga4EventNames.has("add_to_cart")) {
       if (atcDl.has("add_to_cart")) {
-        criticalBugs.push({
+        findings.push({
           code: "DATALAYER_ADD_TO_CART_DROPPED",
           stage: "add_to_cart",
+          severity: "critical",
           url: productUrl,
           detail: `window.dataLayer pushed "add_to_cart" after verified cart mutation, GA4 is active, but ZERO GA4 add_to_cart network request fired`,
         });
       } else {
-        criticalBugs.push({
+        findings.push({
           code: "GA4_ADD_TO_CART_NOT_FIRING",
           stage: "add_to_cart",
+          severity: "warning",
           url: productUrl,
-          detail: `Verified item added to cart, GA4 is active on site, but ZERO GA4 add_to_cart event fired`,
+          detail: observedBotSignal
+            ? `Browser GA4 add_to_cart was not observed after verified cart mutation, and anti-bot telemetry (bot_detected) fired during this session. Verify on a repeat run or server-side GTM before treating as a fault.`
+            : `Browser-side GA4 add_to_cart was not observed after verified cart mutation (GA4 is active on site). Verify whether server-side GTM handles this event or if the browser cart trigger dropped.`,
         });
       }
     }
 
     if (siteHasMeta && !metaEventNames.has("AddToCart")) {
-      criticalBugs.push({
+      findings.push({
         code: "META_ADD_TO_CART_NOT_FIRING",
         stage: "add_to_cart",
+        severity: "warning",
         url: productUrl,
-        detail: `Verified item added to cart, Meta Pixel is active on site, but ZERO Meta AddToCart event fired`,
+        detail: observedBotSignal
+          ? `Browser Meta AddToCart was not observed after verified cart mutation, and anti-bot telemetry (bot_detected) fired during this session. External checks cannot observe server-side CAPI — verify via Meta Events Manager or repeat run.`
+          : `Browser-side Meta AddToCart was not observed after verified cart mutation (Meta Pixel is active on site). External browser checks cannot see server-side CAPI — confirm whether CAPI covers AddToCart or if the browser trigger dropped.`,
       });
     }
   }
 
-  return criticalBugs;
+  return findings;
 }
 
 /**

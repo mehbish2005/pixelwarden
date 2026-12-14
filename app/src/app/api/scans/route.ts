@@ -1,10 +1,29 @@
 import { NextResponse } from "next/server";
-import { getCurrentUser, listUserScans } from "@/lib/data";
+import { countRecentScans24h, getCurrentUser, listUserScans } from "@/lib/data";
 import { enqueueLiveScan } from "@/lib/scan-enqueue";
 import { getClientIp } from "@/lib/security";
+import { PLAN_LIMITS } from "@/lib/types";
 
-export async function GET() {
+export async function GET(req: Request) {
+  const url = new URL(req.url);
   const user = await getCurrentUser();
+
+  if (url.searchParams.get("quota") === "1") {
+    const ip = getClientIp(req);
+    const tier = user?.plan_tier || "free";
+    const dailyLimit = PLAN_LIMITS[tier].dailyFreeScans;
+    const used24h = await countRecentScans24h({
+      userId: user?.id || null,
+      requesterIp: ip,
+    }).catch(() => 0);
+    return NextResponse.json({
+      tier,
+      used24h,
+      dailyLimit,
+      remaining24h: Math.max(0, dailyLimit - used24h),
+    });
+  }
+
   if (!user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }

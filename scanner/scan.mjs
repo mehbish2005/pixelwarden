@@ -541,7 +541,7 @@ async function scanDomain(browser, target) {
       }
 
       // Full-funnel post-flush integrity check (eliminates GA4 5s batch-flush false positives)
-      const funnelBugs = evaluateFunnelIntegrity({
+      const funnelFindings = evaluateFunnelIntegrity({
         productUrl: prodPageUrl,
         allProductGa4Events: prodSessionGa4,
         allProductMetaEvents: prodSessionMeta,
@@ -551,7 +551,13 @@ async function scanDomain(browser, target) {
         siteHasGA4: allGa4.length > 0,
         siteHasMeta: allMeta.length > 0,
       });
-      allCritical.push(...funnelBugs);
+      for (const f of funnelFindings) {
+        if (f.severity === "warning") {
+          allWarnings.push(f);
+        } else {
+          allCritical.push(f);
+        }
+      }
     }
   } catch (err) {
     status = `ERROR: ${err.message.split("\n")[0].slice(0, 120)}`;

@@ -2,6 +2,7 @@ import React, { Suspense } from "react";
 import { redirect } from "next/navigation";
 import { DashboardClient } from "@/components/DashboardClient";
 import {
+  countRecentScans24h,
   getCurrentUser,
   listUserScans,
   listUserStores,
@@ -15,10 +16,11 @@ export default async function DashboardPage() {
     redirect("/login?next=/dashboard");
   }
 
-  const [stores, scans, tickets] = await Promise.all([
+  const [stores, scans, tickets, usedScans24h] = await Promise.all([
     listUserStores(user.id),
     listUserScans(user.id, 30),
     listUserSupportTickets(user.id),
+    countRecentScans24h({ userId: user.id }).catch(() => 0),
   ]);
 
   const liveRazorpayConfigured = Boolean(
@@ -42,6 +44,7 @@ export default async function DashboardPage() {
         initialStores={stores}
         initialScans={scans}
         initialTickets={tickets}
+        initialUsedScans24h={usedScans24h}
         authMode={isSupabaseServerConfigured() ? "supabase-cloud" : "local-sqlite"}
         liveRazorpayConfigured={liveRazorpayConfigured}
       />

@@ -467,7 +467,7 @@ export function AuthCard({ mode }: AuthCardProps) {
                 </div>
                 {(mode === "signup" || mode === "reset") && (
                   <p className="mt-1.5 font-mono text-[11px] text-[#737373]">
-                    Minimum 8 characters. Salted one-way scrypt hashing.
+                    Minimum 8 characters · Protected by Supabase Auth.
                   </p>
                 )}
               </div>

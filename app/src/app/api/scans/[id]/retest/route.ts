@@ -39,6 +39,8 @@ export async function POST(
     }
 
     const rootIncidentId = original.retest_of_scan_id || original.id;
+    const hasReportedIssue =
+      original.bug_count > 0 || (Array.isArray(original.bugs) && original.bugs.length > 0);
 
     const outcome = await enqueueLiveScan({
       user,
@@ -46,6 +48,7 @@ export async function POST(
       domainInput: linkedStoreId ? null : original.domain,
       storeId: linkedStoreId,
       retestOfScanId: rootIncidentId,
+      allowReservedFixRetest: hasReportedIssue,
     });
 
     if (!outcome.ok) {

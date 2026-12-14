@@ -26,6 +26,33 @@ interface ReportClientProps {
   user: UserProfile | null;
 }
 
+function formatUtcTimestamp(iso: string, short = false): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
+  const formatted = new Intl.DateTimeFormat(
+    "en-US",
+    short
+      ? {
+          month: "short",
+          day: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: false,
+          timeZone: "UTC",
+        }
+      : {
+          month: "short",
+          day: "numeric",
+          year: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: false,
+          timeZone: "UTC",
+        }
+  ).format(d);
+  return `${formatted} UTC`;
+}
+
 export function ReportClient({
   initialScan,
   initialBaselineScan = null,
@@ -139,21 +166,19 @@ export function ReportClient({
               )}
             </div>
 
-            <h1 className="mt-4 font-display text-[32px] font-medium tracking-[-0.03em] text-white sm:text-[44px]">
-              {scan.domain}
-            </h1>
-            <p
-              className="mt-1.5 font-mono text-[12px] text-[#737373]"
-              suppressHydrationWarning
-            >
-              Captured{" "}
-              {new Date(scan.completed_at || scan.created_at).toLocaleString(
-                "en-US",
-                {
-                  dateStyle: "medium",
-                  timeStyle: "short",
-                }
+            <div className="flex flex-wrap items-center gap-3">
+              {scan.id.startsWith("sample-") && (
+                <span className="inline-flex items-center rounded-full border border-[#F59E0B]/40 bg-[#78350F]/60 px-3 py-0.5 font-mono text-[11px] font-medium text-[#FDE68A]">
+                  ILLUSTRATIVE DEMO REPORT
+                </span>
               )}
+              <h1 className="mt-4 w-full font-display text-[32px] font-medium tracking-[-0.03em] text-white sm:text-[44px]">
+                {scan.domain}
+              </h1>
+            </div>
+            <p className="mt-1.5 font-mono text-[12px] text-[#737373]">
+              {scan.id.startsWith("sample-") ? "Illustrative scenario · " : "Captured "}
+              {formatUtcTimestamp(scan.completed_at || scan.created_at)}
             </p>
           </div>
 
@@ -222,8 +247,7 @@ export function ReportClient({
 
             {scan.proof_png_url && (
               <a
-                href={scan.proof_png_url}
-                download={`${scan.domain}_pixelwarden_proof.png`}
+                href={`/api/proofs/${encodeURIComponent(scan.id)}?download=1`}
                 className="inline-flex h-10 items-center gap-2 rounded-full border border-[#333333] bg-[#141414] px-4 text-[13px] font-medium text-white transition-colors hover:border-white"
               >
                 <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -388,18 +412,11 @@ export function ReportClient({
                       <span className="font-semibold text-[#F43F5E]">
                         BEFORE · ORIGINAL INCIDENT
                       </span>
-                      <span
-                        className="text-[#737373]"
-                        suppressHydrationWarning
-                      >
-                        {new Date(
-                          baselineScan.completed_at || baselineScan.created_at
-                        ).toLocaleString("en-US", {
-                          month: "short",
-                          day: "numeric",
-                          hour: "2-digit",
-                          minute: "2-digit",
-                        })}
+                      <span className="text-[#737373]">
+                        {formatUtcTimestamp(
+                          baselineScan.completed_at || baselineScan.created_at,
+                          true
+                        )}
                       </span>
                     </div>
                     <div className="mt-3 space-y-2">
@@ -445,18 +462,11 @@ export function ReportClient({
                       >
                         AFTER · VERIFIED RETEST
                       </span>
-                      <span
-                        className="text-[#737373]"
-                        suppressHydrationWarning
-                      >
-                        {new Date(
-                          scan.completed_at || scan.created_at
-                        ).toLocaleString("en-US", {
-                          month: "short",
-                          day: "numeric",
-                          hour: "2-digit",
-                          minute: "2-digit",
-                        })}
+                      <span className="text-[#737373]">
+                        {formatUtcTimestamp(
+                          scan.completed_at || scan.created_at,
+                          true
+                        )}
                       </span>
                     </div>
 

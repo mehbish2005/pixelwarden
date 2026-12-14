@@ -1,5 +1,6 @@
 import {
   countRecentScans24h,
+  countRetestsForBaseline,
   createScanRecord,
   hasActiveStoreScan,
   isValidDomain,
@@ -16,6 +17,7 @@ export interface EnqueueScanParams {
   domainInput?: string | null;
   storeId?: string | null;
   retestOfScanId?: string | null;
+  allowReservedFixRetest?: boolean;
   skipBurstCheck?: boolean;
 }
 
@@ -65,23 +67,32 @@ export async function enqueueLiveScan(
     }
   }
 
-  // 2. Persistent rolling 24h daily quota check
+  // 2. Persistent rolling 24h daily quota check (with 1 complimentary reserved retest for a newly caught issue)
   const used24h = await countRecentScans24h({
     userId: user?.id || null,
     requesterIp: ip,
   });
+  let usingComplimentaryRetest = false;
   if (used24h >= dailyLimit) {
-    const msg =
-      tier === "free"
-        ? `Free plan limit reached (${dailyLimit} live audits per 24 hours). Upgrade to Starter ($49/mo) or Agency ($99/mo) for scheduled monitoring and higher daily limits.`
-        : `Daily scan quota reached (${dailyLimit} manual audits per 24 hours on ${PLAN_LIMITS[tier].name}).`;
-    return {
-      ok: false,
-      status: 429,
-      code: "DAILY_QUOTA_EXCEEDED",
-      retryAfterSeconds: 3600,
-      error: msg,
-    };
+    if (params.allowReservedFixRetest && params.retestOfScanId) {
+      const priorRetests = await countRetestsForBaseline(params.retestOfScanId);
+      if (priorRetests === 0) {
+        usingComplimentaryRetest = true;
+      }
+    }
+    if (!usingComplimentaryRetest) {
+      const msg =
+        tier === "free"
+          ? `Free plan limit reached (${dailyLimit} live audits per 24 hours). Upgrade to Starter ($49/mo) or Agency ($99/mo) for scheduled monitoring and higher daily limits.`
+          : `Daily scan quota reached (${dailyLimit} manual audits per 24 hours on ${PLAN_LIMITS[tier].name}).`;
+      return {
+        ok: false,
+        status: 429,
+        code: "DAILY_QUOTA_EXCEEDED",
+        retryAfterSeconds: 3600,
+        error: msg,
+      };
+    }
   }
 
   // 3. Monitored store ownership, active subscription, domain integrity & in-flight lock

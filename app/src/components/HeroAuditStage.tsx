@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowRight, ArrowUpRight, Check, X } from "lucide-react";
@@ -159,6 +159,25 @@ export function HeroAuditStage() {
   const [domain, setDomain] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [quotaInfo, setQuotaInfo] = useState<{
+    remaining24h: number;
+    dailyLimit: number;
+  } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/scans?quota=1", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (active && d && typeof d.remaining24h === "number") {
+          setQuotaInfo({ remaining24h: d.remaining24h, dailyLimit: d.dailyLimit });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
   const [scenarioIdx, setScenarioIdx] = useState(0);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
@@ -256,9 +275,9 @@ export function HeroAuditStage() {
             Find it · Explain it · Prove the fix — built for Shopify &amp; ecommerce agencies
           </p>
           <h1 className="font-display mt-4 text-[48px] font-medium leading-[0.98] tracking-[-0.04em] text-white sm:text-[72px] lg:text-[84px]">
-            Know the second
+            Catch broken pixels
             <br />
-            your pixels break.
+            within hours.
           </h1>
         </div>
 
@@ -304,6 +323,9 @@ export function HeroAuditStage() {
         <span>
           Free live browser check · No signup or credit card · Tests Homepage,
           Cookie Banner, Product Page &amp; Cart
+          {quotaInfo
+            ? ` · ${quotaInfo.remaining24h} of ${quotaInfo.dailyLimit} audits left today`
+            : ""}
         </span>
         {error && (
           <span className="text-[13px] font-medium text-[#FB7185]" role="alert">
@@ -322,7 +344,7 @@ export function HeroAuditStage() {
             </span>
             <span className="hidden text-[#404040] sm:inline">/</span>
             <span className="text-[12.5px] text-[#8C8C8C] sm:text-[13px]">
-              Live browser capture
+              Illustrative demo scenario
             </span>
           </div>
 

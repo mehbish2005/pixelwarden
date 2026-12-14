@@ -98,7 +98,7 @@ test("Meta Pixel catches currency symbol inside cd[value] ($99.00) & missing con
     metaEvents: [m],
     siteHasMeta: true,
   });
-  const codes = res.criticalBugs.map((b) => b.code);
+  const codes = [...res.criticalBugs, ...res.warnings].map((b) => b.code);
   assert.ok(codes.includes("META_VIEWCONTENT_INVALID_REVENUE"));
   assert.ok(codes.includes("META_VIEWCONTENT_MISSING_CONTENT_IDS"));
 });
@@ -117,6 +117,10 @@ test("Meta Pixel allows duplicate ViewContent ONLY if identical eid deduplicatio
     siteHasMeta: true,
   });
   assert.equal(resDedup.criticalBugs.length, 0);
+  assert.equal(
+    resDedup.warnings.filter((b) => b.code === "META_DUPLICATE_VIEWCONTENT").length,
+    0
+  );
 
   const m3 = parseMetaRequest(
     "https://www.facebook.com/tr/?id=123456&ev=ViewContent&cd[value]=50&cd[currency]=USD&cd[content_ids]=[1]&eid=evt_diff_999"
@@ -128,8 +132,28 @@ test("Meta Pixel allows duplicate ViewContent ONLY if identical eid deduplicatio
     siteHasMeta: true,
   });
   assert.ok(
-    resDup.criticalBugs.some((b) => b.code === "META_DUPLICATE_VIEWCONTENT")
+    [...resDup.criticalBugs, ...resDup.warnings].some(
+      (b) => b.code === "META_DUPLICATE_VIEWCONTENT"
+    )
   );
+});
+
+test("Absent browser Meta AddToCart is qualified as warning (notes CAPI and bot_detected)", () => {
+  const bugs = evaluateFunnelIntegrity({
+    productUrl: "https://ridge.com/products/wallet",
+    allProductGa4Events: [{ event: "bot_detected", tid: "G-TEST123" }],
+    allProductMetaEvents: [{ event: "ViewContent", id: "12345" }],
+    productDataLayerEvents: [],
+    atcDataLayerEvents: [],
+    cartMutationConfirmed: true,
+    siteHasGA4: true,
+    siteHasMeta: true,
+  });
+  const metaMiss = bugs.find((b) => b.code === "META_ADD_TO_CART_NOT_FIRING");
+  assert.ok(metaMiss);
+  assert.equal(metaMiss.severity, "warning");
+  assert.ok(metaMiss.detail.includes("bot_detected"));
+  assert.ok(metaMiss.detail.includes("CAPI"));
 });
 
 test("DataLayer pushed add_to_cart with ZERO GA4 network hit triggers DATALAYER_ADD_TO_CART_DROPPED", () => {

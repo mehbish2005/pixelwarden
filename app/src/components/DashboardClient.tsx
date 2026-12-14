@@ -34,8 +34,23 @@ interface DashboardClientProps {
   initialStores: MonitoredStore[];
   initialScans: ScanRecord[];
   initialTickets: SupportTicket[];
+  initialUsedScans24h?: number;
   authMode: "supabase-cloud" | "local-sqlite";
   liveRazorpayConfigured: boolean;
+}
+
+function formatUtcShort(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
+  const formatted = new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+    timeZone: "UTC",
+  }).format(d);
+  return `${formatted} UTC`;
 }
 
 type TabKey = "stores" | "audits" | "billing" | "support";
@@ -82,6 +97,7 @@ export function DashboardClient({
   initialStores,
   initialScans,
   initialTickets,
+  initialUsedScans24h = 0,
   authMode,
   liveRazorpayConfigured,
 }: DashboardClientProps) {
@@ -118,6 +134,8 @@ export function DashboardClient({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [storeFilter, setStoreFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"all" | "fail" | "pass">("all");
+  const [usedScans24h, setUsedScans24h] = useState<number>(initialUsedScans24h);
   const [editingBaselineId, setEditingBaselineId] = useState<string | null>(null);
   const [baseGa4Input, setBaseGa4Input] = useState("");
   const [baseMetaInput, setBaseMetaInput] = useState("");
@@ -161,8 +179,22 @@ export function DashboardClient({
   }, [searchParams, user.plan_tier]);
 
   const planInfo = PLAN_LIMITS[user.plan_tier];
+  const remainingDailyScans = Math.max(0, planInfo.dailyFreeScans - usedScans24h);
   const failingCount = stores.filter((s) => s.last_status === "fail").length;
   const passingCount = stores.filter((s) => s.last_status === "pass").length;
+  const auditPassCount = scans.filter((sc) => {
+    if (sc.status !== "completed") return false;
+    return evaluateScanCoverage(sc).verdict === "pass";
+  }).length;
+  const auditFailCount = scans.filter((sc) => {
+    if (sc.status !== "completed") return false;
+    return evaluateScanCoverage(sc).verdict === "fail";
+  }).length;
+  const verifiedReceiptsCount = scans.filter(
+    (sc) => sc.status === "completed" && Boolean(sc.retest_of_scan_id) && sc.bug_count === 0
+  ).length;
+  const fleetHealthPct =
+    stores.length > 0 ? Math.round((passingCount / stores.length) * 100) : null;
 
   const hasPendingWork =
     stores.some((s) => s.last_status === "pending") ||
@@ -191,13 +223,15 @@ export function DashboardClient({
     return () => clearInterval(timer);
   }, [hasPendingWork]);
 
-  const filteredStores = storeFilter.trim()
-    ? stores.filter(
-        (s) =>
-          s.domain.toLowerCase().includes(storeFilter.trim().toLowerCase()) ||
-          s.label.toLowerCase().includes(storeFilter.trim().toLowerCase())
-      )
-    : stores;
+  const filteredStores = stores.filter((s) => {
+    if (statusFilter === "fail" && s.last_status !== "fail") return false;
+    if (statusFilter === "pass" && s.last_status !== "pass") return false;
+    if (storeFilter.trim()) {
+      const q = storeFilter.trim().toLowerCase();
+      return s.domain.toLowerCase().includes(q) || s.label.toLowerCase().includes(q);
+    }
+    return true;
+  });
 
   function handleOpenBaselineEditor(store: MonitoredStore) {
     if (editingBaselineId === store.id) {
@@ -357,7 +391,12 @@ export function DashboardClient({
       const data = await res.json();
       if (res.ok && data.scan) {
         setScans((prev) => [data.scan, ...prev]);
-        router.push(`/report/${data.scan.id}`);
+        if (typeof data.quota?.used24h === "number") {
+        setUsedScans24h(data.quota.used24h);
+      } else {
+        setUsedScans24h((prev) => prev + 1);
+      }
+      router.push(`/report/${data.scan.id}`);
       } else {
         setStoreError(data.error || "Could not launch store rescan.");
       }
@@ -399,6 +438,11 @@ export function DashboardClient({
         setStoreError(data.error || "Could not start live audit.");
         setRunningQuick(false);
         return;
+      }
+      if (typeof data.quota?.used24h === "number") {
+        setUsedScans24h(data.quota.used24h);
+      } else {
+        setUsedScans24h((prev) => prev + 1);
       }
       router.push(`/report/${data.scan.id}`);
     } catch {
@@ -624,52 +668,85 @@ export function DashboardClient({
         {/* TAB 1: MONITORED STORES */}
         {tab === "stores" && (
           <div className="space-y-6">
-            {/* Rounded Apple KPI Tiles */}
+            {/* Enterprise Command-Center KPI Strip */}
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              {user.store_limit === 0 ? (
+                <div className="rounded-[24px] border border-[#E4E4E7] bg-white p-6">
+                  <div className="font-mono text-[10px] uppercase tracking-[0.1em] text-[#737373]">
+                    Daily Live Audits Left
+                  </div>
+                  <div className="mt-2 font-display text-[36px] font-medium leading-none tracking-[-0.03em] text-[#0A0A0A]">
+                    {remainingDailyScans} / {planInfo.dailyFreeScans}
+                  </div>
+                  <div className="mt-2 text-[12px] text-[#737373]">
+                    Rolling 24h · +1 free fix retest per issue
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-[24px] border border-[#E4E4E7] bg-white p-6">
+                  <div className="font-mono text-[10px] uppercase tracking-[0.1em] text-[#737373]">
+                    Monitored Store Capacity
+                  </div>
+                  <div className="mt-2 font-display text-[36px] font-medium leading-none tracking-[-0.03em] text-[#0A0A0A]">
+                    {stores.length} / {user.store_limit}
+                  </div>
+                  <div className="mt-2 text-[12px] text-[#737373]">
+                    {planInfo.name} tier · {planInfo.sweepCadence}
+                  </div>
+                </div>
+              )}
+
               <div className="rounded-[24px] border border-[#E4E4E7] bg-white p-6">
                 <div className="font-mono text-[10px] uppercase tracking-[0.1em] text-[#737373]">
-                  Active Plan Quota
+                  {user.store_limit === 0 ? "Verified Clean Audits" : "Stores Passing"}
                 </div>
-                <div className="mt-2 font-display text-[36px] font-medium leading-none tracking-[-0.03em] text-[#0A0A0A]">
-                  {stores.length} / {user.store_limit}
+                <div className="mt-2 flex items-baseline gap-2.5">
+                  <span className="font-display text-[36px] font-medium leading-none tracking-[-0.03em] text-[#065F46]">
+                    {user.store_limit === 0 ? auditPassCount : passingCount}
+                  </span>
+                  {fleetHealthPct !== null && (
+                    <span className="rounded-full bg-[#ECFDF5] px-2 py-0.5 font-mono text-[11px] font-medium text-[#047857]">
+                      {fleetHealthPct}% healthy
+                    </span>
+                  )}
                 </div>
                 <div className="mt-2 text-[12px] text-[#737373]">
-                  {planInfo.name} tier ({planInfo.slaLabel})
+                  4/4 funnel stages verified cleanly
                 </div>
               </div>
+
               <div className="rounded-[24px] border border-[#E4E4E7] bg-white p-6">
                 <div className="font-mono text-[10px] uppercase tracking-[0.1em] text-[#737373]">
-                  Stores Passing
-                </div>
-                <div className="mt-2 font-display text-[36px] font-medium leading-none tracking-[-0.03em] text-[#065F46]">
-                  {passingCount}
-                </div>
-                <div className="mt-2 text-[12px] text-[#737373]">
-                  Clean GA4 & Meta telemetry
-                </div>
-              </div>
-              <div className="rounded-[24px] border border-[#E4E4E7] bg-white p-6">
-                <div className="font-mono text-[10px] uppercase tracking-[0.1em] text-[#737373]">
-                  Stores With Issues
+                  {user.store_limit === 0 ? "Audits With Issues" : "Stores With Issues"}
                 </div>
                 <div className="mt-2 font-display text-[36px] font-medium leading-none tracking-[-0.03em] text-[#991B1B]">
-                  {failingCount}
+                  {user.store_limit === 0 ? auditFailCount : failingCount}
                 </div>
                 <div className="mt-2 text-[12px] text-[#737373]">
-                  Immediate alert triggered
+                  {user.store_limit === 0
+                    ? "Includes 1-click fix playbook & proof"
+                    : "Deduplicated alert sent on regression"}
                 </div>
               </div>
-              <div className="rounded-[24px] border border-[#E4E4E7] bg-white p-6">
-                <div className="font-mono text-[10px] uppercase tracking-[0.1em] text-[#737373]">
-                  Total Audits Run
+
+              <button
+                type="button"
+                onClick={() => setTab("audits")}
+                className="cursor-pointer rounded-[24px] border border-[#E4E4E7] bg-white p-6 text-left transition-colors hover:border-[#0A0A0A]"
+              >
+                <div className="flex items-center justify-between font-mono text-[10px] uppercase tracking-[0.1em] text-[#737373]">
+                  <span>Audits &amp; Fix Receipts</span>
+                  <ArrowRight className="h-3.5 w-3.5 text-[#737373]" strokeWidth={1.75} />
                 </div>
                 <div className="mt-2 font-display text-[36px] font-medium leading-none tracking-[-0.03em] text-[#0A0A0A]">
                   {scans.length}
                 </div>
                 <div className="mt-2 text-[12px] text-[#737373]">
-                  Full Chromium funnel runs
+                  {verifiedReceiptsCount > 0
+                    ? `${verifiedReceiptsCount} client fix receipt${verifiedReceiptsCount === 1 ? "" : "s"} verified`
+                    : "View full Chromium audit history"}
                 </div>
-              </div>
+              </button>
             </div>
 
             {storeError && (
@@ -686,15 +763,20 @@ export function DashboardClient({
             {user.store_limit === 0 ? (
               <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
                 <div className="rounded-[28px] border border-[#E4E4E7] bg-white p-7 lg:col-span-7">
-                  <div className="font-mono text-[10px] uppercase tracking-[0.12em] text-[#737373]">
-                    INSTANT ON-DEMAND AUDIT
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-mono text-[10px] uppercase tracking-[0.12em] text-[#737373]">
+                      INSTANT ON-DEMAND AUDIT
+                    </div>
+                    <span className="rounded-full border border-[#E4E4E7] bg-[#F7F7F5] px-3 py-0.5 font-mono text-[10.5px] text-[#52525B]">
+                      {remainingDailyScans} of {planInfo.dailyFreeScans} free audits left (24h)
+                    </span>
                   </div>
                   <h2 className="mt-2 font-display text-[22px] font-medium tracking-[-0.02em] text-[#0A0A0A]">
                     Run a live storefront telemetry scan
                   </h2>
                   <p className="mt-1.5 text-[13.5px] text-[#52525B]">
-                    Test any storefront immediately. Completed reports are saved
-                    automatically under Recent Audits.
+                    Launches real Chromium across Homepage, Cookie Banner, Product Page &amp;
+                    /cart/add.js. Saved automatically under Recent Audits with a downloadable Proof Card.
                   </p>
                   <form
                     onSubmit={handleQuickScan}
@@ -704,42 +786,79 @@ export function DashboardClient({
                       type="text"
                       value={quickDomain}
                       onChange={(e) => setQuickDomain(e.target.value)}
-                      placeholder="yourbrand.com"
+                      placeholder="Enter any Shopify or ecommerce domain (e.g. allbirds.com)"
                       className="h-11 flex-1 rounded-full border border-[#D4D4D8] bg-white px-5 font-mono text-[13px] text-[#0A0A0A] placeholder:font-sans placeholder:text-[#A3A3A3] focus:border-[#0A0A0A] focus:outline-none"
                     />
                     <button
                       type="submit"
-                      disabled={runningQuick}
-                      className="inline-flex h-11 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-[#0A0A0A] bg-[#0A0A0A] px-6 text-[13px] font-medium text-white transition-colors hover:bg-[#262626] disabled:opacity-60"
+                      disabled={runningQuick || remainingDailyScans === 0}
+                      className="inline-flex h-11 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-[#0A0A0A] bg-[#0A0A0A] px-6 text-[13px] font-medium text-white transition-colors hover:bg-[#262626] disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       <span>{runningQuick ? "Launching..." : "Run live audit"}</span>
                       <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
                     </button>
                   </form>
+                  <div className="mt-3.5 flex flex-wrap items-center gap-2 text-[12px] text-[#737373]">
+                    <span>Quick fill:</span>
+                    {["finexusa.com", "allbirds.com", "gymshark.com"].map((sampleDom) => (
+                      <button
+                        key={sampleDom}
+                        type="button"
+                        onClick={() => setQuickDomain(sampleDom)}
+                        className="cursor-pointer rounded-full border border-[#E4E4E7] bg-[#F7F7F5] px-3 py-0.5 font-mono text-[11px] text-[#0A0A0A] transition-colors hover:border-[#0A0A0A] hover:bg-white"
+                      >
+                        {sampleDom}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
-                {/* Jet-Black Rounded Upgrade Card */}
+                {/* Jet-Black Rounded Agency Upgrade Card */}
                 <div className="flex flex-col justify-between rounded-[28px] bg-[#0A0A0A] p-7 text-white lg:col-span-5">
                   <div>
-                    <div className="font-mono text-[10px] uppercase tracking-[0.12em] text-[#A3A3A3]">
-                      24/7 AUTOMATED MONITORING LOCKED
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-[#A3A3A3]">
+                        AGENCY COMMAND CENTER
+                      </span>
+                      <span className="rounded-full border border-[#10B981]/40 bg-[#064E3B]/50 px-2.5 py-0.5 font-mono text-[10px] text-[#6EE7B7]">
+                        $6.60 / STORE
+                      </span>
                     </div>
-                    <h2 className="mt-2 font-display text-[22px] font-medium tracking-[-0.02em] text-white">
-                      Unlock scheduled monitoring & alerts
+                    <h2 className="mt-2.5 font-display text-[22px] font-medium tracking-[-0.02em] text-white">
+                      Catch breaks &amp; send client fix receipts automatically
                     </h2>
-                    <p className="mt-2 text-[13px] leading-relaxed text-[#A3A3A3]">
-                      Upgrade to Starter ($49/mo · 3 stores), Agency ($99/mo ·
-                      15 stores), or Scale ($299/mo · 50 stores) for automated
-                      browser sweeps, baseline drift checks, and client fix receipts.
-                    </p>
+                    <ul className="mt-3.5 space-y-2 text-[12.5px] text-[#D4D4D4]">
+                      <li className="flex items-center gap-2">
+                        <Check className="h-3.5 w-3.5 shrink-0 text-[#10B981]" strokeWidth={2.25} />
+                        <span>Up to 15 client stores checked twice daily ($99/mo founding rate)</span>
+                      </li>
+                      <li className="flex items-center gap-2">
+                        <Check className="h-3.5 w-3.5 shrink-0 text-[#10B981]" strokeWidth={2.25} />
+                        <span>Expected GA4 &amp; Meta pixel baselines + pinned in-stock SKU</span>
+                      </li>
+                      <li className="flex items-center gap-2">
+                        <Check className="h-3.5 w-3.5 shrink-0 text-[#10B981]" strokeWidth={2.25} />
+                        <span>Shareable Before/After Verified Fix Receipts &amp; Weekly Summaries</span>
+                      </li>
+                    </ul>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setTab("billing")}
-                    className="mt-6 inline-flex h-11 w-full cursor-pointer items-center justify-center rounded-full border border-white bg-white px-5 text-[13px] font-semibold text-[#0A0A0A] transition-colors hover:bg-[#E5E5E5]"
-                  >
-                    Compare Starter, Agency & Scale plans
-                  </button>
+                  <div className="mt-6 flex flex-col gap-2 sm:flex-row">
+                    <button
+                      type="button"
+                      onClick={() => handleUpgrade("agency")}
+                      disabled={upgradingTier === "agency"}
+                      className="inline-flex h-11 flex-1 cursor-pointer items-center justify-center rounded-full border border-white bg-white px-5 text-[13px] font-semibold text-[#0A0A0A] transition-colors hover:bg-[#E5E5E5] disabled:opacity-60"
+                    >
+                      {upgradingTier === "agency" ? "Opening checkout..." : "Lock $99/mo Agency"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTab("billing")}
+                      className="inline-flex h-11 cursor-pointer items-center justify-center rounded-full border border-[#333333] bg-transparent px-4 text-[12.5px] font-medium text-white transition-colors hover:border-white"
+                    >
+                      All plans
+                    </button>
+                  </div>
                 </div>
               </div>
             ) : (
@@ -808,21 +927,45 @@ export function DashboardClient({
                     </span>
                   )}
                 </div>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-2.5">
                   {stores.length > 0 && (
-                    <div className="relative">
-                      <Search
-                        className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[#737373]"
-                        strokeWidth={1.75}
-                      />
-                      <input
-                        type="text"
-                        value={storeFilter}
-                        onChange={(e) => setStoreFilter(e.target.value)}
-                        placeholder="Filter stores..."
-                        className="h-9 w-[190px] rounded-full border border-[#D4D4D8] bg-[#F7F7F5] pl-8 pr-3.5 text-[12px] text-[#0A0A0A] focus:border-[#0A0A0A] focus:bg-white focus:outline-none"
-                      />
-                    </div>
+                    <>
+                      <div className="inline-flex items-center rounded-full border border-[#E4E4E7] bg-[#F7F7F5] p-0.5 font-mono text-[10.5px]">
+                        {(
+                          [
+                            ["all", `All (${stores.length})`],
+                            ["fail", `Issues (${failingCount})`],
+                            ["pass", `Passing (${passingCount})`],
+                          ] as const
+                        ).map(([k, label]) => (
+                          <button
+                            key={k}
+                            type="button"
+                            onClick={() => setStatusFilter(k)}
+                            className={`cursor-pointer rounded-full px-3 py-1 transition-colors ${
+                              statusFilter === k
+                                ? "bg-[#0A0A0A] text-white"
+                                : "text-[#52525B] hover:text-[#0A0A0A]"
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="relative">
+                        <Search
+                          className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[#737373]"
+                          strokeWidth={1.75}
+                        />
+                        <input
+                          type="text"
+                          value={storeFilter}
+                          onChange={(e) => setStoreFilter(e.target.value)}
+                          placeholder="Filter stores..."
+                          className="h-9 w-[170px] rounded-full border border-[#D4D4D8] bg-[#F7F7F5] pl-8 pr-3.5 text-[12px] text-[#0A0A0A] focus:border-[#0A0A0A] focus:bg-white focus:outline-none"
+                        />
+                      </div>
+                    </>
                   )}
                   <span className="hidden rounded-full bg-[#F3F3F1] px-3 py-1 font-mono text-[10px] uppercase tracking-[0.08em] text-[#52525B] sm:inline">
                     {planInfo.sweepCadence}
@@ -830,13 +973,171 @@ export function DashboardClient({
                 </div>
               </div>
 
-              {stores.length === 0 ? (
-                <div className="px-6 py-12 text-center text-[13.5px] text-[#737373]">
-                  No monitored stores added yet.
-                  {user.store_limit > 0
-                    ? " Add your first storefront domain above to begin automated monitoring."
-                    : " Upgrade to Starter ($49/mo), Agency ($99/mo), or Scale ($299/mo) in Billing to monitor stores automatically."}
+              {stores.length > 0 && fleetHealthPct !== null && (
+                <div className="flex items-center gap-4 border-b border-[#E4E4E7] bg-[#FAFAFA] px-6 py-2.5">
+                  <span className="font-mono text-[10.5px] uppercase tracking-[0.08em] text-[#52525B]">
+                    Fleet health: {passingCount}/{stores.length} clean ({fleetHealthPct}%)
+                  </span>
+                  <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#E4E4E7]">
+                    <div
+                      className="h-full rounded-full bg-[#10B981] transition-all duration-300"
+                      style={{ width: `${fleetHealthPct}%` }}
+                    />
+                  </div>
                 </div>
+              )}
+
+              {stores.length === 0 ? (
+                user.store_limit > 0 ? (
+                  <div className="p-7">
+                    <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                      {[
+                        {
+                          step: "01",
+                          title: "Add your first client store",
+                          desc: "Enter any public Shopify, WooCommerce, or custom domain above — zero theme scripts required.",
+                        },
+                        {
+                          step: "02",
+                          title: "Lock expected GA4 & Meta IDs",
+                          desc: "PixelWarden captures your baseline pixel IDs and lets you pin an in-stock SKU for deterministic cart checks.",
+                        },
+                        {
+                          step: "03",
+                          title: "Send Verified Fix Receipts",
+                          desc: "When a deploy breaks tracking, fix it, click Retest, and forward the dated Before/After receipt to your client.",
+                        },
+                      ].map((item) => (
+                        <div
+                          key={item.step}
+                          className="rounded-2xl border border-[#E4E4E7] bg-[#FAFAFA] p-5"
+                        >
+                          <div className="font-mono text-[11px] font-semibold text-[#737373]">
+                            STEP {item.step}
+                          </div>
+                          <div className="mt-1.5 font-display text-[15px] font-medium text-[#0A0A0A]">
+                            {item.title}
+                          </div>
+                          <p className="mt-1 text-[12.5px] leading-relaxed text-[#52525B]">
+                            {item.desc}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="p-6 sm:p-7">
+                    <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="inline-flex items-center rounded-full border border-[#FDE68A] bg-[#FFFBEB] px-2.5 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.08em] text-[#92400E]">
+                          Illustrative Agency Workspace Preview
+                        </span>
+                        <p className="mt-1.5 text-[13px] text-[#52525B]">
+                          Here is what your multi-store monitoring matrix looks like once Starter ($49), Agency ($99), or Scale ($299) is active:
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setTab("billing")}
+                        className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-[#0A0A0A] bg-[#0A0A0A] px-4 text-[12px] font-medium text-white transition-colors hover:bg-[#262626]"
+                      >
+                        <span>Unlock live monitoring</span>
+                        <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      </button>
+                    </div>
+
+                    <div className="overflow-x-auto rounded-2xl border border-[#E4E4E7]">
+                      <table className="w-full min-w-[720px] border-collapse text-left text-[12.5px]">
+                        <thead>
+                          <tr className="border-b border-[#E4E4E7] bg-[#F7F7F5] font-mono text-[10px] uppercase tracking-[0.08em] text-[#737373]">
+                            <th className="px-5 py-3 font-medium">Sample Client Store</th>
+                            <th className="px-4 py-3 font-medium">Verdict</th>
+                            <th className="px-4 py-3 font-medium">Expected Baseline</th>
+                            <th className="px-4 py-3 font-medium">Cadence</th>
+                            <th className="px-5 py-3 text-right font-medium">Client Proof</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#E4E4E7] bg-white">
+                          <tr>
+                            <td className="px-5 py-3.5">
+                              <div className="font-medium text-[#0A0A0A]">Wellness DTC</div>
+                              <div className="font-mono text-[11px] text-[#737373]">
+                                wellness-dtc.myshopify.com
+                              </div>
+                            </td>
+                            <td className="px-4 py-3.5">
+                              <span className="rounded-full border border-[#FECACA] bg-[#FEF2F2] px-2.5 py-0.5 font-mono text-[10.5px] font-medium text-[#991B1B]">
+                                FAIL · 2x Meta ATC
+                              </span>
+                            </td>
+                            <td className="px-4 py-3.5 font-mono text-[11px] text-[#52525B]">
+                              G-84KL29PQ · Meta 4920...
+                            </td>
+                            <td className="px-4 py-3.5 font-mono text-[11px] text-[#737373]">
+                              Every 12h · Alert sent
+                            </td>
+                            <td className="px-5 py-3.5 text-right">
+                              <Link
+                                href="/report/sample-meta-dup"
+                                className="inline-flex rounded-full border border-[#D4D4D8] px-3 py-1 text-[11.5px] font-medium text-[#0A0A0A] hover:border-[#0A0A0A]"
+                              >
+                                View demo trace
+                              </Link>
+                            </td>
+                          </tr>
+                          <tr>
+                            <td className="px-5 py-3.5">
+                              <div className="font-medium text-[#0A0A0A]">Roast Collective</div>
+                              <div className="font-mono text-[11px] text-[#737373]">
+                                roast-collective.com
+                              </div>
+                            </td>
+                            <td className="px-4 py-3.5">
+                              <span className="rounded-full border border-[#A7F3D0] bg-[#ECFDF5] px-2.5 py-0.5 font-mono text-[10.5px] font-medium text-[#065F46]">
+                                VERIFIED RESOLVED
+                              </span>
+                            </td>
+                            <td className="px-4 py-3.5 font-mono text-[11px] text-[#52525B]">
+                              G-91AB44TY · CMP accepted
+                            </td>
+                            <td className="px-4 py-3.5 font-mono text-[11px] text-[#737373]">
+                              Every 12h · Next in 4h
+                            </td>
+                            <td className="px-5 py-3.5 text-right">
+                              <span className="font-mono text-[11px] text-[#047857]">
+                                Before/After Receipt Ready
+                              </span>
+                            </td>
+                          </tr>
+                          <tr>
+                            <td className="px-5 py-3.5">
+                              <div className="font-medium text-[#0A0A0A]">Studio Nordic</div>
+                              <div className="font-mono text-[11px] text-[#737373]">
+                                studio-nordic.co
+                              </div>
+                            </td>
+                            <td className="px-4 py-3.5">
+                              <span className="rounded-full border border-[#A7F3D0] bg-[#ECFDF5] px-2.5 py-0.5 font-mono text-[10.5px] font-medium text-[#065F46]">
+                                PASS · 4/4 STAGES
+                              </span>
+                            </td>
+                            <td className="px-4 py-3.5 font-mono text-[11px] text-[#52525B]">
+                              G-52MN88XC · Meta 8812...
+                            </td>
+                            <td className="px-4 py-3.5 font-mono text-[11px] text-[#737373]">
+                              7d: 14/14 clean (100%)
+                            </td>
+                            <td className="px-5 py-3.5 text-right">
+                              <span className="font-mono text-[11px] text-[#52525B]">
+                                Weekly Summary Ready
+                              </span>
+                            </td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )
               ) : filteredStores.length === 0 ? (
                 <div className="px-6 py-10 text-center text-[13px] text-[#737373]">
                   No stores match &ldquo;{storeFilter}&rdquo;.
@@ -946,15 +1247,10 @@ export function DashboardClient({
                                 </span>
                               </div>
                             </td>
-                            <td className="px-4 py-4 text-[12px]" suppressHydrationWarning>
+                            <td className="px-4 py-4 text-[12px]">
                               <div className="text-[#0A0A0A]">
                                 {s.last_scanned_at
-                                  ? new Date(s.last_scanned_at).toLocaleString("en-US", {
-                                      month: "short",
-                                      day: "numeric",
-                                      hour: "2-digit",
-                                      minute: "2-digit",
-                                    })
+                                  ? formatUtcShort(s.last_scanned_at)
                                   : "Baseline running"}
                               </div>
                               <div className="mt-0.5 font-mono text-[10.5px] text-[#737373]">
@@ -1374,13 +1670,8 @@ export function DashboardClient({
                           <td className="px-4 py-4 font-mono text-[#0A0A0A]">
                             {coverage ? coverage.criticalCount : sc.bug_count}
                           </td>
-                          <td className="px-4 py-4 text-[12px] text-[#737373]" suppressHydrationWarning>
-                            {new Date(sc.created_at).toLocaleString("en-US", {
-                              month: "short",
-                              day: "numeric",
-                              hour: "2-digit",
-                              minute: "2-digit",
-                            })}
+                          <td className="px-4 py-4 text-[12px] text-[#737373]">
+                            {formatUtcShort(sc.created_at)}
                           </td>
                           <td className="px-6 py-4 text-right">
                             <Link
