@@ -48,7 +48,37 @@ const FAQS = [
   },
   {
     q: "Does automated scanning skew our GA4 traffic, create fake orders, or touch shopper PII?",
-    a: "No. PixelWarden stops cleanly at cart mutation verification—it never submits checkouts, never creates test orders, and never touches real customer accounts or payment forms. A single daily sweep adds 1 synthetic session per 24 hours (statistically negligible and filterable via standard bot rules). Because we never connect to your store Admin API or inspect logged-in shopper sessions, PixelWarden processes zero shopper PII—eliminating GDPR/CCPA sub-processor headaches.",
+    a: "No. External browser sweeps stop cleanly after confirming cart mutation and initiating /checkout—never submitting payment forms or creating test orders (1 synthetic session per sweep, statistically negligible). If you want live Thank-You Purchase verification, signed-in stores can optionally enable our zero-PII Shopify Customer Events + orders/create Purchase Match listener in Dashboard, which stores strictly numeric order IDs, totals, and currency with zero shopper names, emails, or addresses.",
+  },
+];
+
+const VERIFIED_AUDIT_OBSERVATIONS = [
+  {
+    segment: "Sports Nutrition Brand · Shopify Plus",
+    defect: "3x Meta AddToCart + 2x GA4 page_view",
+    badge: "OVER-REPORTED ROAS",
+    finding:
+      "Live external Chromium sweep confirmed both a theme script and channel app firing AddToCart concurrently without matching event_ids, alongside duplicate GA4 page_view hits.",
+    impact:
+      "Inflates Ads Manager cart reporting by 3x while cutting measured PDP conversion rate in half.",
+  },
+  {
+    segment: "Specialty Food & Goods Store · Shopify",
+    defect: "2x Meta AddToCart + GA4 revenue=0 + dataLayer drop",
+    badge: "BROKEN ATTRIBUTION",
+    finding:
+      "Verified cart mutation triggered window.dataLayer add_to_cart pushes cleanly, while GA4 item payloads passed zero/empty value and duplicate Meta AddToCart beacons fired.",
+    impact:
+      "Blinds bidding optimization on real order value while feeding duplicated signals back to Meta.",
+  },
+  {
+    segment: "DTC Sporting Equipment Brand · Shopify",
+    defect: "4x Meta AddToCart + 2x GA4 page_view",
+    badge: "QUADRUPLICATE FIRING",
+    finding:
+      "Four un-deduplicated Meta AddToCart beacons intercepted on a single live variant cart mutation alongside overlapping GA4 property page_view hits.",
+    impact:
+      "Triggers severe Advantage+ CPA distortion before any media buyer notices in weekly reports.",
   },
 ];
 
@@ -108,13 +138,63 @@ export default async function HomePage(props: {
                   href="/docs"
                   className="inline-flex items-center gap-1.5 text-[14px] font-medium text-[#0A0A0A] underline decoration-[#D4D4D8] underline-offset-4 transition-colors hover:decoration-[#0A0A0A]"
                 >
-                  <span>Read the 6-bug fix playbook</span>
+                  <span>Read the 10-bug fix playbook</span>
                   <ArrowUpRight className="h-4 w-4" strokeWidth={1.75} />
                 </Link>
               </div>
             </div>
 
             <KineticFailureIndex />
+
+            {/* Verified Live Store Audit Findings (Anonymized Production Captures) */}
+            <div className="mt-16 rounded-[30px] border border-[#E4E4E7] bg-[#FAFAFA] p-7 sm:p-10">
+              <div className="flex flex-col justify-between gap-4 border-b border-[#E4E4E7] pb-6 sm:flex-row sm:items-end">
+                <div>
+                  <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.1em] text-[#059669]">
+                    Verified External Telemetry · Anonymized Captures
+                  </p>
+                  <h3 className="mt-2 font-display text-[24px] font-medium leading-[1.15] tracking-[-0.025em] text-[#0A0A0A] sm:text-[30px]">
+                    Real defects caught in the wild without admin access.
+                  </h3>
+                </div>
+                <Link
+                  href="/#audit"
+                  className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-full bg-[#0A0A0A] px-5 text-[13px] font-medium text-white transition-colors hover:bg-[#262626]"
+                >
+                  <span>Test your own store free</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Link>
+              </div>
+
+              <div className="mt-7 grid grid-cols-1 gap-5 md:grid-cols-3">
+                {VERIFIED_AUDIT_OBSERVATIONS.map((obs) => (
+                  <div
+                    key={obs.segment}
+                    className="flex flex-col justify-between rounded-[24px] border border-[#E4E4E7] bg-white p-6"
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[#DC2626]">
+                          {obs.badge}
+                        </span>
+                      </div>
+                      <div className="mt-2.5 text-[12.5px] font-medium text-[#737373]">
+                        {obs.segment}
+                      </div>
+                      <h4 className="mt-1 font-display text-[17.5px] font-medium leading-snug text-[#0A0A0A]">
+                        {obs.defect}
+                      </h4>
+                      <p className="mt-3 text-[13.5px] leading-[1.65] text-[#52525B]">
+                        {obs.finding}
+                      </p>
+                    </div>
+                    <div className="mt-5 border-t border-[#F0F0F0] pt-3.5 text-[12.5px] font-medium leading-relaxed text-[#0A0A0A]">
+                      {obs.impact}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
           </div>
         </section>
 

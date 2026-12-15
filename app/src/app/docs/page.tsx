@@ -1,6 +1,8 @@
 import Link from "next/link";
+import { ArrowUpRight } from "lucide-react";
 import { Navbar } from "@/components/Navbar";
 import { Footer } from "@/components/Footer";
+import { QuickScanForm } from "@/components/QuickScanForm";
 import { BUG_PLAYBOOK } from "@/lib/bug-playbook";
 import { getCurrentUser } from "@/lib/data";
 
@@ -18,13 +20,16 @@ export default async function DocsPage() {
               Documentation &amp; fix playbook
             </p>
             <h1 className="mt-4 font-display text-[38px] font-medium leading-[1.06] tracking-[-0.03em] text-white sm:text-[52px]">
-              How to fix the 6 most expensive ecommerce tracking bugs.
+              How to fix the 10 most expensive ecommerce tracking bugs.
             </h1>
             <p className="mt-5 text-[15px] leading-[1.68] text-[#A3A3A3]">
               Direct engineering instructions for resolving GA4, Meta Pixel,
-              Shopify Customer Events, WooCommerce GTM, and Consent Mode v2
-              failures detected by PixelWarden.
+              CAPI event_id, Shopify Customer Events, Checkout Extensibility,
+              and Consent Mode v2 failures detected by PixelWarden.
             </p>
+            <div className="mt-7 max-w-[520px]">
+              <QuickScanForm buttonLabel="Test your store live" />
+            </div>
           </div>
         </div>
       </section>
@@ -84,9 +89,18 @@ export default async function DocsPage() {
                       {guide.title}
                     </h2>
                   </div>
-                  <span className="rounded-full bg-[#0A0A0A] px-3 py-1 font-mono text-[10px] uppercase tracking-[0.06em] text-white">
-                    {guide.code}
-                  </span>
+                  <div className="flex items-center gap-2.5">
+                    <Link
+                      href={`/docs/${guide.slug}`}
+                      className="inline-flex items-center gap-1 rounded-full border border-[#D4D4D8] bg-white px-3 py-1 font-mono text-[10px] font-medium text-[#0A0A0A] transition-colors hover:border-[#0A0A0A]"
+                    >
+                      <span>Dedicated guide</span>
+                      <ArrowUpRight className="h-3 w-3" />
+                    </Link>
+                    <span className="rounded-full bg-[#0A0A0A] px-3 py-1 font-mono text-[10px] uppercase tracking-[0.06em] text-white">
+                      {guide.code}
+                    </span>
+                  </div>
                 </div>
 
                 <div className="p-7">

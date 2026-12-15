@@ -1,0 +1,57 @@
+import { NextResponse } from "next/server";
+import {
+  getMonitoredStoreById,
+  recordTelemetryEvent,
+  verifyStoreIngestToken,
+} from "@/lib/data";
+
+/**
+ * POST /api/telemetry/webhook?storeId=...&token=...
+ * Server-side Shopify `orders/create` webhook endpoint for Purchase Order-vs-Pixel reconciliation.
+ * Extracts strictly non-PII order ID, total value, and currency — shopper PII is never read or stored.
+ */
+export async function POST(req: Request) {
+  try {
+    const url = new URL(req.url);
+    const storeId = String(url.searchParams.get("storeId") || "").trim();
+    const token = String(url.searchParams.get("token") || "").trim();
+
+    if (!storeId || !token || !verifyStoreIngestToken(storeId, token)) {
+      return NextResponse.json({ error: "Unauthorized webhook token." }, { status: 401 });
+    }
+
+    const store = await getMonitoredStoreById(storeId);
+    if (!store) {
+      return NextResponse.json({ error: "Monitored store not found." }, { status: 404 });
+    }
+
+    const body = (await req.json()) as Record<string, unknown>;
+    const orderRef = String(
+      body.order_number ?? body.id ?? body.name ?? ""
+    ).trim();
+    const valueAmount = Number(
+      body.current_total_price ?? body.total_price ?? body.subtotal_price ?? 0
+    );
+    const currency = String(body.currency || body.presentment_currency || "USD");
+
+    const res = await recordTelemetryEvent({
+      storeId: store.id,
+      userId: store.user_id,
+      eventKind: "shopify_order",
+      orderRef,
+      valueAmount,
+      currency,
+    });
+
+    if (!res.ok) {
+      return NextResponse.json(
+        { error: res.error || "Unable to record order telemetry.", tableReady: res.tableReady },
+        { status: res.tableReady ? 400 : 503 }
+      );
+    }
+
+    return NextResponse.json({ ok: true }, { status: 201 });
+  } catch {
+    return NextResponse.json({ error: "Invalid webhook JSON payload." }, { status: 400 });
+  }
+}

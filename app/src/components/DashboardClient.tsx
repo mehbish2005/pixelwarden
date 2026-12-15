@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
+  Activity,
   ArrowRight,
   Bell,
   BellOff,
@@ -24,6 +25,7 @@ import {
   PLAN_LIMITS,
   type MonitoredStore,
   type PlanTier,
+  type PurchaseReconciliationStats,
   type ScanRecord,
   type SupportTicket,
   type UserProfile,
@@ -51,6 +53,11 @@ function formatUtcShort(iso: string): string {
     timeZone: "UTC",
   }).format(d);
   return `${formatted} UTC`;
+}
+
+interface StoreReconciliationData extends PurchaseReconciliationStats {
+  webhookUrl: string;
+  customPixelSnippet: string;
 }
 
 type TabKey = "stores" | "audits" | "billing" | "support";
@@ -147,6 +154,11 @@ export function DashboardClient({
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [copiedSummaryId, setCopiedSummaryId] = useState<string | null>(null);
 
+  const [reconStoreId, setReconStoreId] = useState<string | null>(null);
+  const [reconData, setReconData] = useState<StoreReconciliationData | null>(null);
+  const [loadingRecon, setLoadingRecon] = useState(false);
+  const [copiedReconKey, setCopiedReconKey] = useState<string | null>(null);
+
   // Billing upgrade state
   const [upgradingTier, setUpgradingTier] = useState<PlanTier | null>(null);
   const [billingMessage, setBillingMessage] = useState<string | null>(null);
@@ -239,6 +251,7 @@ export function DashboardClient({
       return;
     }
     setHistoryStoreId(null);
+    setReconStoreId(null);
     setEditingBaselineId(store.id);
     setBaseGa4Input((store.expected_ga4_ids || []).join(", "));
     setBaseMetaInput((store.expected_meta_ids || []).join(", "));
@@ -285,6 +298,7 @@ export function DashboardClient({
       return;
     }
     setEditingBaselineId(null);
+    setReconStoreId(null);
     setHistoryStoreId(store.id);
     setLoadingHistory(true);
     setHistoryData(null);
@@ -303,6 +317,36 @@ export function DashboardClient({
     } finally {
       setLoadingHistory(false);
     }
+  }
+
+  async function handleOpenReconciliation(store: MonitoredStore) {
+    if (reconStoreId === store.id) {
+      setReconStoreId(null);
+      return;
+    }
+    setEditingBaselineId(null);
+    setHistoryStoreId(null);
+    setReconStoreId(store.id);
+    setLoadingRecon(true);
+    setReconData(null);
+    try {
+      const res = await fetch(`/api/stores/${store.id}/reconciliation`, {
+        cache: "no-store",
+      });
+      if (res.ok) {
+        const data = (await res.json()) as StoreReconciliationData;
+        setReconData(data);
+      }
+    } finally {
+      setLoadingRecon(false);
+    }
+  }
+
+  function handleCopyReconSnippet(key: string, text: string) {
+    if (typeof window === "undefined") return;
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedReconKey(key);
+    setTimeout(() => setCopiedReconKey(null), 2500);
   }
 
   function handleCopyWeeklySummary(storeId: string, text: string) {
@@ -1302,6 +1346,19 @@ export function DashboardClient({
                                   <FileText className="h-3 w-3" strokeWidth={1.75} />
                                   <span>Summary</span>
                                 </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenReconciliation(s)}
+                                  title="Live Purchase Order-vs-Pixel reconciliation setup & telemetry"
+                                  className={`inline-flex h-8 cursor-pointer items-center gap-1 rounded-full border px-3 text-[12px] font-medium transition-colors ${
+                                    reconStoreId === s.id
+                                      ? "border-[#0A0A0A] bg-[#0A0A0A] text-white"
+                                      : "border-[#D4D4D8] bg-white text-[#0A0A0A] hover:border-[#0A0A0A]"
+                                  }`}
+                                >
+                                  <Activity className="h-3 w-3" strokeWidth={1.75} />
+                                  <span>Orders</span>
+                                </button>
                                 {s.last_scan_id && (
                                   <>
                                     <Link
@@ -1586,6 +1643,183 @@ export function DashboardClient({
                                   ) : (
                                     <div className="py-4 text-[12.5px] text-[#737373]">
                                       Could not load history for this store.
+                                    </div>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+
+                          {/* INLINE LIVE PURCHASE ORDER VS PIXEL RECONCILIATION DRAWER */}
+                          {reconStoreId === s.id && (
+                            <tr className="bg-[#FAFAFA]">
+                              <td colSpan={6} className="px-6 py-5">
+                                <div className="rounded-2xl border border-[#E4E4E7] bg-white p-5">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div>
+                                      <h3 className="text-[14px] font-semibold text-[#0A0A0A]">
+                                        Live Purchase Order vs. Pixel Match (7d) — {s.label}
+                                      </h3>
+                                      <p className="mt-0.5 text-[12px] text-[#52525B]">
+                                        Compare server Shopify orders against browser Checkout Sandbox Purchase fires with zero shopper PII.
+                                      </p>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => setReconStoreId(null)}
+                                      className="cursor-pointer font-mono text-[11px] text-[#737373] hover:text-[#0A0A0A]"
+                                    >
+                                      Close
+                                    </button>
+                                  </div>
+
+                                  {loadingRecon ? (
+                                    <div className="py-6 text-[12.5px] text-[#737373]">
+                                      Loading purchase telemetry...
+                                    </div>
+                                  ) : reconData ? (
+                                    <div className="mt-4 space-y-5">
+                                      {!reconData.tableReady && (
+                                        <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-4 py-3 text-[12px] text-[#92400E]">
+                                          Cloud database migration pending: run the{" "}
+                                          <span className="font-mono font-semibold">telemetry_events</span>{" "}
+                                          block from <span className="font-mono">supabase/schema.sql</span> to activate live purchase storage.
+                                        </div>
+                                      )}
+
+                                      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                                        <div className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-3.5">
+                                          <div className="font-mono text-[10px] uppercase text-[#737373]">
+                                            Shopify Orders (7d)
+                                          </div>
+                                          <div className="mt-1 font-display text-[22px] font-medium text-[#0A0A0A]">
+                                            {reconData.shopifyOrdersCount}
+                                          </div>
+                                        </div>
+                                        <div className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-3.5">
+                                          <div className="font-mono text-[10px] uppercase text-[#737373]">
+                                            Checkout Pixel Fires
+                                          </div>
+                                          <div className="mt-1 font-display text-[22px] font-medium text-[#0A0A0A]">
+                                            {reconData.checkoutPixelsCount}
+                                          </div>
+                                        </div>
+                                        <div className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-3.5">
+                                          <div className="font-mono text-[10px] uppercase text-[#737373]">
+                                            Order Match Rate
+                                          </div>
+                                          <div className="mt-1 font-display text-[22px] font-medium text-[#065F46]">
+                                            {reconData.matchRatePct !== null ? `${reconData.matchRatePct}%` : "Awaiting data"}
+                                          </div>
+                                        </div>
+                                        <div className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-3.5">
+                                          <div className="font-mono text-[10px] uppercase text-[#737373]">
+                                            Meta CAPI Dedup IDs
+                                          </div>
+                                          <div className="mt-1 font-display text-[22px] font-medium text-[#0A0A0A]">
+                                            {reconData.metaEventIdPairedCount}/{reconData.checkoutPixelsCount}
+                                          </div>
+                                        </div>
+                                      </div>
+
+                                      {reconData.recentOrders.length > 0 && (
+                                        <div className="overflow-x-auto rounded-xl border border-[#E4E4E7]">
+                                          <table className="w-full min-w-[600px] border-collapse text-left font-mono text-[11.5px]">
+                                            <thead>
+                                              <tr className="border-b border-[#E4E4E7] bg-[#F7F7F5] text-[10px] uppercase text-[#737373]">
+                                                <th className="px-4 py-2.5">Order Ref</th>
+                                                <th className="px-3 py-2.5">Total</th>
+                                                <th className="px-3 py-2.5">Shopify Order</th>
+                                                <th className="px-3 py-2.5">Checkout Pixel</th>
+                                                <th className="px-4 py-2.5">CAPI event_id</th>
+                                              </tr>
+                                            </thead>
+                                            <tbody className="divide-y divide-[#E4E4E7]">
+                                              {reconData.recentOrders.map((row) => (
+                                                <tr key={row.orderRef}>
+                                                  <td className="px-4 py-2 text-[#0A0A0A]">#{row.orderRef}</td>
+                                                  <td className="px-3 py-2 text-[#52525B]">
+                                                    {row.valueAmount.toFixed(2)} {row.currency}
+                                                  </td>
+                                                  <td className="px-3 py-2">
+                                                    {row.shopifyOrderSeen ? (
+                                                      <span className="text-[#065F46]">Verified</span>
+                                                    ) : (
+                                                      <span className="text-[#737373]">—</span>
+                                                    )}
+                                                  </td>
+                                                  <td className="px-3 py-2">
+                                                    {row.checkoutPixelSeen ? (
+                                                      <span className="text-[#065F46]">Fired</span>
+                                                    ) : (
+                                                      <span className="text-[#991B1B]">Missing</span>
+                                                    )}
+                                                  </td>
+                                                  <td className="px-4 py-2">
+                                                    {row.hasMetaEventId ? (
+                                                      <span className="text-[#065F46]">Present</span>
+                                                    ) : (
+                                                      <span className="text-[#737373]">Not detected</span>
+                                                    )}
+                                                  </td>
+                                                </tr>
+                                              ))}
+                                            </tbody>
+                                          </table>
+                                        </div>
+                                      )}
+
+                                      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                                        <div className="rounded-2xl border border-[#222222] bg-[#0A0A0A] p-4 text-white">
+                                          <div className="flex items-center justify-between gap-2">
+                                            <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-[#10B981]">
+                                              Step 1 · Shopify Order Creation Webhook (orders/create)
+                                            </span>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                handleCopyReconSnippet(`wh_${s.id}`, reconData.webhookUrl)
+                                              }
+                                              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full bg-white px-3 text-[11px] font-semibold text-[#0A0A0A] hover:bg-[#E5E5E5]"
+                                            >
+                                              {copiedReconKey === `wh_${s.id}` ? "Copied" : "Copy URL"}
+                                            </button>
+                                          </div>
+                                          <p className="mt-1.5 text-[11.5px] text-[#A3A3A3]">
+                                            Paste in Shopify Admin → Settings → Notifications → Webhooks (Format: JSON). Only numeric order ID + total are stored.
+                                          </p>
+                                          <div className="mt-2.5 overflow-x-auto rounded-xl bg-[#141414] px-3 py-2 font-mono text-[11px] text-[#E5E5E5]">
+                                            {reconData.webhookUrl}
+                                          </div>
+                                        </div>
+
+                                        <div className="rounded-2xl border border-[#222222] bg-[#0A0A0A] p-4 text-white">
+                                          <div className="flex items-center justify-between gap-2">
+                                            <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-[#10B981]">
+                                              Step 2 · Customer Events Custom Pixel (checkout_completed)
+                                            </span>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                handleCopyReconSnippet(
+                                                  `px_${s.id}`,
+                                                  reconData.customPixelSnippet
+                                                )
+                                              }
+                                              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full bg-white px-3 text-[11px] font-semibold text-[#0A0A0A] hover:bg-[#E5E5E5]"
+                                            >
+                                              {copiedReconKey === `px_${s.id}` ? "Copied" : "Copy Pixel JS"}
+                                            </button>
+                                          </div>
+                                          <pre className="mt-2.5 max-h-36 overflow-auto rounded-xl bg-[#141414] p-3 font-mono text-[10.5px] leading-relaxed text-[#D4D4D4]">
+                                            {reconData.customPixelSnippet}
+                                          </pre>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <div className="py-4 text-[12.5px] text-[#737373]">
+                                      Could not load purchase reconciliation for this store.
                                     </div>
                                   )}
                                 </div>

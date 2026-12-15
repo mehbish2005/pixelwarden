@@ -30,7 +30,7 @@ export function PartnerPortalClient({
   const [activating, setActivating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-  const [origin, setOrigin] = useState("https://pixelwarden.pages.dev");
+  const [origin, setOrigin] = useState("https://pixelwarden.onrender.com");
 
   useEffect(() => {
     if (typeof window !== "undefined" && window.location?.origin) {

@@ -149,6 +149,21 @@ export function getLocalSqlite(): DatabaseSync {
       partner_code TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS telemetry_events (
+      id TEXT PRIMARY KEY,
+      store_id TEXT NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+      event_kind TEXT NOT NULL CHECK (event_kind IN ('shopify_order','checkout_pixel')),
+      order_ref TEXT NOT NULL,
+      value_amount REAL NOT NULL DEFAULT 0,
+      currency TEXT NOT NULL DEFAULT 'USD',
+      has_ga4_purchase INTEGER NOT NULL DEFAULT 0,
+      has_meta_purchase INTEGER NOT NULL DEFAULT 0,
+      has_meta_event_id INTEGER NOT NULL DEFAULT 0,
+      recorded_at TEXT NOT NULL,
+      UNIQUE(store_id, event_kind, order_ref)
+    );
   `);
 
   // Non-destructive column migrations for pre-existing local SQLite files

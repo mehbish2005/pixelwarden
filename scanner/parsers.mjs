@@ -256,11 +256,36 @@ export function validatePriceValue(raw) {
   return { valid: true, numeric: num };
 }
 
+const STAGE_EVENT_MAP = {
+  product_page: { metaEv: "ViewContent", ga4Ev: "view_item", highImpact: false },
+  add_to_cart: { metaEv: "AddToCart", ga4Ev: "add_to_cart", highImpact: true },
+  checkout: { metaEv: "InitiateCheckout", ga4Ev: "begin_checkout", highImpact: true },
+};
+
+const META_CONVERSION_EVENTS = new Set([
+  "ViewContent",
+  "AddToCart",
+  "InitiateCheckout",
+  "Purchase",
+]);
+
+/**
+ * Summarize how many Meta conversion events carried a CAPI deduplication `eid` parameter.
+ */
+export function summarizeMetaEventIdCoverage(metaEvents = []) {
+  const conversions = metaEvents.filter((e) => e && META_CONVERSION_EVENTS.has(e.event));
+  const withEventId = conversions.filter((e) => Boolean(e.eventId && String(e.eventId).trim()));
+  return {
+    metaConversionEventCount: conversions.length,
+    metaEventIdCount: withEventId.length,
+  };
+}
+
 /**
  * Zero-False-Positive Stage Analyzer
  *
  * @param {object} ctx
- * @param {'homepage'|'product_page'|'add_to_cart'} ctx.stage
+ * @param {'homepage'|'product_page'|'add_to_cart'|'checkout'} ctx.stage
  * @param {string} ctx.pageUrl
  * @param {Array} ctx.ga4Events
  * @param {Array} ctx.metaEvents
@@ -344,27 +369,26 @@ export function analyzeStage({
     }
   }
 
-  // 4. E-Commerce Product Page & Add-to-Cart Schema + Duplicate Checks
-  if (stage === "product_page" || stage === "add_to_cart") {
-    const targetMetaEv = stage === "product_page" ? "ViewContent" : "AddToCart";
-    const targetGa4Ev = stage === "product_page" ? "view_item" : "add_to_cart";
+  // 4. E-Commerce Product Page, Add-to-Cart & Checkout Schema + Duplicate Checks
+  const stageCfg = STAGE_EVENT_MAP[stage];
+  if (stageCfg) {
+    const { metaEv: targetMetaEv, ga4Ev: targetGa4Ev, highImpact } = stageCfg;
 
     const mEvents = metaEvents.filter((e) => e.event === targetMetaEv);
     const gEvents = ga4Events.filter((e) => e.event === targetGa4Ev);
 
-    // 4a. Meta value / currency / content_ids validation
+    // 4a. Meta value / currency / content_ids / event_id validation
     for (const e of mEvents) {
       const valCheck = validatePriceValue(e.value);
       const missingCurrency = !e.currency || !/^[A-Z]{3}$/i.test(e.currency.trim());
       if (!valCheck.valid || missingCurrency) {
-        const isAtc = stage === "add_to_cart";
-        const targetList = isAtc ? criticalBugs : warnings;
+        const targetList = highImpact ? criticalBugs : warnings;
         targetList.push({
           code: `META_${targetMetaEv.toUpperCase()}_INVALID_REVENUE`,
           stage,
           url: pageUrl,
           pixelId: e.pixelId,
-          severity: isAtc ? "critical" : "warning",
+          severity: highImpact ? "critical" : "warning",
           detail: `Meta Pixel (${e.pixelId}) ${targetMetaEv} fired with ${[
             !valCheck.valid ? `invalid cd[value]: ${valCheck.reason}` : null,
             missingCurrency
@@ -397,7 +421,7 @@ export function analyzeStage({
       }
     }
 
-    // 4b. Meta duplicate ViewContent / AddToCart on same pixelId
+    // 4b. Meta duplicate ViewContent / AddToCart / InitiateCheckout on same pixelId
     const mByPixel = new Map();
     for (const e of mEvents) {
       const arr = mByPixel.get(e.pixelId) || [];
@@ -406,38 +430,35 @@ export function analyzeStage({
     }
     for (const [pixelId, arr] of mByPixel.entries()) {
       if (arr.length >= 2) {
-        // Check if different eid or missing eid (cannot be deduplicated by Meta!)
         const eids = arr.map((x) => x.eventId).filter(Boolean);
         const allIdenticalEid = eids.length === arr.length && new Set(eids).size === 1;
         if (!allIdenticalEid) {
-          const isAtc = stage === "add_to_cart";
-          const targetList = isAtc ? criticalBugs : warnings;
+          const targetList = highImpact ? criticalBugs : warnings;
           targetList.push({
             code: `META_DUPLICATE_${targetMetaEv.toUpperCase()}`,
             stage,
             url: pageUrl,
             pixelId,
-            severity: isAtc ? "critical" : "warning",
+            severity: highImpact ? "critical" : "warning",
             detail: `Meta Pixel (${pixelId}) fired ${targetMetaEv} ${arr.length}x on a single ${stage} action without matching event_id deduplication`,
           });
         }
       }
     }
 
-    // 4c. GA4 view_item / add_to_cart revenue & currency validation (checks epn.value, ep.value, AND pr1 item price; checks cu AND ep.currency!)
+    // 4c. GA4 view_item / add_to_cart / begin_checkout revenue & currency validation
     for (const e of gEvents) {
       const valToCheck = e.value !== "" ? e.value : e.itemPrice;
       const valCheck = validatePriceValue(valToCheck);
       const missingCurrency = !e.currency || !/^[A-Z]{3}$/i.test(e.currency.trim());
       if (!valCheck.valid || missingCurrency) {
-        const isAtc = stage === "add_to_cart";
-        const targetList = isAtc ? criticalBugs : warnings;
+        const targetList = highImpact ? criticalBugs : warnings;
         targetList.push({
           code: `GA4_${targetGa4Ev.toUpperCase()}_INVALID_REVENUE`,
           stage,
           url: pageUrl,
           pixelId: e.tid,
-          severity: isAtc ? "critical" : "warning",
+          severity: highImpact ? "critical" : "warning",
           detail: `GA4 (${e.tid}) ${targetGa4Ev} fired with ${[
             !valCheck.valid ? `invalid value: ${valCheck.reason}` : null,
             missingCurrency
@@ -450,28 +471,27 @@ export function analyzeStage({
       }
     }
 
-    // 4d. GA4 duplicate view_item / add_to_cart on same tid
+    // 4d. GA4 duplicate view_item / add_to_cart / begin_checkout on same tid
     const gByTid = new Map();
     for (const e of gEvents) {
       gByTid.set(e.tid, (gByTid.get(e.tid) || 0) + 1);
     }
     for (const [tid, count] of gByTid.entries()) {
       if (count >= 2) {
-        const isAtc = stage === "add_to_cart";
-        const targetList = isAtc ? criticalBugs : warnings;
+        const targetList = highImpact ? criticalBugs : warnings;
         targetList.push({
           code: `GA4_DUPLICATE_${targetGa4Ev.toUpperCase()}`,
           stage,
           url: pageUrl,
           pixelId: tid,
-          severity: isAtc ? "critical" : "warning",
+          severity: highImpact ? "critical" : "warning",
           detail: `GA4 (${tid}) fired ${targetGa4Ev} ${count}x on a single ${stage} action`,
         });
       }
     }
 
-    // 4e & 4f (dataLayer drop + ATC silence) are evaluated in evaluateFunnelIntegrity()
-    // across the full product+ATC window so delayed 5s GA4 batches NEVER trigger false positives.
+    // 4e & 4f (dataLayer drop + ATC/checkout silence) are evaluated in evaluateFunnelIntegrity()
+    // across the full product+ATC+checkout window so delayed 5s GA4 batches NEVER trigger false positives.
   }
 
   // 5. Secondary Warning: GA4 missing Consent Mode v2 (gcd)
@@ -498,6 +518,11 @@ export function evaluateFunnelIntegrity({
   productDataLayerEvents = [],
   atcDataLayerEvents = [],
   cartMutationConfirmed = false,
+  checkoutUrl = "",
+  checkoutGa4Events = [],
+  checkoutMetaEvents = [],
+  checkoutDataLayerEvents = [],
+  checkoutNavConfirmed = false,
   siteHasGA4 = false,
   siteHasMeta = false,
   botSignalDetected = false,
@@ -507,11 +532,16 @@ export function evaluateFunnelIntegrity({
   const metaEventNames = new Set(allProductMetaEvents.map((e) => e.event));
   const prodDl = new Set(productDataLayerEvents.map((s) => String(s).toLowerCase()));
   const atcDl = new Set(atcDataLayerEvents.map((s) => String(s).toLowerCase()));
+  const checkoutGa4Names = new Set(checkoutGa4Events.map((e) => e.event));
+  const checkoutMetaNames = new Set(checkoutMetaEvents.map((e) => e.event));
+  const checkoutDl = new Set(checkoutDataLayerEvents.map((s) => String(s).toLowerCase()));
 
   const BOT_EVENT_RE = /(bot_detect|bot_challenge|captcha|turnstile|perimeterx|datadome|px_captcha|akamai_bot)/i;
   const observedBotSignal =
     Boolean(botSignalDetected) ||
-    [...ga4EventNames, ...prodDl, ...atcDl].some((ev) => BOT_EVENT_RE.test(String(ev || "")));
+    [...ga4EventNames, ...prodDl, ...atcDl, ...checkoutGa4Names, ...checkoutDl].some((ev) =>
+      BOT_EVENT_RE.test(String(ev || ""))
+    );
 
   if (siteHasGA4 && prodDl.has("view_item") && !ga4EventNames.has("view_item")) {
     findings.push({
@@ -523,38 +553,75 @@ export function evaluateFunnelIntegrity({
     });
   }
 
-  if (cartMutationConfirmed) {
-    if (siteHasGA4 && !ga4EventNames.has("add_to_cart")) {
-      if (atcDl.has("add_to_cart")) {
+  const stageTransitions = [
+    {
+      confirmed: cartMutationConfirmed,
+      stage: "add_to_cart",
+      targetUrl: productUrl,
+      actionLabel: "verified cart mutation",
+      ga4Event: "add_to_cart",
+      ga4Names: ga4EventNames,
+      dlNames: atcDl,
+      dlDropCode: "DATALAYER_ADD_TO_CART_DROPPED",
+      ga4MissingCode: "GA4_ADD_TO_CART_NOT_FIRING",
+      metaEvent: "AddToCart",
+      metaNames: metaEventNames,
+      metaMissingCode: "META_ADD_TO_CART_NOT_FIRING",
+      ga4MissingHint: "Verify whether server-side GTM handles this event or if the browser cart trigger dropped.",
+      metaMissingHint: "External browser checks cannot see server-side CAPI — confirm whether CAPI covers AddToCart or if the browser trigger dropped.",
+    },
+    {
+      confirmed: checkoutNavConfirmed,
+      stage: "checkout",
+      targetUrl: checkoutUrl || productUrl,
+      actionLabel: "checkout initiation",
+      ga4Event: "begin_checkout",
+      ga4Names: new Set([...ga4EventNames, ...checkoutGa4Names]),
+      dlNames: checkoutDl,
+      dlDropCode: "DATALAYER_BEGIN_CHECKOUT_DROPPED",
+      ga4MissingCode: "GA4_BEGIN_CHECKOUT_NOT_FIRING",
+      metaEvent: "InitiateCheckout",
+      metaNames: new Set([...metaEventNames, ...checkoutMetaNames]),
+      metaMissingCode: "META_INITIATECHECKOUT_NOT_FIRING",
+      ga4MissingHint: "On Shopify Checkout Extensibility or server-side GTM, begin_checkout may fire from a sandboxed web pixel or server endpoint — confirm in GA4 DebugView.",
+      metaMissingHint: "External browser checks cannot observe server-side CAPI — confirm InitiateCheckout fires via Customer Events or CAPI in Meta Test Events.",
+    },
+  ];
+
+  for (const t of stageTransitions) {
+    if (!t.confirmed) continue;
+
+    if (siteHasGA4 && !t.ga4Names.has(t.ga4Event)) {
+      if (t.dlNames.has(t.ga4Event)) {
         findings.push({
-          code: "DATALAYER_ADD_TO_CART_DROPPED",
-          stage: "add_to_cart",
+          code: t.dlDropCode,
+          stage: t.stage,
           severity: "critical",
-          url: productUrl,
-          detail: `window.dataLayer pushed "add_to_cart" after verified cart mutation, GA4 is active, but ZERO GA4 add_to_cart network request fired`,
+          url: t.targetUrl,
+          detail: `window.dataLayer pushed "${t.ga4Event}" after ${t.actionLabel}, GA4 is active, but ZERO GA4 ${t.ga4Event} network request fired`,
         });
       } else {
         findings.push({
-          code: "GA4_ADD_TO_CART_NOT_FIRING",
-          stage: "add_to_cart",
+          code: t.ga4MissingCode,
+          stage: t.stage,
           severity: "warning",
-          url: productUrl,
+          url: t.targetUrl,
           detail: observedBotSignal
-            ? `Browser GA4 add_to_cart was not observed after verified cart mutation, and anti-bot telemetry (bot_detected) fired during this session. Verify on a repeat run or server-side GTM before treating as a fault.`
-            : `Browser-side GA4 add_to_cart was not observed after verified cart mutation (GA4 is active on site). Verify whether server-side GTM handles this event or if the browser cart trigger dropped.`,
+            ? `Browser GA4 ${t.ga4Event} was not observed after ${t.actionLabel}, and anti-bot telemetry (bot_detected) fired during this session. Verify on a repeat run or server-side GTM before treating as a fault.`
+            : `Browser-side GA4 ${t.ga4Event} was not observed after ${t.actionLabel} (GA4 is active on site). ${t.ga4MissingHint}`,
         });
       }
     }
 
-    if (siteHasMeta && !metaEventNames.has("AddToCart")) {
+    if (siteHasMeta && !t.metaNames.has(t.metaEvent)) {
       findings.push({
-        code: "META_ADD_TO_CART_NOT_FIRING",
-        stage: "add_to_cart",
+        code: t.metaMissingCode,
+        stage: t.stage,
         severity: "warning",
-        url: productUrl,
+        url: t.targetUrl,
         detail: observedBotSignal
-          ? `Browser Meta AddToCart was not observed after verified cart mutation, and anti-bot telemetry (bot_detected) fired during this session. External checks cannot observe server-side CAPI — verify via Meta Events Manager or repeat run.`
-          : `Browser-side Meta AddToCart was not observed after verified cart mutation (Meta Pixel is active on site). External browser checks cannot see server-side CAPI — confirm whether CAPI covers AddToCart or if the browser trigger dropped.`,
+          ? `Browser Meta ${t.metaEvent} was not observed after ${t.actionLabel}, and anti-bot telemetry (bot_detected) fired during this session. External checks cannot observe server-side CAPI — verify via Meta Events Manager or repeat run.`
+          : `Browser-side Meta ${t.metaEvent} was not observed after ${t.actionLabel} (Meta Pixel is active on site). ${t.metaMissingHint}`,
       });
     }
   }

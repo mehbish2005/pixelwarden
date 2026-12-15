@@ -24,9 +24,12 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
+  metadataBase: new URL(
+    (process.env.NEXT_PUBLIC_APP_URL || "https://pixelwarden.onrender.com").replace(/\/+$/, "")
+  ),
   title: "PixelWarden — Automated Ecommerce Pixel & Tracking QA",
   description:
-    "Catch duplicate Meta Pixel events, dropped GA4 add_to_cart hits, and Consent Mode v2 blackouts across Shopify, WooCommerce, Magento, BigCommerce, and headless stores before ad spend burns.",
+    "Catch duplicate Meta Pixel events, missing CAPI event_ids, dropped GA4 add_to_cart & begin_checkout hits, and Consent Mode v2 blackouts across Shopify, WooCommerce, Magento, BigCommerce, and headless stores before ad spend burns.",
 };
 
 export default function RootLayout({

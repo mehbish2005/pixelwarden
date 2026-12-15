@@ -7,6 +7,7 @@ import {
   validatePriceValue,
   analyzeStage,
   evaluateFunnelIntegrity,
+  summarizeMetaEventIdCoverage,
 } from "./parsers.mjs";
 
 test("GA4 parses top-level cu=USD currency without false positive", () => {
@@ -255,4 +256,72 @@ test("validatePriceValue catches all corrupted formats", () => {
   assert.equal(validatePriceValue("0").valid, false);
   assert.equal(validatePriceValue("").valid, false);
   assert.equal(validatePriceValue("1,299.00").valid, false);
+});
+
+test("Checkout stage detects duplicate InitiateCheckout without matching event_id", () => {
+  const m1 = parseMetaRequest(
+    "https://www.facebook.com/tr/?id=991122&ev=InitiateCheckout&cd[value]=85.00&cd[currency]=USD&cd[content_ids]=[1]&eid=chk_1"
+  );
+  const m2 = parseMetaRequest(
+    "https://www.facebook.com/tr/?id=991122&ev=InitiateCheckout&cd[value]=85.00&cd[currency]=USD&cd[content_ids]=[1]&eid=chk_2"
+  );
+  const res = analyzeStage({
+    stage: "checkout",
+    pageUrl: "https://shop.com/checkouts/c/123",
+    metaEvents: [m1, m2],
+    siteHasMeta: true,
+  });
+  assert.ok(res.criticalBugs.some((b) => b.code === "META_DUPLICATE_INITIATECHECKOUT"));
+});
+
+test("Checkout stage passes cleanly when InitiateCheckout & begin_checkout carry valid revenue + matching eid", () => {
+  const g1 = parseGA4Request(
+    "https://analytics.google.com/g/collect?v=2&tid=G-CHK12345&en=begin_checkout&epn.value=120.00&cu=USD&gcd=13l3l3l3l1"
+  );
+  const m1 = parseMetaRequest(
+    "https://www.facebook.com/tr/?id=991122&ev=InitiateCheckout&cd[value]=120.00&cd[currency]=USD&cd[content_ids]=[1]&eid=chk_same_1"
+  );
+  const res = analyzeStage({
+    stage: "checkout",
+    pageUrl: "https://shop.com/checkouts/c/123",
+    ga4Events: g1,
+    metaEvents: [m1],
+    siteHasGA4: true,
+    siteHasMeta: true,
+  });
+  assert.equal(res.criticalBugs.length, 0);
+  assert.equal(res.warnings.length, 0);
+});
+
+test("DataLayer begin_checkout drop on confirmed checkout triggers DATALAYER_BEGIN_CHECKOUT_DROPPED", () => {
+  const bugs = evaluateFunnelIntegrity({
+    productUrl: "https://shop.com/products/a",
+    allProductGa4Events: [{ event: "add_to_cart", tid: "G-TEST123" }],
+    allProductMetaEvents: [{ event: "AddToCart", pixelId: "123" }],
+    cartMutationConfirmed: true,
+    checkoutUrl: "https://shop.com/checkouts/c/123",
+    checkoutGa4Events: [],
+    checkoutMetaEvents: [{ event: "InitiateCheckout", pixelId: "123" }],
+    checkoutDataLayerEvents: ["begin_checkout"],
+    checkoutNavConfirmed: true,
+    siteHasGA4: true,
+    siteHasMeta: true,
+  });
+  assert.ok(bugs.some((b) => b.code === "DATALAYER_BEGIN_CHECKOUT_DROPPED"));
+  assert.equal(
+    bugs.some((b) => b.code === "META_INITIATECHECKOUT_NOT_FIRING"),
+    false
+  );
+});
+
+test("summarizeMetaEventIdCoverage counts Meta conversion hits vs CAPI eid coverage", () => {
+  const hits = [
+    parseMetaRequest("https://www.facebook.com/tr/?id=1&ev=PageView"),
+    parseMetaRequest("https://www.facebook.com/tr/?id=1&ev=ViewContent&eid=vc_1"),
+    parseMetaRequest("https://www.facebook.com/tr/?id=1&ev=AddToCart"),
+    parseMetaRequest("https://www.facebook.com/tr/?id=1&ev=InitiateCheckout&eid=ic_1"),
+  ].filter(Boolean);
+  const stats = summarizeMetaEventIdCoverage(hits);
+  assert.equal(stats.metaConversionEventCount, 3);
+  assert.equal(stats.metaEventIdCount, 2);
 });

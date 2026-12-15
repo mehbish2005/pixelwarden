@@ -149,6 +149,24 @@ create index if not exists idx_scans_user_created on public.scans (user_id, crea
 create index if not exists idx_scans_store_created on public.scans (store_id, created_at desc);
 create index if not exists idx_scans_store_active on public.scans (store_id, status, lease_expires_at);
 
+-- 7. LIVE SHOPIFY PURCHASE & ORDER-VS-PIXEL RECONCILIATION (ZERO SHOPPER PII)
+create table if not exists public.telemetry_events (
+  id text primary key,
+  store_id text not null references public.stores(id) on delete cascade,
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  event_kind text not null check (event_kind in ('shopify_order', 'checkout_pixel')),
+  order_ref text not null,
+  value_amount numeric(12, 2) not null default 0,
+  currency text not null default 'USD',
+  has_ga4_purchase boolean not null default false,
+  has_meta_purchase boolean not null default false,
+  has_meta_event_id boolean not null default false,
+  recorded_at timestamptz not null default now(),
+  unique(store_id, event_kind, order_ref)
+);
+
+create index if not exists idx_telemetry_store_recorded on public.telemetry_events (store_id, recorded_at desc);
+
 -- Public Proof Card PNG Storage Bucket (writes restricted to service_role)
 insert into storage.buckets (id, name, public)
 values ('pixelwarden-proofs', 'pixelwarden-proofs', true)
@@ -219,6 +237,7 @@ alter table public.billing_events enable row level security;
 alter table public.support_tickets enable row level security;
 alter table public.partner_referrals enable row level security;
 alter table public.partner_clicks enable row level security;
+alter table public.telemetry_events enable row level security;
 
 -- Profiles: users read/update only non-billing metadata of their own row
 drop policy if exists "Users view own profile" on public.profiles;
@@ -274,6 +293,11 @@ create policy "Partners view own referrals"
     partner_code = (select partner_code from public.profiles where id = auth.uid())
   );
 
+drop policy if exists "Users view own telemetry events" on public.telemetry_events;
+create policy "Users view own telemetry events"
+  on public.telemetry_events for select
+  using (auth.uid() = user_id);
+
 -- =============================================================================
 -- EXPLICIT ROLE PRIVILEGES (Required on Supabase 2026 Hardened Postgres)
 -- =============================================================================
@@ -284,4 +308,4 @@ grant all on all sequences in schema public to service_role;
 grant all on all routines in schema public to service_role;
 grant select, update on public.profiles to authenticated;
 grant select, insert, update, delete on public.stores to authenticated;
-grant select on public.scans, public.billing_checkouts, public.support_tickets, public.partner_referrals to authenticated;
+grant select on public.scans, public.billing_checkouts, public.support_tickets, public.partner_referrals, public.telemetry_events to authenticated;

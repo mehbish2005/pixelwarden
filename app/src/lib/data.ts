@@ -22,10 +22,13 @@ import {
   type MonitoredStore,
   type PartnerReferral,
   type PlanTier,
+  type PurchaseReconciliationRow,
+  type PurchaseReconciliationStats,
   type ScanRecord,
   type ScanSummary,
   type SupportTicket,
   type TelemetryBug,
+  type TelemetryEventKind,
   type UserProfile,
 } from "./types";
 
@@ -1902,7 +1905,7 @@ export async function getStoreHealthHistory(
     "",
     statusLine,
     store.last_scan_id
-      ? `Latest Verification Proof: ${(process.env.NEXT_PUBLIC_APP_URL || "https://pixelwarden.pages.dev").replace(/\/+$/, "")}/report/${store.last_scan_id}`
+      ? `Latest Verification Proof: ${(process.env.NEXT_PUBLIC_APP_URL || "https://pixelwarden.onrender.com").replace(/\/+$/, "")}/report/${store.last_scan_id}`
       : null,
   ]
     .filter((line) => line !== null)
@@ -2449,4 +2452,251 @@ export async function getPartnerPortalData(partnerCode: string): Promise<{
     referrals.reduce((sum, r) => sum + Number(r.commission_usd || 0), 0).toFixed(2)
   );
   return { clicks: Number(clickRow?.c || 0), referrals, monthlyRecurringUsd };
+}
+
+/* ============================================================================
+ * LIVE PURCHASE & ORDER RECONCILIATION TELEMETRY (Zero Shopper PII)
+ * ============================================================================ */
+
+function getTelemetryHmacKey(): string {
+  return (
+    process.env.SCANNER_WEBHOOK_SECRET?.trim() ||
+    process.env.PIXELWARDEN_SESSION_SECRET?.trim() ||
+    "pw-telemetry-ingest-fallback-v1"
+  );
+}
+
+export function deriveStoreIngestToken(storeId: string): string {
+  return crypto
+    .createHmac("sha256", getTelemetryHmacKey())
+    .update(`ingest::${storeId}`)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+export function verifyStoreIngestToken(storeId: string, token: string): boolean {
+  if (!storeId || !token) return false;
+  const expected = deriveStoreIngestToken(storeId);
+  const a = Buffer.from(expected);
+  const b = Buffer.from(token.trim());
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function isMissingTelemetryTable(errMsg: string): boolean {
+  return /(PGRST205|42P01|telemetry_events.*does not exist|Could not find the table)/i.test(
+    errMsg || ""
+  );
+}
+
+export function sanitizeOrderRef(raw: unknown): string {
+  const cleaned = String(raw || "")
+    .trim()
+    .replace(/^#/, "")
+    .replace(/[^a-zA-Z0-9_-]/g, "")
+    .slice(0, 48);
+  return cleaned;
+}
+
+export async function recordTelemetryEvent(params: {
+  storeId: string;
+  userId: string;
+  eventKind: TelemetryEventKind;
+  orderRef: string;
+  valueAmount?: number;
+  currency?: string;
+  hasGa4Purchase?: boolean;
+  hasMetaPurchase?: boolean;
+  hasMetaEventId?: boolean;
+}): Promise<{ ok: boolean; tableReady: boolean; error?: string }> {
+  const orderRef = sanitizeOrderRef(params.orderRef);
+  if (!orderRef) {
+    return { ok: false, tableReady: true, error: "Invalid order reference." };
+  }
+
+  const rawVal = Number(params.valueAmount ?? 0);
+  const valueAmount = Number.isFinite(rawVal) && rawVal >= 0 ? Math.min(rawVal, 1_000_000) : 0;
+  const rawCur = String(params.currency || "USD").trim().toUpperCase();
+  const currency = /^[A-Z]{3}$/.test(rawCur) ? rawCur : "USD";
+  const hasGa4 = Boolean(params.hasGa4Purchase);
+  const hasMeta = Boolean(params.hasMetaPurchase);
+  const hasEid = Boolean(params.hasMetaEventId);
+  const now = new Date().toISOString();
+
+  if (isSupabaseServerConfigured()) {
+    const admin = createSupabaseAdminClient();
+    if (!admin) {
+      return { ok: false, tableReady: false, error: "Supabase admin client unavailable." };
+    }
+    const { error } = await admin.from("telemetry_events").upsert(
+      {
+        id: generateId("tel"),
+        store_id: params.storeId,
+        user_id: params.userId,
+        event_kind: params.eventKind,
+        order_ref: orderRef,
+        value_amount: valueAmount,
+        currency,
+        has_ga4_purchase: hasGa4,
+        has_meta_purchase: hasMeta,
+        has_meta_event_id: hasEid,
+        recorded_at: now,
+      },
+      { onConflict: "store_id,event_kind,order_ref" }
+    );
+    if (error) {
+      if (isMissingTelemetryTable(error.message)) {
+        return { ok: false, tableReady: false, error: "Telemetry table migration pending." };
+      }
+      return { ok: false, tableReady: true, error: error.message };
+    }
+    return { ok: true, tableReady: true };
+  }
+
+  const db = getLocalSqlite();
+  db.prepare(
+    `INSERT INTO telemetry_events
+       (id, store_id, user_id, event_kind, order_ref, value_amount, currency, has_ga4_purchase, has_meta_purchase, has_meta_event_id, recorded_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(store_id, event_kind, order_ref) DO UPDATE SET
+       value_amount = excluded.value_amount,
+       currency = excluded.currency,
+       has_ga4_purchase = max(telemetry_events.has_ga4_purchase, excluded.has_ga4_purchase),
+       has_meta_purchase = max(telemetry_events.has_meta_purchase, excluded.has_meta_purchase),
+       has_meta_event_id = max(telemetry_events.has_meta_event_id, excluded.has_meta_event_id)`
+  ).run(
+    generateId("tel"),
+    params.storeId,
+    params.userId,
+    params.eventKind,
+    orderRef,
+    valueAmount,
+    currency,
+    hasGa4 ? 1 : 0,
+    hasMeta ? 1 : 0,
+    hasEid ? 1 : 0,
+    now
+  );
+  return { ok: true, tableReady: true };
+}
+
+export async function getStorePurchaseReconciliation(
+  userId: string,
+  storeId: string,
+  windowDays = 7
+): Promise<PurchaseReconciliationStats | null> {
+  const store = await getMonitoredStoreById(storeId);
+  if (!store || store.user_id !== userId) return null;
+
+  const ingestToken = deriveStoreIngestToken(store.id);
+  const sinceIso = new Date(Date.now() - windowDays * 24 * 60 * 60 * 1000).toISOString();
+  let rows: Array<Record<string, unknown>> = [];
+  let tableReady = true;
+
+  if (isSupabaseServerConfigured()) {
+    const admin = createSupabaseAdminClient();
+    const client = admin || (await createSupabaseServerClient());
+    if (client) {
+      const { data, error } = await client
+        .from("telemetry_events")
+        .select("*")
+        .eq("store_id", store.id)
+        .gte("recorded_at", sinceIso)
+        .order("recorded_at", { ascending: false })
+        .limit(500);
+      if (error) {
+        if (isMissingTelemetryTable(error.message)) {
+          tableReady = false;
+        }
+      } else {
+        rows = (data || []) as Array<Record<string, unknown>>;
+      }
+    }
+  } else {
+    const db = getLocalSqlite();
+    rows = db
+      .prepare(
+        `SELECT * FROM telemetry_events
+         WHERE store_id = ? AND recorded_at >= ?
+         ORDER BY recorded_at DESC
+         LIMIT 500`
+      )
+      .all(store.id, sinceIso) as Array<Record<string, unknown>>;
+  }
+
+  const byOrder = new Map<string, PurchaseReconciliationRow>();
+  let shopifyOrdersCount = 0;
+  let checkoutPixelsCount = 0;
+  let ga4PurchaseCount = 0;
+  let metaPurchaseCount = 0;
+  let metaEventIdPairedCount = 0;
+
+  for (const r of rows) {
+    const kind = String(r.event_kind) as TelemetryEventKind;
+    const orderRef = String(r.order_ref || "");
+    if (!orderRef) continue;
+
+    const existing = byOrder.get(orderRef) || {
+      orderRef,
+      valueAmount: Number(r.value_amount ?? 0),
+      currency: String(r.currency || "USD"),
+      shopifyOrderSeen: false,
+      checkoutPixelSeen: false,
+      hasGa4Purchase: false,
+      hasMetaPurchase: false,
+      hasMetaEventId: false,
+      recordedAt: String(r.recorded_at || new Date().toISOString()),
+    };
+
+    if (kind === "shopify_order") {
+      existing.shopifyOrderSeen = true;
+      shopifyOrdersCount++;
+    } else if (kind === "checkout_pixel") {
+      existing.checkoutPixelSeen = true;
+      checkoutPixelsCount++;
+      if (Boolean(r.has_ga4_purchase)) {
+        existing.hasGa4Purchase = true;
+        ga4PurchaseCount++;
+      }
+      if (Boolean(r.has_meta_purchase)) {
+        existing.hasMetaPurchase = true;
+        metaPurchaseCount++;
+      }
+      if (Boolean(r.has_meta_event_id)) {
+        existing.hasMetaEventId = true;
+        metaEventIdPairedCount++;
+      }
+    }
+
+    if (Number(r.value_amount ?? 0) > 0 && existing.valueAmount === 0) {
+      existing.valueAmount = Number(r.value_amount);
+    }
+    byOrder.set(orderRef, existing);
+  }
+
+  const allOrders = [...byOrder.values()].sort(
+    (a, b) => Date.parse(b.recordedAt) - Date.parse(a.recordedAt)
+  );
+  const matchedOrdersCount = allOrders.filter(
+    (o) => o.shopifyOrderSeen && o.checkoutPixelSeen
+  ).length;
+  const matchRatePct =
+    shopifyOrdersCount > 0
+      ? Math.round((matchedOrdersCount / shopifyOrdersCount) * 100)
+      : null;
+
+  return {
+    storeId: store.id,
+    domain: store.domain,
+    tableReady,
+    ingestToken,
+    windowDays,
+    shopifyOrdersCount,
+    checkoutPixelsCount,
+    matchedOrdersCount,
+    matchRatePct,
+    ga4PurchaseCount,
+    metaPurchaseCount,
+    metaEventIdPairedCount,
+    recentOrders: allOrders.slice(0, 12),
+  };
 }

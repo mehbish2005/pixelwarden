@@ -9,6 +9,7 @@ import {
   analyzeStage,
   evaluateFunnelIntegrity,
   deduplicateFindings,
+  summarizeMetaEventIdCoverage,
 } from "./parsers.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -223,6 +224,77 @@ async function tryAddToCart(page, onCartApiHitRef) {
   };
 }
 
+/**
+ * Safely initiate checkout after verified cart mutation and stop cleanly
+ * before shipping/payment inputs — never submits orders or touches shopper PII.
+ */
+async function tryCheckoutInitiation(page) {
+  const checkoutSelectors = [
+    'button[name="checkout"]:not([disabled])',
+    'a[href*="/checkout"]',
+    'button:has-text("Check out"):not([disabled])',
+    'button:has-text("Checkout"):not([disabled])',
+    '.cart__checkout-button:not([disabled])',
+    '.checkout-button:not([disabled])',
+  ];
+
+  let clicked = false;
+  for (const sel of checkoutSelectors) {
+    try {
+      const el = page.locator(sel).first();
+      if (await el.isVisible({ timeout: 450 })) {
+        const txt = ((await el.textContent()) || "").trim();
+        if (/paypal|apple\s*pay|shop\s*pay|google\s*pay|klarna|afterpay/i.test(txt)) {
+          continue;
+        }
+        await el.scrollIntoViewIfNeeded().catch(() => {});
+        await el.click({ timeout: 4000 }).catch(() => {});
+        clicked = true;
+        break;
+      }
+    } catch {
+      // try next selector
+    }
+  }
+
+  // Fallback: if ATC left a drawer closed and didn't navigate, inspect /cart once safely
+  if (!clicked && !/\/cart(\b|\/|\?)/i.test(page.url())) {
+    try {
+      const origin = new URL(page.url()).origin;
+      await page.goto(`${origin}/cart`, { waitUntil: "domcontentloaded", timeout: 15000 });
+      await page.waitForTimeout(1500);
+      for (const sel of checkoutSelectors) {
+        const el = page.locator(sel).first();
+        if (await el.isVisible({ timeout: 450 })) {
+          const txt = ((await el.textContent()) || "").trim();
+          if (/paypal|apple\s*pay|shop\s*pay|google\s*pay|klarna|afterpay/i.test(txt)) {
+            continue;
+          }
+          await el.click({ timeout: 4000 }).catch(() => {});
+          clicked = true;
+          break;
+        }
+      }
+    } catch {
+      // ignore if /cart unreachable
+    }
+  }
+
+  if (!clicked) {
+    return { attempted: false, confirmed: false, method: "Not triggered", url: "" };
+  }
+
+  await page.waitForTimeout(3500);
+  const currentUrl = page.url();
+  const reachedCheckoutUrl = /\/checkouts?(\b|\/|\?)/i.test(currentUrl);
+  return {
+    attempted: true,
+    confirmed: reachedCheckoutUrl,
+    url: reachedCheckoutUrl ? currentUrl : "",
+    method: reachedCheckoutUrl ? "route:/checkout" : "clicked_button",
+  };
+}
+
 async function renderProofCard(browser, result, outPath) {
   const page = await browser.newPage({ viewport: { width: 1100, height: 740 } });
   const esc = (s) =>
@@ -320,7 +392,13 @@ async function renderProofCard(browser, result, outPath) {
         Meta Pixels: ${esc(result.metaIds.join(", ") || "None")} &nbsp;|&nbsp;
         Consent Accepted: ${esc(result.consentAccepted || "No banner")}<br/>
         Product URL: ${esc(result.productUrl || "None discovered")} &nbsp;|&nbsp;
-        ATC Verified: ${esc(result.atcConfirmed ? "Yes" : "No")}
+        ATC Verified: ${esc(result.atcConfirmed ? "Yes" : "No")} &nbsp;|&nbsp;
+        Checkout Init: ${esc(result.checkoutConfirmed ? "Yes" : "No")} &nbsp;|&nbsp;
+        CAPI event_id: ${esc(
+          result.metaConversionEventCount > 0
+            ? `${result.metaEventIdCount}/${result.metaConversionEventCount} paired`
+            : "n/a"
+        )}
       </div>
       ${statusBlock}
       <div class="section-title">Intercepted Network Beacons (Exact Browser Capture)</div>
@@ -401,6 +479,9 @@ async function scanDomain(browser, target) {
   let consentAccepted = "";
   let atcConfirmed = false;
   let atcMethod = "";
+  let checkoutConfirmed = false;
+  let checkoutMethod = "Not triggered";
+  let checkoutUrl = "";
   let status = "OK";
 
   try {
@@ -540,6 +621,60 @@ async function scanDomain(browser, target) {
         allWarnings.push(...atcAnalysis.warnings);
       }
 
+      // === STAGE 4: CHECKOUT INITIATION (Stops cleanly before payment inputs) ===
+      let checkoutGa4Events = [];
+      let checkoutMetaEvents = [];
+      let dlCheckoutEvents = [];
+      let checkoutNavConfirmed = false;
+
+      if (atc.confirmed) {
+        stageGA4 = [];
+        stageMeta = [];
+        stageTikTok = [];
+        stageGtmErrors = [];
+        const prevDlLen = await readDataLayerEvents(page, 0)
+          .then((r) => r.len)
+          .catch(() => 0);
+
+        const checkout = await tryCheckoutInitiation(page);
+        if (checkout.attempted) {
+          const dlCo = await readDataLayerEvents(page, prevDlLen);
+          dlCheckoutEvents = dlCo.events;
+          checkoutGa4Events = [...stageGA4];
+          checkoutMetaEvents = [...stageMeta];
+          allGa4.push(...stageGA4);
+          allMeta.push(...stageMeta);
+          allTikTok.push(...stageTikTok);
+
+          const hasCheckoutBeacon =
+            checkoutGa4Events.some((e) => e.event === "begin_checkout") ||
+            checkoutMetaEvents.some((e) => e.event === "InitiateCheckout");
+          checkoutNavConfirmed = Boolean(checkout.confirmed || hasCheckoutBeacon);
+          checkoutConfirmed = checkoutNavConfirmed;
+          checkoutUrl = checkout.url || page.url();
+          checkoutMethod = checkout.confirmed
+            ? checkout.method
+            : hasCheckoutBeacon
+              ? "beacon:checkout_event"
+              : checkout.method;
+
+          if (checkoutNavConfirmed) {
+            const checkoutAnalysis = analyzeStage({
+              stage: "checkout",
+              pageUrl: checkoutUrl,
+              ga4Events: checkoutGa4Events,
+              metaEvents: checkoutMetaEvents,
+              gtmErrors: stageGtmErrors,
+              dataLayerEvents: dlCheckoutEvents,
+              siteHasGA4: allGa4.length > 0,
+              siteHasMeta: allMeta.length > 0,
+            });
+            allCritical.push(...checkoutAnalysis.criticalBugs);
+            allWarnings.push(...checkoutAnalysis.warnings);
+          }
+        }
+      }
+
       // Full-funnel post-flush integrity check (eliminates GA4 5s batch-flush false positives)
       const funnelFindings = evaluateFunnelIntegrity({
         productUrl: prodPageUrl,
@@ -548,6 +683,11 @@ async function scanDomain(browser, target) {
         productDataLayerEvents: dlProd.events,
         atcDataLayerEvents: dlAtcEvents,
         cartMutationConfirmed: atc.confirmed,
+        checkoutUrl,
+        checkoutGa4Events,
+        checkoutMetaEvents,
+        checkoutDataLayerEvents: dlCheckoutEvents,
+        checkoutNavConfirmed,
         siteHasGA4: allGa4.length > 0,
         siteHasMeta: allMeta.length > 0,
       });
@@ -571,6 +711,7 @@ async function scanDomain(browser, target) {
   const ga4Ids = [...new Set(allGa4.map((e) => e.tid).filter(Boolean))];
   const metaIds = [...new Set(allMeta.map((e) => e.pixelId).filter(Boolean))];
   const tiktokIds = [...new Set(allTikTok.map((e) => e.pixelId).filter(Boolean))];
+  const capiStats = summarizeMetaEventIdCoverage(allMeta);
 
   const result = {
     domain,
@@ -582,6 +723,11 @@ async function scanDomain(browser, target) {
     productUrl,
     atcConfirmed,
     atcMethod,
+    checkoutConfirmed,
+    checkoutMethod,
+    checkoutUrl,
+    metaEventIdCount: capiStats.metaEventIdCount,
+    metaConversionEventCount: capiStats.metaConversionEventCount,
     ga4Ids,
     metaIds,
     tiktokIds,

@@ -165,6 +165,12 @@ export function HeroAuditStage() {
   } | null>(null);
 
   useEffect(() => {
+    if (typeof window !== "undefined") {
+      const qDomain = new URLSearchParams(window.location.search).get("domain");
+      if (qDomain) {
+        setDomain(qDomain.trim().slice(0, 120));
+      }
+    }
     let active = true;
     fetch("/api/scans?quota=1", { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))

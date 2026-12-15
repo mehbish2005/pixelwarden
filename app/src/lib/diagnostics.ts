@@ -17,10 +17,16 @@ const CRITICAL_CODES = new Set<string>([
   "GA4_DUPLICATE_PAGEVIEW",
   "META_DUPLICATE_PAGEVIEW",
   "META_DUPLICATE_ADDTOCART",
+  "META_DUPLICATE_INITIATECHECKOUT",
   "GA4_DUPLICATE_ADD_TO_CART",
+  "GA4_DUPLICATE_BEGIN_CHECKOUT",
   "META_ADDTOCART_INVALID_REVENUE",
+  "META_INITIATECHECKOUT_INVALID_REVENUE",
   "GA4_ADD_TO_CART_INVALID_REVENUE",
+  "GA4_BEGIN_CHECKOUT_INVALID_REVENUE",
+  "DATALAYER_VIEW_ITEM_DROPPED",
   "DATALAYER_ADD_TO_CART_DROPPED",
+  "DATALAYER_BEGIN_CHECKOUT_DROPPED",
   "EXPECTED_GA4_PIXEL_MISSING",
   "EXPECTED_META_PIXEL_MISSING",
 ]);
@@ -374,6 +380,7 @@ export interface CoverageEvaluation {
   pixelsDetected: boolean;
   productPageVerified: boolean;
   cartMutationVerified: boolean;
+  checkoutInitiated?: boolean;
   criticalCount: number;
   advisoryCount: number;
   missingSteps: string[];
@@ -413,6 +420,7 @@ export function evaluateScanCoverage(
           hasSpecificProductPath(summary.productUrl, scan.domain)))
   );
   const cartMutationVerified = Boolean(summary?.atcConfirmed);
+  const checkoutInitiated = Boolean(summary?.checkoutConfirmed);
 
   const missingSteps: string[] = [];
   if (!pixelsDetected) missingSteps.push("No GA4, Meta, or TikTok tracking requests observed");
@@ -427,6 +435,7 @@ export function evaluateScanCoverage(
       pixelsDetected,
       productPageVerified,
       cartMutationVerified,
+      checkoutInitiated,
       criticalCount,
       advisoryCount,
       missingSteps,
@@ -444,6 +453,7 @@ export function evaluateScanCoverage(
       pixelsDetected,
       productPageVerified,
       cartMutationVerified,
+      checkoutInitiated,
       criticalCount: 0,
       advisoryCount,
       missingSteps: [],
@@ -461,6 +471,7 @@ export function evaluateScanCoverage(
       pixelsDetected,
       productPageVerified,
       cartMutationVerified,
+      checkoutInitiated,
       criticalCount: 0,
       advisoryCount,
       missingSteps,
@@ -477,6 +488,7 @@ export function evaluateScanCoverage(
     pixelsDetected: false,
     productPageVerified,
     cartMutationVerified,
+    checkoutInitiated,
     criticalCount: 0,
     advisoryCount,
     missingSteps,

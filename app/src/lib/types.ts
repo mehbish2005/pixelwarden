@@ -66,12 +66,47 @@ export interface ScanSummary {
   productFound?: boolean;
   atcConfirmed: boolean;
   atcMethod: string;
+  checkoutConfirmed?: boolean;
+  checkoutMethod?: string;
+  checkoutUrl?: string;
+  metaEventIdCount?: number;
+  metaConversionEventCount?: number;
   consentAccepted: string;
   productUrl: string;
   ga4SampleHits: string[];
   metaSampleHits: string[];
   warnings: string[];
   verdict?: DiagnosticVerdict;
+}
+
+export type TelemetryEventKind = "shopify_order" | "checkout_pixel";
+
+export interface PurchaseReconciliationRow {
+  orderRef: string;
+  valueAmount: number;
+  currency: string;
+  shopifyOrderSeen: boolean;
+  checkoutPixelSeen: boolean;
+  hasGa4Purchase: boolean;
+  hasMetaPurchase: boolean;
+  hasMetaEventId: boolean;
+  recordedAt: string;
+}
+
+export interface PurchaseReconciliationStats {
+  storeId: string;
+  domain: string;
+  tableReady: boolean;
+  ingestToken: string;
+  windowDays: number;
+  shopifyOrdersCount: number;
+  checkoutPixelsCount: number;
+  matchedOrdersCount: number;
+  matchRatePct: number | null;
+  ga4PurchaseCount: number;
+  metaPurchaseCount: number;
+  metaEventIdPairedCount: number;
+  recentOrders: PurchaseReconciliationRow[];
 }
 
 export interface ScanRecord {

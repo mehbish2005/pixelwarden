@@ -171,6 +171,81 @@ fbq("track", "AddToCart", {
   content_type: "product",
 }, { eventID: sharedEventId });`,
   },
+  {
+    code: "META_MISSING_EVENT_ID",
+    slug: "meta-missing-event-id",
+    title: "Meta Pixel Firing Without event_id (CAPI Double-Counting Risk)",
+    severity: "warning",
+    category: "Meta Pixel",
+    shortImpact:
+      "Browser Meta Pixel conversion events fired with an empty eid (event_id) parameter. If Meta Conversions API (CAPI) is active, Meta cannot deduplicate browser and server conversions.",
+    whyItCostsMoney:
+      "Without identical eventID values shared between browser fbq() calls and server CAPI payloads, Meta counts the same conversion twice—overstating ROAS and skewing Advantage+ bidding.",
+    fixSteps: [
+      "Generate one shared deterministic or UUID event_id on the storefront (e.g. pw_<checkoutToken>_<stage>) before firing both browser fbq(..., { eventID }) and server CAPI.",
+      "Pass the exact eventID option as the 4th argument to fbq('track', ...) or map Event ID cleanly in Google Tag Manager / Stape.",
+      "Confirm inside Meta Events Manager > Test Events that every incoming conversion shows a single Deduplicated pair rather than two standalone events.",
+    ],
+    codeSnippet: `// Shared browser + server CAPI event_id deduplication pattern
+const sharedEventId = "atc_" + Date.now() + "_" + variantId;
+fbq("track", "AddToCart", {
+  value: 58.00,
+  currency: "USD",
+  content_ids: [variantId],
+  content_type: "product",
+}, { eventID: sharedEventId });
+// Send exact same sharedEventId in server CAPI event_id field`,
+  },
+  {
+    code: "DATALAYER_BEGIN_CHECKOUT_DROPPED",
+    slug: "datalayer-begin-checkout-dropped",
+    title: "DataLayer begin_checkout Pushed, Zero GA4 Checkout Hit Fired",
+    severity: "critical",
+    category: "DataLayer",
+    shortImpact:
+      "Checkout initiation pushed a begin_checkout event into window.dataLayer, but GA4 failed to dispatch a network beacon before transitioning to checkout.",
+    whyItCostsMoney:
+      "When begin_checkout silently drops on Shopify or WooCommerce checkout transitions, funnel drop-off analytics turn blind and cart-to-checkout abandonment optimization breaks.",
+    fixSteps: [
+      "Ensure the GTM GA4 begin_checkout tag fires cleanly with beacon transport (transport_type: 'beacon') so navigation to /checkouts does not abort the request.",
+      "On Shopify Checkout Extensibility, migrate legacy checkout.liquid snippets to Settings > Customer events subscribing to checkout_started.",
+      "Re-run PixelWarden to confirm Checkout Initiation and begin_checkout delivery together.",
+    ],
+    codeSnippet: `// Shopify Customer Events subscription for GA4 begin_checkout
+analytics.subscribe("checkout_started", (event) => {
+  const co = event.data.checkout;
+  gtag("event", "begin_checkout", {
+    currency: co.currencyCode,
+    value: Number(co.totalPrice.amount),
+    transport_type: "beacon",
+  });
+});`,
+  },
+  {
+    code: "SHOPIFY_PURCHASE_TRACKING_MISMATCH",
+    slug: "shopify-purchase-tracking-mismatch",
+    title: "Shopify Checkout Extensibility Purchase Events Missing vs. Real Orders",
+    severity: "critical",
+    category: "GA4",
+    shortImpact:
+      "Placed Shopify orders are missing matching client/pixel purchase events due to Checkout Extensibility sandbox isolation, consent blocks, or dead Additional Scripts.",
+    whyItCostsMoney:
+      "Shopify deprecated legacy Additional Scripts on Thank You pages. Stores that fail to migrate Purchase tags to Customer Events silently lose 15%–100% of ad conversion reporting overnight.",
+    fixSteps: [
+      "Open Shopify Admin > Settings > Customer events and verify your GA4 Google & YouTube app and Meta channel are active on checkout_completed.",
+      "Remove deprecated thank-you Additional Scripts that throw errors or double-fire alongside Customer Events.",
+      "Connect PixelWarden Purchase Reconciliation (orders/create webhook + checkout_completed listener) in Dashboard to compare real orders against verified pixel fires daily.",
+    ],
+    codeSnippet: `// Shopify Customer Events checkout_completed handler (zero-PII safe)
+analytics.subscribe("checkout_completed", (event) => {
+  const co = event.data.checkout;
+  gtag("event", "purchase", {
+    transaction_id: co.order?.id?.split("/").pop(),
+    value: Number(co.totalPrice?.amount || 0),
+    currency: co.currencyCode,
+  });
+});`,
+  },
 ];
 
 export function enrichBugWithPlaybook(bug: TelemetryBug): TelemetryBug {
@@ -185,7 +260,9 @@ export function enrichBugWithPlaybook(bug: TelemetryBug): TelemetryBug {
   }
   if (bug.code.includes("META") && bug.code.includes("INVALID_REVENUE")) {
     const isConversion =
-      bug.code.includes("ADDTOCART") || bug.code.includes("PURCHASE");
+      bug.code.includes("ADDTOCART") ||
+      bug.code.includes("INITIATECHECKOUT") ||
+      bug.code.includes("PURCHASE");
     return {
       ...bug,
       severity: bug.severity || (isConversion ? "critical" : "warning"),
@@ -195,6 +272,18 @@ export function enrichBugWithPlaybook(bug: TelemetryBug): TelemetryBug {
       fixSteps: [
         "Verify cd[value] is passed as a positive float (e.g. 42.00, not '$42.00' or 0) and cd[currency] is a 3-letter ISO code (e.g. USD).",
         "Check your storefront pixel / GTM variable mapping for productVariant.price.amount.",
+      ],
+    };
+  }
+  if (bug.code === "META_DUPLICATE_INITIATECHECKOUT" || bug.code === "GA4_DUPLICATE_BEGIN_CHECKOUT") {
+    return {
+      ...bug,
+      severity: bug.severity || "critical",
+      plainEnglishImpact:
+        "Checkout initiation fired multiple duplicate events without identical deduplication IDs, inflating checkout funnel step counts across Meta Ads Manager or GA4.",
+      fixSteps: [
+        "Verify that both Shopify Customer Events and GTM are not firing checkout events simultaneously on the checkout button click and /checkouts page load.",
+        "Dedup Meta InitiateCheckout by sharing identical eventID between browser and CAPI, then click Retest & Verify Fix.",
       ],
     };
   }

@@ -298,7 +298,7 @@ export function ReportClient({
                 "01. Load storefront homepage",
                 "02. Accept cookie consent banner",
                 "03. Open live product page",
-                "04. Trigger Add-to-Cart & capture GA4/Meta hits",
+                "04. Trigger Add-to-Cart, Checkout & capture pixels",
               ].map((step) => (
                 <div
                   key={step}
@@ -533,7 +533,13 @@ export function ReportClient({
                   /4 stages verified
                 </span>
               </div>
-              <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div
+                className={`mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 ${
+                  typeof scan.summary?.checkoutConfirmed === "boolean"
+                    ? "lg:grid-cols-5"
+                    : "lg:grid-cols-4"
+                }`}
+              >
                 {[
                   {
                     label: "Homepage loaded",
@@ -561,6 +567,17 @@ export function ReportClient({
                       ? scan.summary?.atcMethod || "HTTP 200 confirmed"
                       : "Add-to-Cart not confirmed",
                   },
+                  ...(typeof scan.summary?.checkoutConfirmed === "boolean"
+                    ? [
+                        {
+                          label: "Checkout initiated",
+                          ok: Boolean(scan.summary.checkoutConfirmed),
+                          sub: scan.summary.checkoutConfirmed
+                            ? scan.summary.checkoutMethod || "Stopped before payment"
+                            : "Checkout boundary not reached",
+                        },
+                      ]
+                    : []),
                 ].map((stage) => (
                   <div
                     key={stage.label}
@@ -620,6 +637,10 @@ export function ReportClient({
                   </div>
                   <div className="mt-1 text-[12px] text-[#737373]">
                     {scan.summary.metaHitCount} pixel hits captured
+                    {typeof scan.summary.metaConversionEventCount === "number" &&
+                    scan.summary.metaConversionEventCount > 0
+                      ? ` · ${scan.summary.metaEventIdCount || 0}/${scan.summary.metaConversionEventCount} with CAPI eid`
+                      : ""}
                   </div>
                 </div>
 

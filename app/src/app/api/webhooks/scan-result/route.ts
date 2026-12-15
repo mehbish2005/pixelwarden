@@ -142,7 +142,9 @@ export async function POST(req: Request) {
   const recipient =
     (updateMeta.alertsEnabled ? updateMeta.alertEmail : null) ||
     (!storeId && typeof payload.alertEmail === "string" ? payload.alertEmail : null);
-  const appUrl = process.env.NEXT_PUBLIC_APP_URL || "https://pixelwarden.pages.dev";
+  const appUrl = (
+    process.env.NEXT_PUBLIC_APP_URL || "https://pixelwarden.onrender.com"
+  ).replace(/\/+$/, "");
   let alertSent = false;
 
   if (
