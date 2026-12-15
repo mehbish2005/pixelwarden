@@ -2458,17 +2458,21 @@ export async function getPartnerPortalData(partnerCode: string): Promise<{
  * LIVE PURCHASE & ORDER RECONCILIATION TELEMETRY (Zero Shopper PII)
  * ============================================================================ */
 
-function getTelemetryHmacKey(): string {
-  return (
+function getTelemetryHmacKey(): string | null {
+  const explicit =
     process.env.SCANNER_WEBHOOK_SECRET?.trim() ||
     process.env.PIXELWARDEN_SESSION_SECRET?.trim() ||
-    "pw-telemetry-ingest-fallback-v1"
-  );
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (explicit) return explicit;
+  if (process.env.NODE_ENV === "production") return null;
+  return "pw-telemetry-ingest-local-dev";
 }
 
 export function deriveStoreIngestToken(storeId: string): string {
+  const key = getTelemetryHmacKey();
+  if (!key) return "";
   return crypto
-    .createHmac("sha256", getTelemetryHmacKey())
+    .createHmac("sha256", key)
     .update(`ingest::${storeId}`)
     .digest("hex")
     .slice(0, 32);
@@ -2477,6 +2481,7 @@ export function deriveStoreIngestToken(storeId: string): string {
 export function verifyStoreIngestToken(storeId: string, token: string): boolean {
   if (!storeId || !token) return false;
   const expected = deriveStoreIngestToken(storeId);
+  if (!expected) return false;
   const a = Buffer.from(expected);
   const b = Buffer.from(token.trim());
   return a.length === b.length && crypto.timingSafeEqual(a, b);

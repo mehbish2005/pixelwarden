@@ -4,6 +4,7 @@ import {
   recordTelemetryEvent,
   verifyStoreIngestToken,
 } from "@/lib/data";
+import { checkRateLimit, getClientIp } from "@/lib/security";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -21,8 +22,23 @@ export async function OPTIONS() {
  * Shopify Customer Events (`checkout_completed`) Custom Pixel or checkout verifier.
  */
 export async function POST(req: Request) {
+  const ip = getClientIp(req);
+  const rl = checkRateLimit(`telemetry:collect:${ip}`, 120, 60 * 1000);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { error: "Too many telemetry requests." },
+      { status: 429, headers: { ...CORS_HEADERS, "Retry-After": String(rl.retryAfterSeconds) } }
+    );
+  }
+
   try {
     const rawText = await req.text();
+    if (rawText.length > 32_768) {
+      return NextResponse.json(
+        { error: "Payload too large." },
+        { status: 413, headers: CORS_HEADERS }
+      );
+    }
     const body = JSON.parse(rawText || "{}") as Record<string, unknown>;
 
     const url = new URL(req.url);

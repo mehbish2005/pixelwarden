@@ -14,13 +14,29 @@ interface Bucket {
 
 const rateBuckets = new Map<string, Bucket>();
 
+function normalizeIpCandidate(raw: string | null): string | null {
+  if (!raw) return null;
+  const candidate = raw.trim();
+  return net.isIP(candidate) !== 0 ? candidate : null;
+}
+
 export function getClientIp(req: Request): string {
-  const cfIp = req.headers.get("cf-connecting-ip");
-  if (cfIp) return cfIp.trim();
+  const cfIp = normalizeIpCandidate(req.headers.get("cf-connecting-ip"));
+  if (cfIp) return cfIp;
+  const trueClientIp = normalizeIpCandidate(req.headers.get("true-client-ip"));
+  if (trueClientIp) return trueClientIp;
+  const realIp = normalizeIpCandidate(req.headers.get("x-real-ip"));
+  if (realIp) return realIp;
+
   const xff = req.headers.get("x-forwarded-for");
-  if (xff) return xff.split(",")[0].trim();
-  const realIp = req.headers.get("x-real-ip");
-  if (realIp) return realIp.trim();
+  if (xff) {
+    const parts = xff.split(",").map((s) => s.trim()).filter(Boolean);
+    // Prefer the rightmost proxy-verified IP if multiple hops exist
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const valid = normalizeIpCandidate(parts[i]);
+      if (valid) return valid;
+    }
+  }
   return "127.0.0.1";
 }
 
@@ -78,8 +94,15 @@ function isPrivateOrReservedIpv6(ip: string): boolean {
   if (lower === "::1" || lower === "::") return true;
   if (lower.startsWith("fe80:") || lower.startsWith("fc") || lower.startsWith("fd")) return true;
   if (lower.startsWith("::ffff:")) {
-    const mappedV4 = lower.slice(7);
-    if (net.isIPv4(mappedV4)) return isPrivateOrReservedIpv4(mappedV4);
+    const rest = lower.slice(7);
+    if (net.isIPv4(rest)) return isPrivateOrReservedIpv4(rest);
+    const hexParts = rest.split(":");
+    if (hexParts.length === 2 && hexParts.every((p) => /^[0-9a-f]{1,4}$/.test(p))) {
+      const hi = parseInt(hexParts[0], 16);
+      const lo = parseInt(hexParts[1], 16);
+      return isPrivateOrReservedIpv4(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
+    }
+    return true;
   }
   return false;
 }

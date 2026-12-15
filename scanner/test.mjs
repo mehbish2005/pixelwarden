@@ -9,6 +9,7 @@ import {
   evaluateFunnelIntegrity,
   summarizeMetaEventIdCoverage,
 } from "./parsers.mjs";
+import { isBlockedScannerUrl } from "./ssrf-guard.mjs";
 
 test("GA4 parses top-level cu=USD currency without false positive", () => {
   const url =
@@ -324,4 +325,20 @@ test("summarizeMetaEventIdCoverage counts Meta conversion hits vs CAPI eid cover
   const stats = summarizeMetaEventIdCoverage(hits);
   assert.equal(stats.metaConversionEventCount, 3);
   assert.equal(stats.metaEventIdCount, 2);
+});
+
+test("SSRF redirect guard blocks loopback, cloud metadata, private LANs, and file:// URLs", () => {
+  assert.equal(isBlockedScannerUrl("file:///etc/passwd"), true);
+  assert.equal(isBlockedScannerUrl("http://127.0.0.1:8080/admin"), true);
+  assert.equal(isBlockedScannerUrl("http://169.254.169.254/latest/meta-data/"), true);
+  assert.equal(isBlockedScannerUrl("http://10.0.0.5/internal"), true);
+  assert.equal(isBlockedScannerUrl("http://192.168.1.1/"), true);
+  assert.equal(isBlockedScannerUrl("http://[::1]:3000/"), true);
+  assert.equal(isBlockedScannerUrl("https://[::ffff:127.0.0.1]/"), true);
+  assert.equal(isBlockedScannerUrl("http://[::ffff:169.254.169.254]/latest/meta-data/"), true);
+  assert.equal(isBlockedScannerUrl("https://metadata.internal/"), true);
+  assert.equal(isBlockedScannerUrl("https://localhost/"), true);
+  assert.equal(isBlockedScannerUrl("https://shop.ridge.com/products/kit"), false);
+  assert.equal(isBlockedScannerUrl("data:image/svg+xml,<svg></svg>"), false);
+  assert.equal(isBlockedScannerUrl("about:blank"), false);
 });

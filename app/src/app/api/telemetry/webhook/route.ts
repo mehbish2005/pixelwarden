@@ -4,6 +4,7 @@ import {
   recordTelemetryEvent,
   verifyStoreIngestToken,
 } from "@/lib/data";
+import { checkRateLimit, getClientIp } from "@/lib/security";
 
 /**
  * POST /api/telemetry/webhook?storeId=...&token=...
@@ -11,6 +12,15 @@ import {
  * Extracts strictly non-PII order ID, total value, and currency — shopper PII is never read or stored.
  */
 export async function POST(req: Request) {
+  const ip = getClientIp(req);
+  const rl = checkRateLimit(`telemetry:webhook:${ip}`, 180, 60 * 1000);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { error: "Too many webhook requests." },
+      { status: 429, headers: { "Retry-After": String(rl.retryAfterSeconds) } }
+    );
+  }
+
   try {
     const url = new URL(req.url);
     const storeId = String(url.searchParams.get("storeId") || "").trim();
@@ -25,7 +35,11 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Monitored store not found." }, { status: 404 });
     }
 
-    const body = (await req.json()) as Record<string, unknown>;
+    const rawText = await req.text();
+    if (rawText.length > 262_144) {
+      return NextResponse.json({ error: "Webhook payload too large." }, { status: 413 });
+    }
+    const body = JSON.parse(rawText || "{}") as Record<string, unknown>;
     const orderRef = String(
       body.order_number ?? body.id ?? body.name ?? ""
     ).trim();

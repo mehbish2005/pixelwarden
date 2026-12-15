@@ -31,11 +31,12 @@ export async function POST(req: Request) {
       );
     }
 
-    const origin = (
-      process.env.NEXT_PUBLIC_APP_URL ||
-      req.headers.get("origin") ||
-      "http://localhost:3000"
-    ).replace(/\/+$/, "");
+    const configuredUrl = process.env.NEXT_PUBLIC_APP_URL?.trim();
+    const reqOrigin = req.headers.get("origin") || "";
+    const safeReqOrigin = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(reqOrigin)
+      ? reqOrigin
+      : "https://pixelwarden.onrender.com";
+    const origin = (configuredUrl || safeReqOrigin).replace(/\/+$/, "");
 
     if (isSupabaseServerConfigured()) {
       const supabase = await createSupabaseServerClient();

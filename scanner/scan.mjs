@@ -11,6 +11,7 @@ import {
   deduplicateFindings,
   summarizeMetaEventIdCoverage,
 } from "./parsers.mjs";
+import { checkScannerRouteSafety } from "./ssrf-guard.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -424,6 +425,16 @@ async function scanDomain(browser, target) {
     locale: "en-US",
   });
   const page = await context.newPage();
+  const dnsSafeCache = new Map();
+  await context.route("**/*", async (route) => {
+    const reqUrl = route.request().url();
+    const ok = await checkScannerRouteSafety(reqUrl, dnsSafeCache);
+    if (!ok) {
+      await route.abort("blockedbyclient").catch(() => {});
+      return;
+    }
+    await route.continue().catch(() => {});
+  });
 
   let stageGA4 = [];
   let stageMeta = [];
