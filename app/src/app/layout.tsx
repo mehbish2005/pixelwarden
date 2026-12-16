@@ -30,6 +30,9 @@ export const metadata: Metadata = {
   title: "PixelWarden — Automated Ecommerce Pixel & Tracking QA",
   description:
     "Catch duplicate Meta Pixel events, missing CAPI event_ids, dropped GA4 add_to_cart & begin_checkout hits, and Consent Mode v2 blackouts across Shopify, WooCommerce, Magento, BigCommerce, and headless stores before ad spend burns.",
+  verification: {
+    google: "RmmMD5Sna62PU4NhAZVIXSK4FkYQhsEi4ts_SZ5qcrk",
+  },
 };
 
 export default function RootLayout({

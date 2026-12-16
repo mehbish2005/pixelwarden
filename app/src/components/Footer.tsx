@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { BrandMark } from "./BrandMark";
+import { CHROME_WEB_STORE_URL } from "@/lib/types";
 
 export function Footer() {
   return (
@@ -47,6 +48,16 @@ export function Footer() {
                 <Link href="/dashboard" className="hover:text-white">
                   Client Workspace
                 </Link>
+              </li>
+              <li>
+                <a
+                  href={CHROME_WEB_STORE_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="hover:text-white"
+                >
+                  Chrome Extension ↗
+                </a>
               </li>
             </ul>
           </div>

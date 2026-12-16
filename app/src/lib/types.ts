@@ -326,6 +326,9 @@ export const PLAN_LIMITS: Record<PlanTier, PlanDefinition> = {
   },
 };
 
+export const CHROME_WEB_STORE_URL =
+  "https://chromewebstore.google.com/detail/pixelwarden-%E2%80%94-shopify-eco/bhjgkaomkobibbljjfimlpjnobbjnnmj";
+
 export function normalizePlanTier(raw: unknown): PlanTier {
   const s = String(raw || "free").toLowerCase();
   if (s === "store" || s === "starter") return "starter";

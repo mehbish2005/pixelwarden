@@ -4,6 +4,7 @@ import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowRight, ArrowUpRight, Check, X } from "lucide-react";
+import { CHROME_WEB_STORE_URL } from "@/lib/types";
 
 interface TelemetryPoint {
   day: string;
@@ -325,7 +326,7 @@ export function HeroAuditStage() {
         </form>
       </div>
 
-      <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 px-3 text-[13px] text-[#737373]">
+      <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3 px-3 text-[13px] text-[#737373]">
         <span>
           Free live browser check · No signup or credit card · Tests Homepage,
           Cookie Banner, Product Page &amp; Cart
@@ -333,12 +334,23 @@ export function HeroAuditStage() {
             ? ` · ${quotaInfo.remaining24h} of ${quotaInfo.dailyLimit} audits left today`
             : ""}
         </span>
-        {error && (
+        <a
+          href={CHROME_WEB_STORE_URL}
+          target="_blank"
+          rel="noreferrer"
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[#2F2F2F] bg-[#141414] px-3.5 py-1.5 text-[12.5px] font-medium text-white transition-colors hover:border-[#737373] hover:bg-[#1C1C1C]"
+        >
+          <span>Add to Chrome — Free</span>
+          <ArrowUpRight className="h-3.5 w-3.5 text-[#A3A3A3]" strokeWidth={1.75} />
+        </a>
+      </div>
+      {error && (
+        <div className="mt-2 px-3">
           <span className="text-[13px] font-medium text-[#FB7185]" role="alert">
             {error}
           </span>
-        )}
-      </div>
+        </div>
+      )}
 
       {/* INTERACTIVE LIVE MONITOR WINDOW (92% Monochrome + 8% Emerald/Crimson Signal) */}
       <div className="mt-11 overflow-hidden rounded-[32px] border border-[#242424] bg-[#111111]">

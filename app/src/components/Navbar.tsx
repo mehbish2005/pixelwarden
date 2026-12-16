@@ -4,7 +4,7 @@ import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { ChevronDown, Menu, X } from "lucide-react";
 import { BrandMark } from "./BrandMark";
-import type { UserProfile } from "@/lib/types";
+import { CHROME_WEB_STORE_URL, type UserProfile } from "@/lib/types";
 
 interface NavbarProps {
   user?: UserProfile | null;
@@ -18,6 +18,7 @@ interface DropdownItem {
   desc: string;
   href: string;
   tag?: string;
+  external?: boolean;
 }
 
 const DROPDOWNS: Record<MenuKey, DropdownItem[]> = {
@@ -27,6 +28,13 @@ const DROPDOWNS: Record<MenuKey, DropdownItem[]> = {
       desc: "Scan any ecommerce storefront in 35 seconds with real Chromium.",
       href: "/#audit",
       tag: "Free",
+    },
+    {
+      label: "Chrome Extension",
+      desc: "Inspect Meta Pixel, GA4 & dataLayer live on any store tab.",
+      href: CHROME_WEB_STORE_URL,
+      tag: "Free",
+      external: true,
     },
     {
       label: "Tracking Bugs We Catch",
@@ -255,34 +263,54 @@ export function Navbar({ user, theme = "dark" }: NavbarProps) {
               }`}
             >
               <div className="space-y-1">
-                {DROPDOWNS[openMenu].map((item) => (
-                  <Link
-                    key={item.label}
-                    href={item.href}
-                    onClick={() => setOpenMenu(null)}
-                    className={`block rounded-2xl px-4 py-3 transition-colors ${
-                      isDark ? "hover:bg-[#202020]" : "hover:bg-[#F5F5F4]"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[13.5px] font-medium">
-                        {item.label}
-                      </span>
-                      {item.tag && (
-                        <span className="rounded-full bg-[#10B981]/15 px-2.5 py-0.5 text-[10.5px] font-semibold text-[#10B981]">
-                          {item.tag}
+                {DROPDOWNS[openMenu].map((item) => {
+                  const className = `block rounded-2xl px-4 py-3 transition-colors ${
+                    isDark ? "hover:bg-[#202020]" : "hover:bg-[#F5F5F4]"
+                  }`;
+                  const inner = (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[13.5px] font-medium">
+                          {item.label}
                         </span>
-                      )}
-                    </div>
-                    <p
-                      className={`mt-0.5 text-[12.5px] leading-snug ${
-                        isDark ? "text-[#8C8C8C]" : "text-[#52525B]"
-                      }`}
+                        {item.tag && (
+                          <span className="rounded-full bg-[#10B981]/15 px-2.5 py-0.5 text-[10.5px] font-semibold text-[#10B981]">
+                            {item.tag}
+                          </span>
+                        )}
+                      </div>
+                      <p
+                        className={`mt-0.5 text-[12.5px] leading-snug ${
+                          isDark ? "text-[#8C8C8C]" : "text-[#52525B]"
+                        }`}
+                      >
+                        {item.desc}
+                      </p>
+                    </>
+                  );
+
+                  return item.external ? (
+                    <a
+                      key={item.label}
+                      href={item.href}
+                      target="_blank"
+                      rel="noreferrer"
+                      onClick={() => setOpenMenu(null)}
+                      className={className}
                     >
-                      {item.desc}
-                    </p>
-                  </Link>
-                ))}
+                      {inner}
+                    </a>
+                  ) : (
+                    <Link
+                      key={item.label}
+                      href={item.href}
+                      onClick={() => setOpenMenu(null)}
+                      className={className}
+                    >
+                      {inner}
+                    </Link>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -392,6 +420,15 @@ export function Navbar({ user, theme = "dark" }: NavbarProps) {
                   {item.label}
                 </Link>
               ))}
+              <a
+                href={CHROME_WEB_STORE_URL}
+                target="_blank"
+                rel="noreferrer"
+                onClick={() => setMobileOpen(false)}
+                className="py-3 transition-opacity hover:opacity-70"
+              >
+                Chrome Extension (Free) ↗
+              </a>
             </nav>
             {!user && (
               <div
