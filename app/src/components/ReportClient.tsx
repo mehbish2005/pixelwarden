@@ -875,8 +875,7 @@ export function ReportClient({
                     </h2>
                   </div>
                   <a
-                    href={scan.proof_png_url}
-                    download={`${scan.domain}_pixelwarden_proof.png`}
+                    href={`/api/proofs/${encodeURIComponent(scan.id)}?download=1`}
                     className="rounded-full border border-[#D4D4D8] px-4 py-1.5 font-mono text-[11px] uppercase tracking-[0.06em] text-[#0A0A0A] hover:border-[#0A0A0A]"
                   >
                     Download high-res PNG
@@ -916,7 +915,7 @@ export function ReportClient({
                 }
                 className="inline-flex h-11 shrink-0 items-center gap-2 rounded-full border border-white bg-white px-6 text-[13px] font-semibold text-[#0A0A0A] transition-colors hover:bg-[#E5E5E5]"
               >
-                <span>Enable 24/7 monitoring</span>
+                <span>Start automated monitoring</span>
                 <ArrowRight className="h-4 w-4" strokeWidth={1.75} />
               </Link>
             </div>
