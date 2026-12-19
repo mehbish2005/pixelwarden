@@ -325,6 +325,71 @@ export function enrichBugWithPlaybook(bug: TelemetryBug): TelemetryBug {
       ],
     };
   }
+  if (bug.code.includes("GA4") && bug.code.includes("INVALID_REVENUE")) {
+    const isConversion =
+      bug.code.includes("ADD_TO_CART") ||
+      bug.code.includes("BEGIN_CHECKOUT") ||
+      bug.code.includes("PURCHASE");
+    return {
+      ...bug,
+      severity: bug.severity || (isConversion ? "critical" : "warning"),
+      plainEnglishImpact: isConversion
+        ? "GA4 dispatched an ecommerce conversion hit with a missing, zero, or non-numeric epn.value / ISO currency code—breaking GA4 revenue reporting and Google Ads value-based bidding."
+        : "GA4 dispatched a view_item hit without a positive numeric value or 3-letter ISO currency code.",
+      fixSteps: [
+        "Verify GA4 ecommerce parameters pass numeric value (e.g. 42.00, never NaN or currency-prefixed strings like '$42.00') and a valid 3-letter ISO currency code (e.g. USD, INR).",
+        "Inspect your GTM GA4 Event tag or Customer Events dataLayer mapping for ecommerce.value and ecommerce.currency.",
+      ],
+    };
+  }
+  if (bug.code === "GA4_DUPLICATE_ADD_TO_CART") {
+    return {
+      ...bug,
+      severity: bug.severity || "critical",
+      plainEnglishImpact:
+        "A single Add-to-Cart action fired multiple GA4 add_to_cart network hits, doubling reported cart volume and distorting GA4 funnel conversion rates.",
+      fixSteps: [
+        "Check whether both a native platform integration (e.g. Google & YouTube app) and a custom GTM add_to_cart tag are firing on the same cart action.",
+        "Ensure cart drawer AJAX listeners do not fire duplicate dataLayer.push({ event: 'add_to_cart' }) calls on a single click.",
+      ],
+    };
+  }
+  if (bug.code === "GTM_CONTAINER_HTTP_ERROR") {
+    return {
+      ...bug,
+      severity: bug.severity || "critical",
+      plainEnglishImpact:
+        "Google Tag Manager returned an HTTP 4xx/5xx error when loading gtm.js, preventing all GTM-managed analytics and ad tags from running on the page.",
+      fixSteps: [
+        "Confirm the GTM container ID (GTM-XXXXXXX) embedded in your site header has been published at least once in Google Tag Manager.",
+        "If using a custom server-side tagging domain, verify the DNS CNAME and SSL certificate for your first-party GTM endpoint.",
+      ],
+    };
+  }
+  if (bug.code === "DATALAYER_VIEW_ITEM_DROPPED") {
+    return {
+      ...bug,
+      severity: bug.severity || "critical",
+      plainEnglishImpact:
+        "The product page pushed view_item into window.dataLayer while GA4 was active, yet zero GA4 view_item network hit left the browser—breaking product-level funnel analytics.",
+      fixSteps: [
+        "Check your GTM Custom Event trigger name and confirm it matches the exact view_item event key pushed to window.dataLayer.",
+        "Verify your GA4 Event tag's Consent Mode settings allow firing once analytics_storage is granted.",
+      ],
+    };
+  }
+  if (bug.code === "GA4_MISSING_CONSENT_MODE_V2") {
+    return {
+      ...bug,
+      severity: bug.severity || "warning",
+      plainEnglishImpact:
+        "GA4 hits were sent without Google Consent Mode v2 (gcd) parameters. For EEA/UK ad traffic, missing Consent Mode v2 can restrict Google Ads remarketing and conversion modeling.",
+      fixSteps: [
+        "Configure your CMP (OneTrust, Cookiebot, Pandectes, Shopify Privacy) or GTM Consent Initialization tag to emit default Consent Mode v2 states (ad_storage, analytics_storage, ad_user_data, ad_personalization).",
+        "Re-run a live audit and confirm the gcd parameter appears on outbound GA4 /g/collect requests.",
+      ],
+    };
+  }
   if (bug.code.includes("MISSING_CONTENT_IDS")) {
     return {
       ...bug,
@@ -348,6 +413,267 @@ export function enrichBugWithPlaybook(bug: TelemetryBug): TelemetryBug {
       "Re-run a PixelWarden live audit after publishing your fix to confirm clean telemetry.",
     ],
   };
+}
+
+export type BugRiskCategory =
+  | "Revenue-Breaking"
+  | "Data Inflation"
+  | "Funnel Drop"
+  | "Tag Failure"
+  | "Baseline Drift"
+  | "Advisory";
+
+export interface BugPresentation {
+  title: string;
+  riskCategory: BugRiskCategory;
+  expectedBehavior: string;
+  observedBehavior: string;
+  playbookSlug: string | null;
+  impact: string;
+  fixSteps: string[];
+}
+
+export function formatStageLabel(stage: string): string {
+  const map: Record<string, string> = {
+    homepage: "Homepage",
+    product_page: "Product Page",
+    secondary_page: "Secondary Page",
+    add_to_cart: "Add to Cart",
+    checkout_initiation: "Checkout Initiation",
+    checkout: "Checkout",
+    baseline_drift: "Expected Baseline",
+    all: "Site-Wide",
+  };
+  const key = (stage || "").trim().toLowerCase();
+  if (map[key]) return map[key];
+  return key
+    .split(/[_\s-]+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ");
+}
+
+function humanizeCodeFallback(code: string): string {
+  return (code || "TRACKING_ISSUE")
+    .split("_")
+    .filter(Boolean)
+    .map((token) => {
+      if (token === "GA4" || token === "GTM" || token === "ID" || token === "IDS" || token === "HTTP" || token === "V2") {
+        return token;
+      }
+      if (token === "ADDTOCART") return "AddToCart";
+      if (token === "VIEWCONTENT") return "ViewContent";
+      if (token === "INITIATECHECKOUT") return "InitiateCheckout";
+      if (token === "PAGEVIEW") return "PageView";
+      if (token === "DATALAYER") return "DataLayer";
+      return token.charAt(0) + token.slice(1).toLowerCase();
+    })
+    .join(" ");
+}
+
+export function getBugPresentation(bug: TelemetryBug): BugPresentation {
+  const enriched = enrichBugWithPlaybook(bug);
+  const playbookMatch = BUG_PLAYBOOK.find((g) => g.code === bug.code) || null;
+  const code = (bug.code || "").toUpperCase();
+  const observedBehavior = bug.detail;
+
+  let title = playbookMatch?.title || humanizeCodeFallback(code);
+  let riskCategory: BugRiskCategory =
+    enriched.severity === "warning" ? "Advisory" : "Tag Failure";
+  let expectedBehavior =
+    "Each user action should emit exactly 1 valid, properly formatted telemetry hit matching your store's active tracking configuration.";
+
+  if (code === "GTM_CONTAINER_HTTP_ERROR") {
+    title = "Google Tag Manager container failed to load";
+    riskCategory = "Tag Failure";
+    expectedBehavior =
+      "GTM container script (gtm.js) returns HTTP 200 OK so downstream tags can initialize.";
+  } else if (code === "GA4_DUPLICATE_PAGEVIEW") {
+    title = "GA4 fired duplicate page_view events on one page load";
+    riskCategory = "Data Inflation";
+    expectedBehavior =
+      "Exactly 1 GA4 page_view hit per Measurement ID on a single page navigation.";
+  } else if (code === "META_DUPLICATE_PAGEVIEW") {
+    title = "Meta Pixel fired duplicate PageView events on one page load";
+    riskCategory = "Data Inflation";
+    expectedBehavior =
+      "Exactly 1 Meta Pixel PageView hit per Pixel ID (or paired browser + CAPI hits sharing one event_id).";
+  } else if (code === "META_DUPLICATE_VIEWCONTENT") {
+    title = "Meta Pixel fired duplicate ViewContent events on the product page";
+    riskCategory = "Data Inflation";
+    expectedBehavior =
+      "Exactly 1 Meta ViewContent hit per Pixel ID on initial product page load.";
+  } else if (code === "META_DUPLICATE_ADDTOCART") {
+    title = "Meta Pixel double-fired AddToCart on a single cart action";
+    riskCategory = "Data Inflation";
+    expectedBehavior =
+      "Exactly 1 Meta AddToCart hit per Pixel ID per verified cart addition (with a shared event_id if paired with CAPI).";
+  } else if (code === "META_DUPLICATE_INITIATECHECKOUT") {
+    title = "Meta Pixel double-fired InitiateCheckout when starting checkout";
+    riskCategory = "Data Inflation";
+    expectedBehavior =
+      "Exactly 1 Meta InitiateCheckout hit per Pixel ID when entering checkout.";
+  } else if (code === "GA4_DUPLICATE_VIEW_ITEM") {
+    title = "GA4 fired duplicate view_item events on the product page";
+    riskCategory = "Data Inflation";
+    expectedBehavior =
+      "Exactly 1 GA4 view_item hit per Measurement ID when a product page loads.";
+  } else if (code === "GA4_DUPLICATE_ADD_TO_CART") {
+    title = "GA4 double-fired add_to_cart on a single cart action";
+    riskCategory = "Data Inflation";
+    expectedBehavior =
+      "Exactly 1 GA4 add_to_cart hit per Measurement ID per verified cart addition.";
+  } else if (code === "GA4_DUPLICATE_BEGIN_CHECKOUT") {
+    title = "GA4 double-fired begin_checkout when starting checkout";
+    riskCategory = "Data Inflation";
+    expectedBehavior =
+      "Exactly 1 GA4 begin_checkout hit per Measurement ID when checkout starts.";
+  } else if (code === "META_ADDTOCART_INVALID_REVENUE") {
+    title = "Meta AddToCart sent an invalid price or currency value";
+    riskCategory = "Revenue-Breaking";
+    expectedBehavior =
+      "Meta AddToCart passes a positive numeric cd[value] (e.g. 49.00, never NaN or currency symbols) and a 3-letter ISO cd[currency] (e.g. USD, INR).";
+  } else if (code === "META_INITIATECHECKOUT_INVALID_REVENUE") {
+    title = "Meta InitiateCheckout sent an invalid checkout value or currency";
+    riskCategory = "Revenue-Breaking";
+    expectedBehavior =
+      "Meta InitiateCheckout passes a positive numeric cd[value] and a valid 3-letter ISO cd[currency].";
+  } else if (code === "META_VIEWCONTENT_INVALID_REVENUE") {
+    title = "Meta ViewContent sent a missing or invalid product price";
+    riskCategory = "Advisory";
+    expectedBehavior =
+      "Meta ViewContent includes a positive numeric cd[value] and a 3-letter ISO cd[currency] for catalog ROAS matching.";
+  } else if (code === "GA4_ADD_TO_CART_INVALID_REVENUE") {
+    title = "GA4 add_to_cart sent an invalid revenue value or currency";
+    riskCategory = "Revenue-Breaking";
+    expectedBehavior =
+      "GA4 add_to_cart includes numeric epn.value > 0 and a 3-letter ISO currency code (cu / ep.currency).";
+  } else if (code === "GA4_BEGIN_CHECKOUT_INVALID_REVENUE") {
+    title = "GA4 begin_checkout sent an invalid checkout value or currency";
+    riskCategory = "Revenue-Breaking";
+    expectedBehavior =
+      "GA4 begin_checkout includes numeric epn.value > 0 and a 3-letter ISO currency code.";
+  } else if (code === "GA4_VIEW_ITEM_INVALID_REVENUE") {
+    title = "GA4 view_item sent a missing or invalid product price";
+    riskCategory = "Advisory";
+    expectedBehavior =
+      "GA4 view_item includes a positive numeric value and 3-letter ISO currency code.";
+  } else if (code === "DATALAYER_VIEW_ITEM_DROPPED") {
+    title = "Product view pushed to dataLayer, but zero GA4 hit fired";
+    riskCategory = "Funnel Drop";
+    expectedBehavior =
+      "A dataLayer view_item push triggers a matching outbound GA4 /g/collect en=view_item request.";
+  } else if (code === "DATALAYER_ADD_TO_CART_DROPPED") {
+    title = "Add-to-cart pushed to dataLayer, but zero GA4 hit fired";
+    riskCategory = "Funnel Drop";
+    expectedBehavior =
+      "A dataLayer add_to_cart push triggers a matching outbound GA4 /g/collect en=add_to_cart request.";
+  } else if (code === "DATALAYER_BEGIN_CHECKOUT_DROPPED") {
+    title = "Checkout start pushed to dataLayer, but zero GA4 hit fired";
+    riskCategory = "Funnel Drop";
+    expectedBehavior =
+      "A dataLayer begin_checkout push dispatches a matching outbound GA4 en=begin_checkout beacon before redirect.";
+  } else if (code === "EXPECTED_GA4_PIXEL_MISSING") {
+    title = "Configured baseline GA4 tag did not fire during the audit";
+    riskCategory = "Baseline Drift";
+    expectedBehavior = `Expected GA4 Measurement ID${bug.pixelId ? ` (${bug.pixelId})` : ""} emits live collect hits on page load.`;
+  } else if (code === "EXPECTED_META_PIXEL_MISSING") {
+    title = "Configured baseline Meta Pixel did not fire during the audit";
+    riskCategory = "Baseline Drift";
+    expectedBehavior = `Expected Meta Pixel ID${bug.pixelId ? ` (${bug.pixelId})` : ""} emits live facebook.com/tr hits on page load.`;
+  } else if (code === "UNEXPECTED_PIXEL_DETECTED") {
+    title = "Unrecognized tracking ID fired outside your store baseline";
+    riskCategory = "Advisory";
+    expectedBehavior =
+      "Only authorized Measurement / Pixel IDs listed in your store baseline should fire on the storefront.";
+  } else if (code === "META_MISSING_EVENT_ID") {
+    title = "Meta conversion event fired without an event_id for CAPI deduplication";
+    riskCategory = "Advisory";
+    expectedBehavior =
+      "Browser Meta conversion hits include a non-empty eid (event_id) matching server CAPI payloads.";
+  } else if (code.includes("MISSING_CONTENT_IDS")) {
+    title = "Meta catalog event fired without product content_ids";
+    riskCategory = "Advisory";
+    expectedBehavior =
+      "Meta ViewContent / AddToCart hits include cd[content_ids] matching your Meta Commerce catalog SKUs.";
+  } else if (code === "GA4_MISSING_CONSENT_MODE_V2") {
+    title = "GA4 requests are missing Google Consent Mode v2 (gcd) signals";
+    riskCategory = "Advisory";
+    expectedBehavior =
+      "Outbound GA4 collect hits include the gcd parameter reflecting granted/denied consent states.";
+  } else if (code === "GA4_ADD_TO_CART_NOT_FIRING") {
+    title = "No browser GA4 add_to_cart hit observed after adding to cart";
+    riskCategory = "Advisory";
+    expectedBehavior =
+      "Browser GA4 emits en=add_to_cart after a confirmed cart addition (unless intentionally handled purely server-side).";
+  } else if (code === "META_ADD_TO_CART_NOT_FIRING") {
+    title = "No browser Meta AddToCart hit observed after adding to cart";
+    riskCategory = "Advisory";
+    expectedBehavior =
+      "Browser Meta Pixel emits ev=AddToCart after a confirmed cart addition (unless handled purely via server CAPI).";
+  } else if (code === "GA4_BEGIN_CHECKOUT_NOT_FIRING") {
+    title = "No browser GA4 begin_checkout hit observed when entering checkout";
+    riskCategory = "Advisory";
+    expectedBehavior =
+      "Browser GA4 emits en=begin_checkout when the shopper transitions into checkout.";
+  } else if (code === "META_BEGIN_CHECKOUT_NOT_FIRING" || code === "META_INITIATE_CHECKOUT_NOT_FIRING") {
+    title = "No browser Meta InitiateCheckout hit observed when entering checkout";
+    riskCategory = "Advisory";
+    expectedBehavior =
+      "Browser Meta Pixel emits ev=InitiateCheckout when the shopper transitions into checkout.";
+  } else if (code === "SHOPIFY_PURCHASE_TRACKING_MISMATCH") {
+    title = "Shopify orders are missing matching Purchase pixel events";
+    riskCategory = "Revenue-Breaking";
+    expectedBehavior =
+      "Every completed Shopify order fires a matching checkout_completed purchase event with order ID, value, and currency.";
+  }
+
+  return {
+    title,
+    riskCategory,
+    expectedBehavior,
+    observedBehavior,
+    playbookSlug: playbookMatch?.slug || null,
+    impact: enriched.plainEnglishImpact || "",
+    fixSteps: enriched.fixSteps || [],
+  };
+}
+
+export function buildDevTicket(
+  domain: string,
+  bug: TelemetryBug,
+  reportUrl?: string
+): string {
+  const presentation = getBugPresentation(bug);
+  const lines: string[] = [
+    `[PixelWarden Tracking Bug] ${presentation.title}`,
+    `Store: ${domain}`,
+    `Severity: ${(bug.severity || "critical").toUpperCase()} (${presentation.riskCategory})`,
+    `Diagnostic Code: ${bug.code}`,
+    ...(bug.pixelId ? [`Tag / Pixel ID: ${bug.pixelId}`] : []),
+    `Funnel Stage: ${formatStageLabel(bug.stage)}${(bug.occurrences || 1) > 1 ? ` (observed ${bug.occurrences}x)` : ""}`,
+    ...(bug.url ? [`URL Captured: ${bug.url}`] : []),
+    "",
+    `Expected: ${presentation.expectedBehavior}`,
+    `Actually Observed: ${presentation.observedBehavior}`,
+  ];
+
+  if (presentation.impact) {
+    lines.push("", `Why this matters: ${presentation.impact}`);
+  }
+
+  if (presentation.fixSteps.length > 0) {
+    lines.push("", "Fix checklist:");
+    presentation.fixSteps.forEach((step, idx) => {
+      lines.push(`${idx + 1}. ${step}`);
+    });
+  }
+
+  if (reportUrl) {
+    lines.push("", `Full live telemetry report: ${reportUrl}`);
+  }
+
+  return lines.join("\n");
 }
 
 /**

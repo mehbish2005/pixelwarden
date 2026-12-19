@@ -18,7 +18,30 @@ import {
   compareRetestAgainstBaseline,
   evaluateScanCoverage,
 } from "@/lib/diagnostics";
-import type { ScanRecord, UserProfile } from "@/lib/types";
+import {
+  buildDevTicket,
+  formatStageLabel,
+  getBugPresentation,
+  type BugRiskCategory,
+} from "@/lib/bug-playbook";
+import type { ScanRecord, TelemetryBug, UserProfile } from "@/lib/types";
+
+function getRiskPillClasses(category: BugRiskCategory): string {
+  switch (category) {
+    case "Revenue-Breaking":
+      return "border-[#FCA5A5] bg-[#FEF2F2] text-[#991B1B]";
+    case "Data Inflation":
+      return "border-[#FCD34D] bg-[#FFFBEB] text-[#92400E]";
+    case "Funnel Drop":
+      return "border-[#FDBA74] bg-[#FFF7ED] text-[#9A3412]";
+    case "Tag Failure":
+      return "border-[#D4D4D8] bg-[#F4F4F5] text-[#27272A]";
+    case "Baseline Drift":
+      return "border-[#C4B5FD] bg-[#F5F3FF] text-[#5B21B6]";
+    default:
+      return "border-[#E4E4E7] bg-white text-[#52525B]";
+  }
+}
 
 interface ReportClientProps {
   initialScan: ScanRecord;
@@ -64,6 +87,7 @@ export function ReportClient({
     initialBaselineScan
   );
   const [copied, setCopied] = useState(false);
+  const [copiedBugKey, setCopiedBugKey] = useState<string | null>(null);
   const [retesting, setRetesting] = useState(false);
   const [retestError, setRetestError] = useState<string | null>(null);
 
@@ -94,6 +118,16 @@ export function ReportClient({
     navigator.clipboard?.writeText(window.location.href).catch(() => {});
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
+  }
+
+  function handleCopyDevTicket(bug: TelemetryBug, key: string) {
+    if (typeof window === "undefined") return;
+    const ticket = buildDevTicket(scan.domain, bug, window.location.href);
+    navigator.clipboard?.writeText(ticket).catch(() => {});
+    setCopiedBugKey(key);
+    setTimeout(() => {
+      setCopiedBugKey((prev) => (prev === key ? null : prev));
+    }, 2200);
   }
 
   async function handleRetest() {
@@ -817,66 +851,145 @@ export function ReportClient({
               {/* Grouped Critical Bugs */}
               {criticalBugs.length > 0 && (
                 <div className="mt-5 space-y-5">
-                  {criticalBugs.map((bug, idx) => (
-                    <div
-                      key={`${bug.code}-${bug.pixelId || idx}`}
-                      className="overflow-hidden rounded-[26px] border border-[#E4E4E7] bg-white"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E4E4E7] bg-[#F5F5F4] px-6 py-4">
-                        <div className="flex flex-wrap items-center gap-2.5">
-                          <span className="inline-flex rounded-full border border-[#FECACA] bg-[#FEF2F2] px-3 py-0.5 font-mono text-[10px] font-semibold uppercase text-[#991B1B]">
-                            CRITICAL
-                          </span>
-                          <span className="font-mono text-[13px] font-semibold text-[#0A0A0A]">
-                            {bug.code}
-                          </span>
-                          {bug.pixelId && (
-                            <span className="rounded-full border border-[#D4D4D8] bg-white px-2.5 py-0.5 font-mono text-[11px] text-[#52525B]">
-                              Pixel: {bug.pixelId}
-                            </span>
+                  {criticalBugs.map((bug, idx) => {
+                    const bugKey = `crit-${bug.code}-${bug.pixelId || idx}`;
+                    const presentation = getBugPresentation(bug);
+                    const isTicketCopied = copiedBugKey === bugKey;
+
+                    return (
+                      <div
+                        key={bugKey}
+                        className="overflow-hidden rounded-[26px] border border-[#E4E4E7] bg-white"
+                      >
+                        <div className="flex flex-col justify-between gap-4 border-b border-[#E4E4E7] bg-[#F7F7F5] px-6 py-5 sm:flex-row sm:items-start">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="inline-flex rounded-full border border-[#FECACA] bg-[#FEF2F2] px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-[0.04em] text-[#991B1B]">
+                                CRITICAL
+                              </span>
+                              <span
+                                className={`inline-flex rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${getRiskPillClasses(
+                                  presentation.riskCategory
+                                )}`}
+                              >
+                                {presentation.riskCategory}
+                              </span>
+                              <span className="inline-flex rounded-full border border-[#E4E4E7] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#52525B]">
+                                {formatStageLabel(bug.stage)}
+                              </span>
+                              {(bug.occurrences || 1) > 1 && (
+                                <span className="rounded-full bg-[#0A0A0A] px-2.5 py-0.5 font-mono text-[10.5px] text-white">
+                                  Observed {bug.occurrences}x
+                                </span>
+                              )}
+                            </div>
+
+                            <h3 className="mt-2.5 text-[18px] font-semibold leading-snug tracking-[-0.015em] text-[#0A0A0A]">
+                              {presentation.title}
+                            </h3>
+
+                            <div className="mt-2 flex flex-wrap items-center gap-2">
+                              <span className="rounded-md border border-[#E4E4E7] bg-white px-2 py-0.5 font-mono text-[11px] text-[#737373]">
+                                {bug.code}
+                              </span>
+                              {bug.pixelId && (
+                                <span className="rounded-md border border-[#E4E4E7] bg-white px-2 py-0.5 font-mono text-[11px] text-[#52525B]">
+                                  ID: {bug.pixelId}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => handleCopyDevTicket(bug, bugKey)}
+                            className={`inline-flex shrink-0 items-center gap-1.5 self-start rounded-full border px-3.5 py-1.5 text-[12px] font-medium transition-colors print:hidden ${
+                              isTicketCopied
+                                ? "border-[#A7F3D0] bg-[#ECFDF5] text-[#065F46]"
+                                : "border-[#D4D4D8] bg-white text-[#0A0A0A] hover:border-[#0A0A0A]"
+                            }`}
+                          >
+                            {isTicketCopied ? (
+                              <>
+                                <Check className="h-3.5 w-3.5" />
+                                Copied ticket
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3.5 w-3.5" />
+                                Copy Dev Ticket
+                              </>
+                            )}
+                          </button>
+                        </div>
+
+                        <div className="p-6">
+                          {/* Expected vs. Actually Captured Evidence Diff */}
+                          <div className="grid gap-3 md:grid-cols-2">
+                            <div className="rounded-2xl border border-[#D1FAE5] bg-[#F0FDF4]/60 px-4 py-3.5">
+                              <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[#065F46]">
+                                Expected behavior
+                              </div>
+                              <p className="mt-1.5 text-[13px] leading-relaxed text-[#14532D]">
+                                {presentation.expectedBehavior}
+                              </p>
+                            </div>
+                            <div className="rounded-2xl border border-[#FECACA] bg-[#FEF2F2]/70 px-4 py-3.5">
+                              <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[#991B1B]">
+                                Actually captured
+                              </div>
+                              <p className="mt-1.5 font-mono text-[12.5px] leading-relaxed text-[#7F1D1D]">
+                                {presentation.observedBehavior}
+                              </p>
+                              {bug.url && (
+                                <p
+                                  className="mt-2 truncate font-mono text-[11px] text-[#991B1B]/80"
+                                  title={bug.url}
+                                >
+                                  URL: {bug.url}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+
+                          {presentation.impact && (
+                            <div className="mt-5 rounded-2xl border border-[#E4E4E7] bg-[#F7F7F5] px-5 py-4">
+                              <div className="text-[11.5px] font-semibold text-[#52525B]">
+                                Why this impacts reporting &amp; ad spend
+                              </div>
+                              <p className="mt-1.5 text-[14px] leading-relaxed text-[#52525B]">
+                                {presentation.impact}
+                              </p>
+                            </div>
                           )}
-                          {(bug.occurrences || 1) > 1 && (
-                            <span className="rounded-full bg-[#0A0A0A] px-2.5 py-0.5 font-mono text-[10.5px] text-white">
-                              Grouped {bug.occurrences}x
-                            </span>
+
+                          {presentation.fixSteps.length > 0 && (
+                            <div className="mt-6">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="text-[12px] font-semibold text-[#0A0A0A]">
+                                  Recommended fix steps (share with your developer)
+                                </div>
+                                {presentation.playbookSlug && (
+                                  <Link
+                                    href={`/docs/${presentation.playbookSlug}`}
+                                    className="inline-flex items-center gap-1 text-[12px] font-medium text-[#0A0A0A] underline decoration-[#D4D4D8] underline-offset-4 hover:decoration-[#0A0A0A] print:hidden"
+                                  >
+                                    Open code fix guide
+                                    <ArrowRight className="h-3.5 w-3.5" />
+                                  </Link>
+                                )}
+                              </div>
+                              <ol className="mt-2.5 list-decimal space-y-2 pl-5 text-[14px] leading-relaxed text-[#52525B]">
+                                {presentation.fixSteps.map((step, sIdx) => (
+                                  <li key={sIdx}>{step}</li>
+                                ))}
+                              </ol>
+                            </div>
                           )}
                         </div>
-                        <span className="font-mono text-[11px] uppercase tracking-[0.06em] text-[#737373]">
-                          Stage: {bug.stage}
-                        </span>
                       </div>
-
-                      <div className="p-6">
-                        <p className="font-mono text-[13px] leading-relaxed text-[#0A0A0A]">
-                          {bug.detail}
-                        </p>
-
-                        {bug.plainEnglishImpact && (
-                          <div className="mt-5 rounded-2xl border border-[#E4E4E7] bg-[#F7F7F5] px-5 py-4">
-                            <div className="text-[11.5px] font-semibold text-[#52525B]">
-                              Why this wastes ad spend
-                            </div>
-                            <p className="mt-1.5 text-[14px] leading-relaxed text-[#52525B]">
-                              {bug.plainEnglishImpact}
-                            </p>
-                          </div>
-                        )}
-
-                        {bug.fixSteps && bug.fixSteps.length > 0 && (
-                          <div className="mt-6">
-                            <div className="text-[12px] font-semibold text-[#0A0A0A]">
-                              Recommended fix steps (share with your developer)
-                            </div>
-                            <ol className="mt-2.5 list-decimal space-y-2 pl-5 text-[14px] leading-relaxed text-[#52525B]">
-                              {bug.fixSteps.map((step, sIdx) => (
-                                <li key={sIdx}>{step}</li>
-                              ))}
-                            </ol>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 
@@ -893,37 +1006,77 @@ export function ReportClient({
                     </span>
                   </summary>
                   <div className="mt-4 space-y-3 border-t border-[#E4E4E7] pt-4">
-                    {advisoryBugs.map((warn, idx) => (
-                      <div
-                        key={`${warn.code}-${warn.pixelId || idx}`}
-                        className="rounded-2xl border border-[#E4E4E7] bg-white p-4"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="rounded-full border border-[#FDE68A] bg-[#FFFBEB] px-2.5 py-0.5 font-mono text-[10px] font-medium uppercase text-[#92400E]">
-                              ADVISORY
-                            </span>
-                            <span className="font-mono text-[12.5px] font-medium text-[#0A0A0A]">
-                              {warn.code}
-                            </span>
-                            {warn.pixelId && (
-                              <span className="font-mono text-[11px] text-[#737373]">
-                                ({warn.pixelId})
-                              </span>
-                            )}
+                    {advisoryBugs.map((warn, idx) => {
+                      const warnKey = `adv-${warn.code}-${warn.pixelId || idx}`;
+                      const presentation = getBugPresentation(warn);
+                      const isTicketCopied = copiedBugKey === warnKey;
+
+                      return (
+                        <div
+                          key={warnKey}
+                          className="rounded-2xl border border-[#E4E4E7] bg-white p-4"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="rounded-full border border-[#FDE68A] bg-[#FFFBEB] px-2.5 py-0.5 font-mono text-[10px] font-medium uppercase text-[#92400E]">
+                                  ADVISORY
+                                </span>
+                                <span className="text-[11px] font-medium text-[#52525B]">
+                                  {formatStageLabel(warn.stage)}
+                                  {(warn.occurrences || 1) > 1
+                                    ? ` · ${warn.occurrences}x`
+                                    : ""}
+                                </span>
+                                {warn.pixelId && (
+                                  <span className="font-mono text-[11px] text-[#737373]">
+                                    ID: {warn.pixelId}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-1.5 text-[14px] font-semibold text-[#0A0A0A]">
+                                {presentation.title}
+                              </div>
+                              <div className="mt-0.5 font-mono text-[11px] text-[#737373]">
+                                {warn.code}
+                              </div>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => handleCopyDevTicket(warn, warnKey)}
+                              className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-3 py-1 text-[11px] font-medium transition-colors print:hidden ${
+                                isTicketCopied
+                                  ? "border-[#A7F3D0] bg-[#ECFDF5] text-[#065F46]"
+                                  : "border-[#E4E4E7] bg-[#FAFAFA] text-[#52525B] hover:border-[#0A0A0A] hover:text-[#0A0A0A]"
+                              }`}
+                            >
+                              {isTicketCopied ? (
+                                <>
+                                  <Check className="h-3 w-3" />
+                                  Copied
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-3 w-3" />
+                                  Copy ticket
+                                </>
+                              )}
+                            </button>
                           </div>
-                          <span className="font-mono text-[10.5px] uppercase text-[#737373]">
-                            {warn.stage}
-                            {(warn.occurrences || 1) > 1
-                              ? ` · ${warn.occurrences}x`
-                              : ""}
-                          </span>
+
+                          <p className="mt-2.5 font-mono text-[12px] leading-relaxed text-[#52525B]">
+                            {warn.detail}
+                          </p>
+                          <p className="mt-1.5 text-[12.5px] text-[#737373]">
+                            <span className="font-medium text-[#52525B]">
+                              Expected:
+                            </span>{" "}
+                            {presentation.expectedBehavior}
+                          </p>
                         </div>
-                        <p className="mt-2 font-mono text-[12px] text-[#52525B]">
-                          {warn.detail}
-                        </p>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </details>
               )}
