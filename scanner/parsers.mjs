@@ -48,11 +48,15 @@ export function parseGA4Request(urlStr, postData = "", timestamp = Date.now()) {
     return events;
   }
 
+  // Ignore Google Signals companion beacons (stats.g.doubleclick.net mirrors every GA4 hit and is NOT a duplicate tag)
+  if (urlObj.hostname === "stats.g.doubleclick.net") return events;
+
   const spBase = urlObj.searchParams;
   const tidBase = spBase.get("tid") || "";
+  const isGA4Path =
+    /\/g\/(?:s\/)?collect\b|\/g\/c(?:\/|$)|\/collect$/i.test(urlObj.pathname);
   const isGA4 =
-    (urlObj.pathname.includes("/g/collect") ||
-      urlObj.pathname.endsWith("/collect")) &&
+    isGA4Path &&
     (spBase.get("v") === "2" || tidBase.startsWith("G-"));
 
   if (!isGA4) return events;

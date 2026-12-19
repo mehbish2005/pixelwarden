@@ -342,3 +342,28 @@ test("SSRF redirect guard blocks loopback, cloud metadata, private LANs, and fil
   assert.equal(isBlockedScannerUrl("data:image/svg+xml,<svg></svg>"), false);
   assert.equal(isBlockedScannerUrl("about:blank"), false);
 });
+
+test("parseGA4Request captures first-party Google Tag Gateway (/g/c) and /g/s/collect beacons while rejecting non-GA4 collect", () => {
+  const gw = parseGA4Request(
+    "https://www.meatigo.com/metrics/ag/g/c?v=2&tid=G-XPENFB4WKB&en=add_to_cart&cu=INR&epn.value=159&gcd=13l3l3l3l1"
+  );
+  assert.equal(gw.length, 1);
+  assert.equal(gw[0].tid, "G-XPENFB4WKB");
+  assert.equal(gw[0].event, "add_to_cart");
+  assert.equal(gw[0].currency, "INR");
+  assert.equal(gw[0].value, "159");
+
+  const sc = parseGA4Request(
+    "https://analytics.google.com/g/s/collect?v=2&tid=G-GWQNZ9B4WE&en=page_view"
+  );
+  assert.equal(sc.length, 1);
+  assert.equal(sc[0].tid, "G-GWQNZ9B4WE");
+
+  const clarity = parseGA4Request("https://l.clarity.ms/collect");
+  assert.equal(clarity.length, 0);
+
+  const signalsMirror = parseGA4Request(
+    "https://stats.g.doubleclick.net/g/collect?v=2&tid=G-XPENFB4WKB&en=page_view"
+  );
+  assert.equal(signalsMirror.length, 0);
+});

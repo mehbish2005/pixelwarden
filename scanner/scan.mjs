@@ -85,30 +85,75 @@ async function findRealProductUrl(page) {
     const host = location.hostname.replace(/^www\./, "");
     const badSlug =
       /(gift[-_]?card|e[-_]?gift|digital[-_]?gift|rise[-_]?ai|sample|warranty|shipping[-_]?protection|route[-_]?protection|donation|tip)/i;
+    const nonProductPath =
+      /^\/(?:$|cart|checkout|checkouts|account|login|signin|sign-in|register|signup|search|wishlist|terms|terms-conditions|privacy|privacy-policy|policy|policies|refund|shipping|return|contact|about|faq|blog|blogs|news|careers|pages|help|support|track|orders|buy-again|stores|locations|category|categories|collections?\/?$)/i;
+    const priceRe =
+      /(?:₹|\$|€|£|¥|Rs\.?\s*|INR\s*|USD\s*|AED\s*|CAD\s*|AUD\s*)\s*\d/i;
+    const addTextRe = /\b(?:add|add to cart|add to bag|add to basket|buy now)\b/i;
+
+    const findCardContainer = (a) => {
+      let el = a;
+      for (let d = 0; d < 5 && el && el.parentElement; d++) {
+        el = el.parentElement;
+        if (el === document.body || el.tagName === "MAIN" || el.tagName === "SECTION") break;
+        const txt = (el.innerText || "").trim();
+        if (txt.length > 0 && txt.length <= 500 && el.querySelector("img")) {
+          if (priceRe.test(txt) || addTextRe.test(txt)) return el;
+        }
+      }
+      return null;
+    };
 
     const scoreLink = (a) => {
       try {
         const u = new URL(a.href, location.href);
+        if (!/^https?:$/i.test(u.protocol)) return null;
         if (!u.hostname.replace(/^www\./, "").endsWith(host)) return null;
+        if (nonProductPath.test(u.pathname)) return null;
+        if (badSlug.test(u.pathname)) return null;
+
         const isPlatformProductLink =
           a.matches(
             ".woocommerce-LoopProduct-link, .product-item-link, .card-figure a, [data-product-id] a, [itemtype*='Product'] a"
           );
         const matchesSlug =
-          /\/products\/[^/?#]+|\/product\/[^/?#]+|\/p\/[^/?#]+|\/item\/[^/?#]+/i.test(
+          /\/products\/[^/?#]+|\/product\/[^/?#]+|\/p\/[^/?#]+|\/item\/[^/?#]+|\/dp\/[^/?#]+|\/pd\/[^/?#]+/i.test(
             u.pathname
           );
-        if (!matchesSlug && !isPlatformProductLink) {
+
+        const inHeaderFooter = !!a.closest("header, footer, nav");
+        let isCardProduct = false;
+        let cardHasPrice = false;
+        let cardHasAdd = false;
+        if (!matchesSlug && !isPlatformProductLink && !inHeaderFooter) {
+          const segments = u.pathname.split("/").filter(Boolean);
+          const card = findCardContainer(a);
+          if (card && segments.length >= 1) {
+            const cardTxt = (card.innerText || "").trim();
+            cardHasPrice = priceRe.test(cardTxt);
+            cardHasAdd = addTextRe.test(cardTxt);
+            // Require either a deep slug (>=2 segments) OR both price + image/add inside a real product card
+            if (segments.length >= 2 || (cardHasPrice && (cardHasAdd || segments[0].includes("-")))) {
+              isCardProduct = true;
+            }
+          }
+        }
+
+        if (!matchesSlug && !isPlatformProductLink && !isCardProduct) {
           return null;
         }
-        if (badSlug.test(u.pathname)) return null;
+
         const inMain = !!a.closest("main, [role='main'], .main-content, #MainContent");
-        const inHeaderFooter = !!a.closest("header, footer, nav");
+        const segments = u.pathname.split("/").filter(Boolean);
         const score =
-          (matchesSlug ? 6 : 3) +
-          (isPlatformProductLink ? 4 : 0) +
-          (inMain ? 10 : 0) +
-          (inHeaderFooter ? -5 : 2);
+          (matchesSlug ? 12 : 0) +
+          (isPlatformProductLink ? 8 : 0) +
+          (isCardProduct ? 6 : 0) +
+          (cardHasPrice ? 4 : 0) +
+          (cardHasAdd ? 3 : 0) +
+          (segments.length >= 2 ? 3 : 0) +
+          (inMain ? 8 : 0) +
+          (inHeaderFooter ? -10 : 2);
         return { href: u.href, score };
       } catch {
         return null;
@@ -120,7 +165,29 @@ async function findRealProductUrl(page) {
       .filter(Boolean)
       .sort((a, b) => b.score - a.score);
 
-    return scored[0]?.href || "";
+    if (scored[0]?.href) return scored[0].href;
+
+    // Fallback: inspect JSON-LD for an explicit schema.org Product URL
+    for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
+      try {
+        const parsed = JSON.parse(s.textContent || "");
+        const nodes = Array.isArray(parsed)
+          ? parsed
+          : Array.isArray(parsed?.["@graph"])
+          ? parsed["@graph"]
+          : [parsed];
+        for (const n of nodes) {
+          if (n && String(n["@type"] || "").toLowerCase() === "product" && typeof n.url === "string") {
+            const u = new URL(n.url, location.href);
+            if (u.hostname.replace(/^www\./, "").endsWith(host) && !badSlug.test(u.pathname)) {
+              return u.href;
+            }
+          }
+        }
+      } catch {}
+    }
+
+    return "";
   });
 }
 
@@ -176,12 +243,18 @@ async function tryAddToCart(page, onCartApiHitRef) {
     'input#form-action-addToCart:not([disabled])',
     // Webflow Ecommerce
     '[data-node-type="commerce-add-to-cart-button"]:not([disabled])',
-    // Headless / Custom React / Next.js
+    // Headless / Custom React / Next.js / D2C SPAs
     'button[data-testid*="add-to-cart" i]:not([disabled])',
+    '[data-action*="add-to-cart" i]:not([disabled])',
     'button:has-text("Add to Cart"):not([disabled])',
     'button:has-text("Add to Bag"):not([disabled])',
+    'button:has-text("Add to Basket"):not([disabled])',
     'button:has-text("ADD TO CART"):not([disabled])',
     'button:has-text("ADD TO BAG"):not([disabled])',
+    'button:has-text("ADD TO BASKET"):not([disabled])',
+    '.add-to-cart:not([disabled])',
+    '[class*="add-to-cart" i]:not([disabled])',
+    '[class*="addToCart" i]:not([disabled])',
   ];
 
   let clickedSelector = null;
@@ -200,6 +273,26 @@ async function tryAddToCart(page, onCartApiHitRef) {
       }
     } catch {
       // try next selector
+    }
+  }
+
+  // Final SPA fallback: visible clickable control whose exact text is "ADD" or "+ ADD"
+  if (!clickedSelector) {
+    for (const exactLabel of ["ADD", "Add", "+ ADD", "+ Add"]) {
+      try {
+        const el = page.locator(`button:text-is("${exactLabel}"), [role="button"]:text-is("${exactLabel}"), div:text-is("${exactLabel}")`).first();
+        if (await el.isVisible({ timeout: 500 })) {
+          const box = await el.boundingBox().catch(() => null);
+          if (box && box.width >= 36 && box.height >= 20) {
+            await el.scrollIntoViewIfNeeded().catch(() => {});
+            await el.click({ timeout: 4000 });
+            clickedSelector = `exact:${exactLabel}`;
+            break;
+          }
+        }
+      } catch {
+        // try next
+      }
     }
   }
 
@@ -233,8 +326,12 @@ async function tryCheckoutInitiation(page) {
   const checkoutSelectors = [
     'button[name="checkout"]:not([disabled])',
     'a[href*="/checkout"]',
+    'button:has-text("Proceed to Checkout"):not([disabled])',
+    'button:has-text("Go to Checkout"):not([disabled])',
     'button:has-text("Check out"):not([disabled])',
     'button:has-text("Checkout"):not([disabled])',
+    'a:has-text("Proceed to Checkout")',
+    'a:has-text("Checkout")',
     '.cart__checkout-button:not([disabled])',
     '.checkout-button:not([disabled])',
   ];
@@ -464,18 +561,28 @@ async function scanDomain(browser, target) {
     ) {
       stageGtmErrors.push({ url, status });
     }
-    if (
-      status >= 200 &&
-      status < 300 &&
+    const reqMethod = res.request().method();
+    const isStaticAsset = /\.(?:svg|png|jpe?g|webp|gif|ico|css|js|woff2?|ttf)(?:\?|$)/i.test(url);
+    let postBody = "";
+    if (!isStaticAsset && (reqMethod === "POST" || reqMethod === "PUT")) {
+      try {
+        postBody = res.request().postData() || "";
+      } catch {}
+    }
+    const isCartApiUrl =
+      !isStaticAsset &&
       (/\/cart\/add(\.js)?(\?|$)/i.test(url) ||
         /wc-ajax=add_to_cart/i.test(url) ||
         /\/wp-json\/wc\/store\/.*cart\/add-item/i.test(url) ||
         /\/checkout\/cart\/add/i.test(url) ||
         /\/remote\/v1\/cart\/add/i.test(url) ||
         /\/api\/storefront\/carts/i.test(url) ||
-        /\/api\/.*cart.*add/i.test(url) ||
-        /graphql.*cartLinesAdd/i.test(url))
-    ) {
+        /\/api\/.*(?:cart|bag|basket).*(?:add|item|create|update)/i.test(url) ||
+        /(?:graphql|gql).*(?:cartLinesAdd|createCart|cartCreate|addToCart|addItemToCart|addProductsToCart)/i.test(url));
+    const isCartGraphqlBody =
+      Boolean(postBody) &&
+      /(?:mutation|operationName|queryName)[\s\S]{0,160}(?:createCart|cartCreate|cartLinesAdd|addToCart|addItemToCart|addCartLines|addProductsToCart)/i.test(postBody);
+    if (status >= 200 && status < 300 && (isCartApiUrl || isCartGraphqlBody)) {
       cartApiHitRef.hit = true;
       cartApiHitRef.url = url.slice(0, 120);
     }
