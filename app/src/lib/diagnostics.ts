@@ -376,9 +376,13 @@ function hasSpecificProductPath(productUrl: string | undefined, domain: string):
 export interface CoverageEvaluation {
   verdict: DiagnosticVerdict;
   storeHealthStatus: StoreHealthStatus;
+  siteType: "ecommerce" | "website";
+  botBlocked: boolean;
   homepageLoaded: boolean;
   pixelsDetected: boolean;
+  totalTagHitCount: number;
   productPageVerified: boolean;
+  secondaryPageVerified: boolean;
   cartMutationVerified: boolean;
   checkoutInitiated?: boolean;
   criticalCount: number;
@@ -389,9 +393,9 @@ export interface CoverageEvaluation {
 }
 
 /**
- * Honest Funnel Coverage Evaluator:
- * Guarantees a scan NEVER displays a fake green "PASS" when a site had no pixels,
- * no product page, or no verified Add-to-Cart mutation (e.g. example.com or bot-blocked sites).
+ * Honest Coverage Evaluator (Adaptive for Ecommerce Storefronts AND General Websites):
+ * Guarantees a scan NEVER displays a fake green "PASS" when a site had no observed tags,
+ * was blocked by a bot/WAF wall, or (for ecommerce) failed product/cart verification.
  */
 export function evaluateScanCoverage(
   scan: Pick<ScanRecord, "domain" | "status" | "summary" | "bugs" | "bug_count">
@@ -403,15 +407,33 @@ export function evaluateScanCoverage(
     scan.bugs && scan.bugs.length > 0 ? criticalBugs.length : scan.bug_count || 0;
   const advisoryCount = advisoryBugs.length;
 
-  const homepageLoaded = scan.status === "completed";
+  const siteType: "ecommerce" | "website" =
+    summary?.siteType === "website" ? "website" : "ecommerce";
+  const botBlocked = Boolean(summary?.botBlocked);
+  const homepageLoaded = scan.status === "completed" && !botBlocked;
+
+  const totalTagHitCount = summary
+    ? (summary.ga4HitCount || 0) +
+      (summary.metaHitCount || 0) +
+      (summary.tiktokHitCount || 0) +
+      (summary.googleAdsHitCount || 0) +
+      (summary.pinterestHitCount || 0) +
+      (summary.snapchatHitCount || 0) +
+      (summary.klaviyoHitCount || 0) +
+      (summary.linkedinHitCount || 0)
+    : 0;
+
   const pixelsDetected = Boolean(
     summary &&
-      (summary.ga4HitCount > 0 ||
-        summary.metaHitCount > 0 ||
-        summary.tiktokHitCount > 0 ||
+      (totalTagHitCount > 0 ||
         summary.ga4Ids.length > 0 ||
         summary.metaIds.length > 0 ||
-        summary.tiktokIds.length > 0)
+        summary.tiktokIds.length > 0 ||
+        (summary.googleAdsIds?.length || 0) > 0 ||
+        (summary.pinterestIds?.length || 0) > 0 ||
+        (summary.snapchatIds?.length || 0) > 0 ||
+        (summary.klaviyoIds?.length || 0) > 0 ||
+        (summary.linkedinIds?.length || 0) > 0)
   );
   const productPageVerified = Boolean(
     summary &&
@@ -419,21 +441,61 @@ export function evaluateScanCoverage(
         (summary.productFound !== false &&
           hasSpecificProductPath(summary.productUrl, scan.domain)))
   );
+  const secondaryPageVerified = Boolean(summary?.secondaryPageVerified);
   const cartMutationVerified = Boolean(summary?.atcConfirmed);
   const checkoutInitiated = Boolean(summary?.checkoutConfirmed);
 
+  if (botBlocked) {
+    return {
+      verdict: "unverified",
+      storeHealthStatus: "warn",
+      siteType,
+      botBlocked: true,
+      homepageLoaded: false,
+      pixelsDetected,
+      totalTagHitCount,
+      productPageVerified: false,
+      secondaryPageVerified: false,
+      cartMutationVerified: false,
+      checkoutInitiated: false,
+      criticalCount,
+      advisoryCount,
+      missingSteps: [
+        summary?.botBlockReason || "Automated WAF / CAPTCHA challenge blocked external headless inspection",
+      ],
+      headline: "BOT PROTECTION DETECTED · VERIFY IN CHROME EXTENSION",
+      explanation: `${scan.domain} presented an automated bot/WAF challenge (${
+        summary?.botBlockReason || "Cloudflare / WAF"
+      }), preventing external headless Chromium from loading storefront scripts. Open ${scan.domain} directly in Chrome with the free PixelWarden extension to inspect live tags without bot blocks.`,
+    };
+  }
+
   const missingSteps: string[] = [];
-  if (!pixelsDetected) missingSteps.push("No GA4, Meta, or TikTok tracking requests observed");
-  if (!productPageVerified) missingSteps.push("No ecommerce product page URL discovered");
-  if (!cartMutationVerified) missingSteps.push("Add-to-Cart mutation was not confirmed");
+  if (!pixelsDetected) {
+    missingSteps.push(
+      "No GA4, Meta, Google Ads, TikTok, Pinterest, Snapchat, Klaviyo, or LinkedIn tracking requests observed"
+    );
+  }
+  if (siteType === "website") {
+    if (!secondaryPageVerified) {
+      missingSteps.push("Secondary internal page navigation was not verified");
+    }
+  } else {
+    if (!productPageVerified) missingSteps.push("No ecommerce product page URL discovered");
+    if (!cartMutationVerified) missingSteps.push("Add-to-Cart mutation was not confirmed");
+  }
 
   if (criticalCount > 0) {
     return {
       verdict: "fail",
       storeHealthStatus: "fail",
+      siteType,
+      botBlocked: false,
       homepageLoaded,
       pixelsDetected,
+      totalTagHitCount,
       productPageVerified,
+      secondaryPageVerified,
       cartMutationVerified,
       checkoutInitiated,
       criticalCount,
@@ -445,13 +507,81 @@ export function evaluateScanCoverage(
     };
   }
 
+  if (siteType === "website") {
+    if (pixelsDetected && secondaryPageVerified) {
+      return {
+        verdict: "pass",
+        storeHealthStatus: "pass",
+        siteType: "website",
+        botBlocked: false,
+        homepageLoaded,
+        pixelsDetected,
+        totalTagHitCount,
+        productPageVerified: false,
+        secondaryPageVerified: true,
+        cartMutationVerified: false,
+        checkoutInitiated: false,
+        criticalCount: 0,
+        advisoryCount,
+        missingSteps: [],
+        headline: "VERIFIED PASS · 0 CRITICAL ISSUES",
+        explanation:
+          "PixelWarden verified your homepage, cookie consent state, and multi-page navigation across observed ad and analytics tags with zero critical defects.",
+      };
+    }
+    if (pixelsDetected) {
+      return {
+        verdict: "partial",
+        storeHealthStatus: "warn",
+        siteType: "website",
+        botBlocked: false,
+        homepageLoaded,
+        pixelsDetected,
+        totalTagHitCount,
+        productPageVerified: false,
+        secondaryPageVerified: false,
+        cartMutationVerified: false,
+        checkoutInitiated: false,
+        criticalCount: 0,
+        advisoryCount,
+        missingSteps,
+        headline: "PARTIAL CHECK · SINGLE PAGE VERIFIED",
+        explanation:
+          "Tracking tags fired cleanly on the homepage with zero critical issues, but a secondary internal page could not be verified automatically.",
+      };
+    }
+    return {
+      verdict: "unverified",
+      storeHealthStatus: "warn",
+      siteType: "website",
+      botBlocked: false,
+      homepageLoaded,
+      pixelsDetected: false,
+      totalTagHitCount: 0,
+      productPageVerified: false,
+      secondaryPageVerified,
+      cartMutationVerified: false,
+      checkoutInitiated: false,
+      criticalCount: 0,
+      advisoryCount,
+      missingSteps,
+      headline: "NO TRACKING TAGS OBSERVED",
+      explanation:
+        "PixelWarden loaded this website cleanly, but no GA4, Meta, Google Ads, LinkedIn, TikTok, Pinterest, Snapchat, or Klaviyo network beacons were observed. Confirm whether tracking is intentionally omitted, gated behind a consent banner, or server-side only.",
+    };
+  }
+
   if (pixelsDetected && productPageVerified && cartMutationVerified) {
     return {
       verdict: "pass",
       storeHealthStatus: "pass",
+      siteType: "ecommerce",
+      botBlocked: false,
       homepageLoaded,
       pixelsDetected,
+      totalTagHitCount,
       productPageVerified,
+      secondaryPageVerified: false,
       cartMutationVerified,
       checkoutInitiated,
       criticalCount: 0,
@@ -467,9 +597,13 @@ export function evaluateScanCoverage(
     return {
       verdict: "partial",
       storeHealthStatus: "warn",
+      siteType: "ecommerce",
+      botBlocked: false,
       homepageLoaded,
       pixelsDetected,
+      totalTagHitCount,
       productPageVerified,
+      secondaryPageVerified: false,
       cartMutationVerified,
       checkoutInitiated,
       criticalCount: 0,
@@ -484,9 +618,13 @@ export function evaluateScanCoverage(
   return {
     verdict: "unverified",
     storeHealthStatus: "warn",
+    siteType: "ecommerce",
+    botBlocked: false,
     homepageLoaded,
     pixelsDetected: false,
+    totalTagHitCount: 0,
     productPageVerified,
+    secondaryPageVerified: false,
     cartMutationVerified,
     checkoutInitiated,
     criticalCount: 0,
@@ -494,6 +632,6 @@ export function evaluateScanCoverage(
     missingSteps,
     headline: "NOT TESTED · NO PIXELS OR FUNNEL OBSERVED",
     explanation:
-      "No GA4, Meta Pixel, or TikTok tracking traffic and no verified store checkout funnel were observed on this domain. This is not a passing audit—confirm the domain is an active ecommerce storefront and that bot-protection or geo-blocking did not suppress scripts.",
+      "No ad or analytics tracking traffic and no verified store checkout funnel were observed on this domain. Confirm the domain is an active storefront and that consent or bot-protection did not suppress scripts.",
   };
 }

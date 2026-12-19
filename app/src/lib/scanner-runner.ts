@@ -212,22 +212,45 @@ export async function dispatchLiveScan(params: {
       );
 
       const summary: ScanSummary = {
+        siteType: rec.siteType || "ecommerce",
+        detectedPlatform: rec.detectedPlatform || "",
+        botBlocked: Boolean(rec.botBlocked),
+        botBlockReason: rec.botBlockReason || "",
         ga4Ids: rec.ga4Ids || [],
         metaIds: rec.metaIds || [],
         tiktokIds: rec.tiktokIds || [],
+        googleAdsIds: rec.googleAdsIds || [],
+        pinterestIds: rec.pinterestIds || [],
+        snapchatIds: rec.snapchatIds || [],
+        klaviyoIds: rec.klaviyoIds || [],
+        linkedinIds: rec.linkedinIds || [],
         ga4HitCount: rec.ga4HitCount || 0,
         metaHitCount: rec.metaHitCount || 0,
         tiktokHitCount: rec.tiktokHitCount || 0,
+        googleAdsHitCount: rec.googleAdsHitCount || 0,
+        pinterestHitCount: rec.pinterestHitCount || 0,
+        snapchatHitCount: rec.snapchatHitCount || 0,
+        klaviyoHitCount: rec.klaviyoHitCount || 0,
+        linkedinHitCount: rec.linkedinHitCount || 0,
         productFound:
           typeof rec.productFound === "boolean"
             ? rec.productFound
             : Boolean(rec.productUrl),
+        secondaryPageUrl: rec.secondaryPageUrl || "",
+        secondaryPageVerified: Boolean(rec.secondaryPageVerified),
         atcConfirmed: Boolean(rec.atcConfirmed),
         atcMethod: rec.atcMethod || "Not confirmed",
+        checkoutConfirmed: Boolean(rec.checkoutConfirmed),
+        checkoutGate: rec.checkoutGate || "",
+        checkoutMethod: rec.checkoutMethod || "Not triggered",
+        checkoutUrl: rec.checkoutUrl || "",
+        metaEventIdCount: Number(rec.metaEventIdCount || 0),
+        metaConversionEventCount: Number(rec.metaConversionEventCount || 0),
         consentAccepted: rec.consentAccepted || "No blocking CMP banner",
         productUrl: rec.productUrl || "",
         ga4SampleHits: rec.ga4SampleHits || [],
         metaSampleHits: rec.metaSampleHits || [],
+        extraSampleHits: rec.extraSampleHits || [],
         warnings: (rec.warnings || []).map((w: string | TelemetryBug) =>
           typeof w === "string" ? w : `${w.code}: ${w.detail}`
         ),

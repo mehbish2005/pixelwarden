@@ -515,99 +515,147 @@ export function ReportClient({
               </div>
             )}
 
-            {/* HONEST FUNNEL COVERAGE CHECKLIST — NEVER HIDES UNTESTED STEPS */}
-            <div className="mb-6 rounded-[26px] border border-[#E4E4E7] bg-[#F5F5F4] p-5 sm:p-6">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[13px] font-semibold text-[#0A0A0A]">
-                  Funnel Test Coverage
-                </span>
-                <span className="font-mono text-[11.5px] text-[#52525B]">
-                  {
-                    [
-                      coverage.homepageLoaded,
-                      coverage.pixelsDetected,
-                      coverage.productPageVerified,
-                      coverage.cartMutationVerified,
-                    ].filter(Boolean).length
-                  }
-                  /4 stages verified
-                </span>
-              </div>
-              <div
-                className={`mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 ${
-                  typeof scan.summary?.checkoutConfirmed === "boolean"
-                    ? "lg:grid-cols-5"
-                    : "lg:grid-cols-4"
-                }`}
-              >
-                {[
-                  {
-                    label: "Homepage loaded",
-                    ok: coverage.homepageLoaded,
-                    sub: "Public HTTPS DOM rendered",
-                  },
-                  {
-                    label: "Pixels observed",
-                    ok: coverage.pixelsDetected,
-                    sub: coverage.pixelsDetected
-                      ? `${(scan.summary?.ga4HitCount || 0) + (scan.summary?.metaHitCount || 0) + (scan.summary?.tiktokHitCount || 0)} hits captured`
-                      : "0 GA4/Meta/TikTok hits",
-                  },
-                  {
-                    label: "Product page tested",
-                    ok: coverage.productPageVerified,
-                    sub: coverage.productPageVerified
-                      ? "Live SKU page loaded"
-                      : "No product URL detected",
-                  },
-                  {
-                    label: "Cart mutation confirmed",
-                    ok: coverage.cartMutationVerified,
-                    sub: coverage.cartMutationVerified
-                      ? scan.summary?.atcMethod || "HTTP 200 confirmed"
-                      : "Add-to-Cart not confirmed",
-                  },
-                  ...(typeof scan.summary?.checkoutConfirmed === "boolean"
-                    ? [
-                        {
-                          label: "Checkout initiated",
-                          ok: Boolean(scan.summary.checkoutConfirmed),
-                          sub: scan.summary.checkoutConfirmed
-                            ? scan.summary.checkoutMethod || "Stopped before payment"
-                            : "Checkout boundary not reached",
-                        },
-                      ]
-                    : []),
-                ].map((stage) => (
-                  <div
-                    key={stage.label}
-                    className="flex items-start gap-3 rounded-2xl border border-[#E4E4E7] bg-white px-4 py-3.5"
-                  >
-                    <span
-                      className={`mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full ${
-                        stage.ok
-                          ? "bg-[#ECFDF5] text-[#059669]"
-                          : "bg-[#FEF3C7] text-[#B45309]"
-                      }`}
-                    >
-                      {stage.ok ? (
-                        <Check className="h-3 w-3" strokeWidth={2.5} />
-                      ) : (
-                        <X className="h-3 w-3" strokeWidth={2.5} />
+            {/* HONEST ADAPTIVE COVERAGE CHECKLIST — ECOMMERCE FUNNEL OR GENERAL WEBSITE */}
+            {(() => {
+              const isWebsite = coverage.siteType === "website";
+              const stages = isWebsite
+                ? [
+                    {
+                      label: "Homepage loaded",
+                      ok: coverage.homepageLoaded,
+                      sub: coverage.botBlocked
+                        ? scan.summary?.botBlockReason || "WAF / Bot challenge"
+                        : "Public HTTPS DOM rendered",
+                    },
+                    {
+                      label: "Tracking tags observed",
+                      ok: coverage.pixelsDetected,
+                      sub: coverage.pixelsDetected
+                        ? `${coverage.totalTagHitCount} hits captured`
+                        : "0 ad/analytics hits",
+                    },
+                    {
+                      label: "Secondary page tested",
+                      ok: coverage.secondaryPageVerified,
+                      sub: coverage.secondaryPageVerified
+                        ? scan.summary?.secondaryPageUrl?.replace(/^https?:\/\/[^/]+/, "") ||
+                          "Internal page loaded"
+                        : "No internal page verified",
+                    },
+                    {
+                      label: "Consent & GTM checked",
+                      ok: coverage.homepageLoaded,
+                      sub: scan.summary?.consentAccepted || "No blocking CMP banner",
+                    },
+                  ]
+                : [
+                    {
+                      label: "Homepage loaded",
+                      ok: coverage.homepageLoaded,
+                      sub: coverage.botBlocked
+                        ? scan.summary?.botBlockReason || "WAF / Bot challenge"
+                        : "Public HTTPS DOM rendered",
+                    },
+                    {
+                      label: "Pixels observed",
+                      ok: coverage.pixelsDetected,
+                      sub: coverage.pixelsDetected
+                        ? `${coverage.totalTagHitCount} hits captured`
+                        : "0 ad/analytics hits",
+                    },
+                    {
+                      label: "Product page tested",
+                      ok: coverage.productPageVerified,
+                      sub: coverage.productPageVerified
+                        ? "Live SKU page loaded"
+                        : "No product URL detected",
+                    },
+                    {
+                      label: "Cart mutation confirmed",
+                      ok: coverage.cartMutationVerified,
+                      sub: coverage.cartMutationVerified
+                        ? scan.summary?.atcMethod || "HTTP 200 confirmed"
+                        : "Add-to-Cart not confirmed",
+                    },
+                    ...(typeof scan.summary?.checkoutConfirmed === "boolean"
+                      ? [
+                          {
+                            label: "Checkout initiated",
+                            ok: Boolean(scan.summary.checkoutConfirmed),
+                            sub: scan.summary.checkoutConfirmed
+                              ? scan.summary.checkoutMethod || "Stopped before payment"
+                              : scan.summary.checkoutGate === "otp_login_required"
+                                ? "OTP / Login gate (verify in Extension)"
+                                : "Checkout boundary not reached",
+                          },
+                        ]
+                      : []),
+                  ];
+              const coreVerifiedCount = isWebsite
+                ? stages.filter((s) => s.ok).length
+                : [
+                    coverage.homepageLoaded,
+                    coverage.pixelsDetected,
+                    coverage.productPageVerified,
+                    coverage.cartMutationVerified,
+                  ].filter(Boolean).length;
+
+              return (
+                <div className="mb-6 rounded-[26px] border border-[#E4E4E7] bg-[#F5F5F4] p-5 sm:p-6">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[13px] font-semibold text-[#0A0A0A]">
+                        {isWebsite
+                          ? "Website Multi-Page Tag Coverage"
+                          : "Funnel Test Coverage"}
+                      </span>
+                      {scan.summary?.detectedPlatform && (
+                        <span className="rounded-full border border-[#D4D4D8] bg-white px-2.5 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-[#52525B]">
+                          {scan.summary.detectedPlatform}
+                        </span>
                       )}
-                    </span>
-                    <div className="min-w-0">
-                      <div className="text-[13px] font-medium text-[#0A0A0A]">
-                        {stage.label}
-                      </div>
-                      <div className="truncate font-mono text-[11px] text-[#737373]">
-                        {stage.sub}
-                      </div>
                     </div>
+                    <span className="font-mono text-[11.5px] text-[#52525B]">
+                      {coreVerifiedCount}/4 stages verified
+                    </span>
                   </div>
-                ))}
-              </div>
-            </div>
+                  <div
+                    className={`mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 ${
+                      stages.length >= 5 ? "lg:grid-cols-5" : "lg:grid-cols-4"
+                    }`}
+                  >
+                    {stages.map((stage) => (
+                      <div
+                        key={stage.label}
+                        className="flex items-start gap-3 rounded-2xl border border-[#E4E4E7] bg-white px-4 py-3.5"
+                      >
+                        <span
+                          className={`mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full ${
+                            stage.ok
+                              ? "bg-[#ECFDF5] text-[#059669]"
+                              : "bg-[#FEF3C7] text-[#B45309]"
+                          }`}
+                        >
+                          {stage.ok ? (
+                            <Check className="h-3 w-3" strokeWidth={2.5} />
+                          ) : (
+                            <X className="h-3 w-3" strokeWidth={2.5} />
+                          )}
+                        </span>
+                        <div className="min-w-0">
+                          <div className="text-[13px] font-medium text-[#0A0A0A]">
+                            {stage.label}
+                          </div>
+                          <div className="truncate font-mono text-[11px] text-[#737373]">
+                            {stage.sub}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* Summary Telemetry Strip */}
             {scan.summary && (
@@ -646,13 +694,24 @@ export function ReportClient({
 
                 <div className="rounded-[24px] border border-[#E4E4E7] bg-white p-6">
                   <div className="font-mono text-[10px] uppercase tracking-[0.1em] text-[#737373]">
-                    Cart Mutation
+                    {coverage.siteType === "website"
+                      ? "Multi-Page Audit"
+                      : "Cart Mutation"}
                   </div>
                   <div className="mt-2 font-mono text-[15px] font-medium text-[#0A0A0A]">
-                    {scan.summary.atcConfirmed ? "VERIFIED" : "NOT CONFIRMED"}
+                    {coverage.siteType === "website"
+                      ? coverage.secondaryPageVerified
+                        ? "2 PAGES VERIFIED"
+                        : "HOMEPAGE ONLY"
+                      : scan.summary.atcConfirmed
+                        ? "VERIFIED"
+                        : "NOT CONFIRMED"}
                   </div>
                   <div className="mt-1 truncate text-[12px] text-[#737373]">
-                    {scan.summary.atcMethod || "No cart trigger observed"}
+                    {coverage.siteType === "website"
+                      ? scan.summary.secondaryPageUrl?.replace(/^https?:\/\/[^/]+/, "") ||
+                        "No internal page loaded"
+                      : scan.summary.atcMethod || "No cart trigger observed"}
                   </div>
                 </div>
 
@@ -670,6 +729,37 @@ export function ReportClient({
               </div>
             )}
 
+            {/* Additional Observed Ad & Retention Platforms (Evidence-Only) */}
+            {scan.summary &&
+              (() => {
+                const extras = [
+                  { label: "Google Ads", ids: scan.summary.googleAdsIds || [], count: scan.summary.googleAdsHitCount || 0 },
+                  { label: "TikTok", ids: scan.summary.tiktokIds || [], count: scan.summary.tiktokHitCount || 0 },
+                  { label: "LinkedIn", ids: scan.summary.linkedinIds || [], count: scan.summary.linkedinHitCount || 0 },
+                  { label: "Pinterest", ids: scan.summary.pinterestIds || [], count: scan.summary.pinterestHitCount || 0 },
+                  { label: "Snapchat", ids: scan.summary.snapchatIds || [], count: scan.summary.snapchatHitCount || 0 },
+                  { label: "Klaviyo", ids: scan.summary.klaviyoIds || [], count: scan.summary.klaviyoHitCount || 0 },
+                ].filter((p) => p.count > 0 || p.ids.length > 0);
+                if (extras.length === 0) return null;
+                return (
+                  <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-[22px] border border-[#E4E4E7] bg-white px-5 py-3.5">
+                    <span className="font-mono text-[10.5px] uppercase tracking-[0.1em] text-[#737373]">
+                      Additional Ad &amp; Retention Tags Observed
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {extras.map((p) => (
+                        <span
+                          key={p.label}
+                          className="rounded-full border border-[#E4E4E7] bg-[#F5F5F4] px-3 py-1 font-mono text-[11.5px] text-[#0A0A0A]"
+                        >
+                          {p.label}: {p.ids.slice(0, 2).join(", ") || "Active"} ({p.count})
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+
             {/* Diagnostic Findings Section (Honest Verdict + Grouped Criticals + Advisories) */}
             <div className="mt-12">
               <p className="text-[13px] font-medium text-[#737373]">
@@ -679,15 +769,23 @@ export function ReportClient({
                 {criticalBugs.length > 0
                   ? `${criticalBugs.length} critical ${criticalBugs.length === 1 ? "issue" : "issues"} requiring action`
                   : coverage.verdict === "pass"
-                    ? "Verified clean across full funnel"
-                    : "Audit completed with incomplete funnel coverage"}
+                    ? coverage.siteType === "website"
+                      ? "Verified clean across multi-page website audit"
+                      : "Verified clean across full funnel"
+                    : coverage.botBlocked
+                      ? "External scan blocked by bot/WAF protection"
+                      : coverage.siteType === "website"
+                        ? "Website audit completed with partial signal coverage"
+                        : "Audit completed with incomplete funnel coverage"}
               </h2>
 
               {/* Honest Verdict Banner when 0 critical bugs */}
               {criticalBugs.length === 0 && coverage.verdict === "pass" && (
                 <div className="mt-5 rounded-[24px] border border-[#A7F3D0] bg-[#ECFDF5] p-6">
                   <div className="font-mono text-[11px] font-semibold uppercase tracking-[0.1em] text-[#065F46]">
-                    VERIFIED CLEAN FUNNEL PASS
+                    {coverage.siteType === "website"
+                      ? "VERIFIED CLEAN WEBSITE AUDIT PASS"
+                      : "VERIFIED CLEAN FUNNEL PASS"}
                   </div>
                   <p className="mt-2 text-[14.5px] leading-relaxed text-[#064E3B]">
                     {coverage.explanation}
@@ -833,7 +931,8 @@ export function ReportClient({
 
             {scan.summary &&
               (scan.summary.ga4SampleHits.length > 0 ||
-                scan.summary.metaSampleHits.length > 0) && (
+                scan.summary.metaSampleHits.length > 0 ||
+                (scan.summary.extraSampleHits?.length || 0) > 0) && (
                 <div className="mt-12">
                   <p className="text-[13px] font-medium text-[#737373]">
                     Network trace capture
@@ -855,6 +954,12 @@ export function ReportClient({
                       {scan.summary.metaSampleHits.map((hit, i) => (
                         <div key={`meta-${i}`} className="whitespace-pre">
                           <span className="font-medium text-white">[META] </span>
+                          <span className="text-[#E5E5E5]">{hit}</span>
+                        </div>
+                      ))}
+                      {(scan.summary.extraSampleHits || []).map((hit, i) => (
+                        <div key={`ex-${i}`} className="whitespace-pre">
+                          <span className="text-[#A7F3D0]">[TAG]  </span>
                           <span className="text-[#E5E5E5]">{hit}</span>
                         </div>
                       ))}

@@ -6,6 +6,11 @@ import {
   parseGA4Request,
   parseMetaRequest,
   parseTikTokRequest,
+  parseGoogleAdsRequest,
+  parsePinterestRequest,
+  parseSnapchatRequest,
+  parseKlaviyoRequest,
+  parseLinkedInRequest,
   analyzeStage,
   evaluateFunnelIntegrity,
   deduplicateFindings,
@@ -75,6 +80,178 @@ async function tryAcceptConsent(page) {
     }
   }
   return null;
+}
+
+/**
+ * Detect genuine WAF / Bot / CAPTCHA challenge walls strictly from HTTP status & DOM markers.
+ */
+async function detectBotChallenge(page, httpStatus = 200) {
+  try {
+    return await page.evaluate((status) => {
+      const title = (document.title || "").trim();
+      const bodyText = (document.body?.innerText || "").replace(/\s+/g, " ").trim();
+      const bodyLen = bodyText.length;
+
+      if (
+        document.querySelector(
+          '#challenge-running, #challenge-form, iframe[src*="challenges.cloudflare.com"], #cf-challenge-running'
+        ) ||
+        /^just a moment\.{0,3}$/i.test(title) ||
+        /attention required!\s*\|\s*cloudflare/i.test(title)
+      ) {
+        return { blocked: true, reason: "Cloudflare challenge / Turnstile wall" };
+      }
+      if (
+        document.querySelector('#px-captcha, iframe[src*="captcha-delivery.com"], [data-sitekey][class*="h-captcha"]') ||
+        /pardon our interruption|verify you are human|are you a robot|human verification/i.test(title) ||
+        (bodyLen < 500 && /verify you are human|enable javascript and cookies to continue|checking your browser/i.test(bodyText))
+      ) {
+        return { blocked: true, reason: "Anti-bot / CAPTCHA verification wall" };
+      }
+      if (
+        (status === 403 || status === 429 || status === 503) &&
+        (bodyLen < 650 || /access denied|forbidden|request blocked|too many requests/i.test(`${title} ${bodyText.slice(0, 220)}`))
+      ) {
+        return { blocked: true, reason: `HTTP ${status} WAF / access protection` };
+      }
+      return { blocked: false, reason: "" };
+    }, httpStatus);
+  } catch {
+    return { blocked: false, reason: "" };
+  }
+}
+
+/**
+ * Evidence-based site classification (Ecommerce Storefront vs General/Lead-Gen Website)
+ * plus discovery of 1-hop collection links (for editorial ecommerce homepages)
+ * and high-intent internal pages (for general websites).
+ */
+async function inspectSiteContext(page) {
+  try {
+    return await page.evaluate(() => {
+      const host = location.hostname.replace(/^www\./, "");
+      const htmlHead = (document.documentElement?.innerHTML || "").slice(0, 45000);
+      const bodyText = (document.body?.innerText || "").slice(0, 15000);
+
+      let detectedPlatform = "Website";
+      const isShopify = Boolean(
+        window.Shopify ||
+          document.querySelector('script[src*="cdn.shopify.com"], meta[name="shopify-digital-wallet"]')
+      );
+      const isWoo = Boolean(
+        document.querySelector(
+          'link[href*="woocommerce"], script[src*="woocommerce"], .woocommerce, body.woocommerce-page'
+        ) || /wc-ajax/i.test(htmlHead)
+      );
+      const isMagento = Boolean(
+        document.querySelector('script[src*="Magento_"], script[type="text/x-magento-init"]')
+      );
+      const isBigCommerce = Boolean(
+        document.querySelector('script[src*="cdn11.bigcommerce.com"], link[href*="bigcommerce.com"]')
+      );
+      const isWebflowEcom = Boolean(
+        document.querySelector('[data-node-type="commerce-add-to-cart-button"], [data-wf-commerce-cart]')
+      );
+
+      if (isShopify) detectedPlatform = "Shopify";
+      else if (isWoo) detectedPlatform = "WooCommerce";
+      else if (isMagento) detectedPlatform = "Magento";
+      else if (isBigCommerce) detectedPlatform = "BigCommerce";
+      else if (isWebflowEcom) detectedPlatform = "Webflow Ecommerce";
+
+      const hasJsonLdProduct = Array.from(
+        document.querySelectorAll('script[type="application/ld+json"]')
+      ).some((s) => /"@type"\s*:\s*"(?:Product|OfferCatalog|Store)"/i.test(s.textContent || ""));
+
+      const anchors = Array.from(document.querySelectorAll("a[href]"));
+      const hasCartOrShopLink = anchors.some((a) => {
+        try {
+          const u = new URL(a.href, location.href);
+          if (!u.hostname.replace(/^www\./, "").endsWith(host)) return false;
+          return /\/(?:cart|bag|basket|checkout|collections?|shop|best-sellers)\b/i.test(
+            u.pathname
+          );
+        } catch {
+          return false;
+        }
+      });
+
+      const hasPriceSignal =
+        /(?:₹|\$|€|£|¥|Rs\.?\s*|INR\s*|USD\s*|AED\s*|CAD\s*|AUD\s*)\s*\d/i.test(bodyText);
+      const hasAddControl = Boolean(
+        document.querySelector(
+          'form[action*="/cart/add"], .add-to-cart, [class*="add-to-cart" i], [class*="addToCart" i], button.single_add_to_cart_button'
+        )
+      );
+
+      const isEcommerce = Boolean(
+        isShopify ||
+          isWoo ||
+          isMagento ||
+          isBigCommerce ||
+          isWebflowEcom ||
+          hasAddControl ||
+          (hasCartOrShopLink && (hasPriceSignal || hasJsonLdProduct))
+      );
+      if (isEcommerce && detectedPlatform === "Website") {
+        detectedPlatform = "Custom Ecommerce";
+      }
+
+      // 1-hop collection/shop URL candidate for editorial ecommerce homepages
+      const collectionCandidates = [];
+      // High-intent secondary page candidate for general / SaaS / lead-gen websites
+      const secondaryCandidates = [];
+      const skipRe =
+        /^\/(?:$|cart|checkout|checkouts|account|login|signin|sign-in|logout|register|terms|privacy|policy|policies|cookie|legal|404|search|wp-admin|wp-login)\b/i;
+
+      for (const a of anchors) {
+        try {
+          const u = new URL(a.href, location.href);
+          if (!/^https?:$/i.test(u.protocol)) continue;
+          if (!u.hostname.replace(/^www\./, "").endsWith(host)) continue;
+          if (u.pathname === "/" || u.href.replace(/#.*$/, "") === location.href.replace(/#.*$/, "")) continue;
+          if (/\.(?:pdf|png|jpe?g|webp|svg|zip|mp4|xml|json)$/i.test(u.pathname)) continue;
+
+          if (/^\/(?:collections\/[^/?#]+|collections|shop|store|best-sellers|bestsellers|products|catalog|menu|all-products)\b/i.test(u.pathname)) {
+            const txt = (a.innerText || "").trim();
+            const score =
+              (/collections\/[^/?#]+|best-sellers|shop/i.test(u.pathname) ? 10 : 6) +
+              (/shop|best|all|collection|store/i.test(txt) ? 4 : 0);
+            collectionCandidates.push({ href: u.href, score });
+          }
+
+          if (!skipRe.test(u.pathname)) {
+            const p = u.pathname.toLowerCase();
+            let score = 2;
+            if (/^\/(?:pricing|plans)\b/.test(p)) score += 14;
+            else if (/^\/(?:contact|book|demo|schedule|get-started|signup|sign-up|trial|quote)\b/.test(p)) score += 12;
+            else if (/^\/(?:features|solutions|services|product|platform|work|case-studies)\b/.test(p)) score += 8;
+            else if (/^\/(?:about|team|blog)\b/.test(p)) score += 5;
+            if (a.closest("header, nav")) score += 4;
+            if (a.closest("footer")) score -= 3;
+            secondaryCandidates.push({ href: u.href, score });
+          }
+        } catch {}
+      }
+
+      collectionCandidates.sort((a, b) => b.score - a.score);
+      secondaryCandidates.sort((a, b) => b.score - a.score);
+
+      return {
+        siteType: isEcommerce ? "ecommerce" : "website",
+        detectedPlatform,
+        collectionUrl: collectionCandidates[0]?.href || "",
+        secondaryPageUrl: secondaryCandidates[0]?.href || "",
+      };
+    });
+  } catch {
+    return {
+      siteType: "website",
+      detectedPlatform: "Website",
+      collectionUrl: "",
+      secondaryPageUrl: "",
+    };
+  }
 }
 
 /**
@@ -229,6 +406,26 @@ async function tryAddToCart(page, onCartApiHitRef) {
   }
 
   // If a size/variant radio or select is unselected, try selecting first enabled option gracefully
+  try {
+    const firstSelect = page.locator("form select:not([disabled]), main select:not([disabled])").first();
+    if (await firstSelect.isVisible({ timeout: 350 }).catch(() => false)) {
+      await firstSelect.evaluate((sel) => {
+        const cur = sel.options[sel.selectedIndex];
+        if (!cur || cur.disabled || !cur.value || /select|choose/i.test(cur.textContent || "")) {
+          const valid = Array.from(sel.options).find(
+            (o) => !o.disabled && o.value && !/select|choose|sold out|out of stock/i.test(o.textContent || "")
+          );
+          if (valid) {
+            sel.value = valid.value;
+            sel.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+        }
+      }).catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+
   const atcSelectors = [
     // Shopify / Shopify Plus
     'form[action*="/cart/add"] button[type="submit"]:not([disabled])',
@@ -355,7 +552,42 @@ async function tryCheckoutInitiation(page) {
     }
   }
 
-  // Fallback: if ATC left a drawer closed and didn't navigate, inspect /cart once safely
+  // Fallback: if ATC left a drawer closed and didn't navigate, try visible cart trigger first, then /cart
+  if (!clicked && !/\/cart(\b|\/|\?)/i.test(page.url())) {
+    const cartTriggers = [
+      'a[href*="/cart"]',
+      'button[aria-label*="cart" i]',
+      '[class*="cart-icon" i]',
+      'a:has-text("My Cart")',
+      'button:has-text("View Cart")',
+    ];
+    for (const csel of cartTriggers) {
+      try {
+        const cEl = page.locator(csel).first();
+        if (await cEl.isVisible({ timeout: 350 })) {
+          await cEl.click({ timeout: 2500 }).catch(() => {});
+          await page.waitForTimeout(1200);
+          break;
+        }
+      } catch {}
+    }
+
+    for (const sel of checkoutSelectors) {
+      try {
+        const el = page.locator(sel).first();
+        if (await el.isVisible({ timeout: 400 })) {
+          const txt = ((await el.textContent()) || "").trim();
+          if (/paypal|apple\s*pay|shop\s*pay|google\s*pay|klarna|afterpay/i.test(txt)) {
+            continue;
+          }
+          await el.click({ timeout: 4000 }).catch(() => {});
+          clicked = true;
+          break;
+        }
+      } catch {}
+    }
+  }
+
   if (!clicked && !/\/cart(\b|\/|\?)/i.test(page.url())) {
     try {
       const origin = new URL(page.url()).origin;
@@ -378,18 +610,59 @@ async function tryCheckoutInitiation(page) {
     }
   }
 
+  const detectOtpOrLoginGate = async () => {
+    try {
+      const cur = page.url();
+      if (/\/(?:login|signin|sign-in|account\/login|auth)\b/i.test(cur)) {
+        return "otp_login_required";
+      }
+      const hasGate = await page.evaluate(() => {
+        const modals = Array.from(
+          document.querySelectorAll('[role="dialog"], .modal, [class*="modal" i], [class*="login" i], [class*="otp" i]')
+        ).filter((el) => {
+          const st = window.getComputedStyle(el);
+          const rect = el.getBoundingClientRect();
+          return st.display !== "none" && st.visibility !== "hidden" && rect.width > 120 && rect.height > 80;
+        });
+        for (const m of modals) {
+          const txt = (m.innerText || "").replace(/\s+/g, " ");
+          if (/login first|get otp|send otp|enter (?:your )?(?:mobile|phone)|sign in to (?:continue|checkout)|log in to (?:continue|checkout)/i.test(txt)) {
+            return true;
+          }
+        }
+        return false;
+      });
+      return hasGate ? "otp_login_required" : "";
+    } catch {
+      return "";
+    }
+  };
+
   if (!clicked) {
-    return { attempted: false, confirmed: false, method: "Not triggered", url: "" };
+    const gate = await detectOtpOrLoginGate();
+    return {
+      attempted: Boolean(gate),
+      confirmed: false,
+      gate,
+      method: gate ? "OTP / Login gate reached" : "Not triggered",
+      url: "",
+    };
   }
 
   await page.waitForTimeout(3500);
   const currentUrl = page.url();
-  const reachedCheckoutUrl = /\/checkouts?(\b|\/|\?)/i.test(currentUrl);
+  const reachedCheckoutUrl = /\/checkouts?(\b|\/|\?)|\/order-summary(\b|\/|\?)/i.test(currentUrl);
+  const gate = reachedCheckoutUrl ? "" : await detectOtpOrLoginGate();
   return {
     attempted: true,
     confirmed: reachedCheckoutUrl,
+    gate,
     url: reachedCheckoutUrl ? currentUrl : "",
-    method: reachedCheckoutUrl ? "route:/checkout" : "clicked_button",
+    method: reachedCheckoutUrl
+      ? "route:/checkout"
+      : gate
+        ? "OTP / Login gate reached"
+        : "clicked_button",
   };
 }
 
@@ -413,7 +686,11 @@ async function renderProofCard(browser, result, outPath) {
     )
     .join("");
 
-  const sampleHits = [...result.ga4SampleHits, ...result.metaSampleHits]
+  const sampleHits = [
+    ...result.ga4SampleHits,
+    ...result.metaSampleHits,
+    ...(result.extraSampleHits || []),
+  ]
     .slice(0, 10)
     .map((h) => `<li><code>${esc(h)}</code></li>`)
     .join("");
@@ -422,29 +699,48 @@ async function renderProofCard(browser, result, outPath) {
     result.ga4HitCount > 0 ||
     result.metaHitCount > 0 ||
     result.tiktokHitCount > 0 ||
+    (result.googleAdsHitCount || 0) > 0 ||
+    (result.pinterestHitCount || 0) > 0 ||
+    (result.snapchatHitCount || 0) > 0 ||
+    (result.klaviyoHitCount || 0) > 0 ||
+    (result.linkedinHitCount || 0) > 0 ||
     result.ga4Ids.length > 0 ||
     result.metaIds.length > 0 ||
     result.tiktokIds.length > 0;
+
+  const isWebsiteMode = result.siteType === "website";
   const isVerifiedPass =
+    !result.botBlocked &&
     result.criticalBugs.length === 0 &&
     hasPixels &&
-    Boolean(result.productFound) &&
-    Boolean(result.atcConfirmed);
+    (isWebsiteMode
+      ? Boolean(result.secondaryPageVerified)
+      : Boolean(result.productFound) && Boolean(result.atcConfirmed));
 
-  const statusBlock =
-    result.criticalBugs.length > 0
+  const statusBlock = result.botBlocked
+    ? `<div class="warn-box">
+        <span class="badge-warn">BOT / WAF PROTECTION DETECTED</span>
+        <div class="detail-warn">${esc(result.botBlockReason || "Site returned an automated challenge wall.")} Verify live tags inside the PixelWarden Chrome Extension in your own browser session.</div>
+       </div>`
+    : result.criticalBugs.length > 0
       ? bugRows
       : isVerifiedPass
         ? `<div class="pass-box">
             <span class="badge-pass">VERIFIED PASS</span>
-            <div class="detail-pass">0 critical GA4 or Meta Pixel defects detected across homepage, product page, consent banner, and verified Add-to-Cart mutation.</div>
+            <div class="detail-pass">${
+              isWebsiteMode
+                ? "0 critical tracking defects detected across homepage, consent banner, and verified secondary page navigation."
+                : "0 critical GA4 or Meta Pixel defects detected across homepage, product page, consent banner, and verified Add-to-Cart mutation."
+            }</div>
            </div>`
         : `<div class="warn-box">
-            <span class="badge-warn">${hasPixels ? "PARTIAL CHECK · NOT FULLY TESTED" : "NOT TESTED · NO PIXELS OR FUNNEL OBSERVED"}</span>
+            <span class="badge-warn">${hasPixels ? "PARTIAL CHECK · NOT FULLY TESTED" : "NOT TESTED · NO PIXELS OBSERVED"}</span>
             <div class="detail-warn">${
               hasPixels
-                ? "Tracking tags were observed, but the full product page and Add-to-Cart funnel could not be verified automatically. PixelWarden does not issue a green Pass without confirmed cart coverage."
-                : "No GA4, Meta Pixel, or TikTok tracking requests and no verified store checkout funnel were observed. This is not a passing audit."
+                ? isWebsiteMode
+                  ? "Tracking tags were observed on the homepage, but multi-page navigation could not be confirmed automatically."
+                  : "Tracking tags were observed, but the full product page and Add-to-Cart funnel could not be verified automatically. PixelWarden does not issue a green Pass without confirmed cart coverage."
+                : "No GA4, Meta, Google Ads, TikTok, LinkedIn, Pinterest, Snapchat, or Klaviyo tracking requests were observed during headless capture."
             }</div>
            </div>`;
 
@@ -486,21 +782,23 @@ async function renderProofCard(browser, result, outPath) {
       </div>
       <h1>${esc(result.domain)}</h1>
       <div class="sub">
+        Mode: ${esc(result.detectedPlatform || (isWebsiteMode ? "Website" : "Ecommerce"))} &nbsp;|&nbsp;
         GA4 IDs: ${esc(result.ga4Ids.join(", ") || "None")} &nbsp;|&nbsp;
         Meta Pixels: ${esc(result.metaIds.join(", ") || "None")} &nbsp;|&nbsp;
-        Consent Accepted: ${esc(result.consentAccepted || "No banner")}<br/>
-        Product URL: ${esc(result.productUrl || "None discovered")} &nbsp;|&nbsp;
-        ATC Verified: ${esc(result.atcConfirmed ? "Yes" : "No")} &nbsp;|&nbsp;
-        Checkout Init: ${esc(result.checkoutConfirmed ? "Yes" : "No")} &nbsp;|&nbsp;
-        CAPI event_id: ${esc(
-          result.metaConversionEventCount > 0
-            ? `${result.metaEventIdCount}/${result.metaConversionEventCount} paired`
-            : "n/a"
-        )}
+        Consent: ${esc(result.consentAccepted || "No banner")}<br/>
+        ${
+          isWebsiteMode
+            ? `Secondary Page: ${esc(result.secondaryPageUrl || "None discovered")} &nbsp;|&nbsp; Verified: ${esc(result.secondaryPageVerified ? "Yes" : "No")} &nbsp;|&nbsp; Google Ads: ${esc((result.googleAdsIds || []).join(", ") || "None")} &nbsp;|&nbsp; LinkedIn: ${esc((result.linkedinIds || []).join(", ") || "None")}`
+            : `Product URL: ${esc(result.productUrl || "None discovered")} &nbsp;|&nbsp; ATC Verified: ${esc(result.atcConfirmed ? "Yes" : "No")} &nbsp;|&nbsp; Checkout: ${esc(result.checkoutConfirmed ? "Yes" : result.checkoutGate === "otp_login_required" ? "OTP/Login Gate" : "No")} &nbsp;|&nbsp; CAPI event_id: ${esc(
+                result.metaConversionEventCount > 0
+                  ? `${result.metaEventIdCount}/${result.metaConversionEventCount} paired`
+                  : "n/a"
+              )}`
+        }
       </div>
       ${statusBlock}
       <div class="section-title">Intercepted Network Beacons (Exact Browser Capture)</div>
-      <ul>${sampleHits || "<li>No GA4 or Meta tracking beacons observed</li>"}</ul>
+      <ul>${sampleHits || "<li>No ad or analytics tracking beacons observed</li>"}</ul>
     </div>
   </body>
   </html>`;
@@ -536,6 +834,11 @@ async function scanDomain(browser, target) {
   let stageGA4 = [];
   let stageMeta = [];
   let stageTikTok = [];
+  let stageGoogleAds = [];
+  let stagePinterest = [];
+  let stageSnapchat = [];
+  let stageKlaviyo = [];
+  let stageLinkedIn = [];
   let stageGtmErrors = [];
   const cartApiHitRef = { hit: false, url: "" };
 
@@ -549,6 +852,16 @@ async function scanDomain(browser, target) {
     if (meta) stageMeta.push(meta);
     const tt = parseTikTokRequest(url, postData);
     if (tt) stageTikTok.push(tt);
+    const gads = parseGoogleAdsRequest(url, postData);
+    if (gads) stageGoogleAds.push(gads);
+    const pin = parsePinterestRequest(url, postData);
+    if (pin) stagePinterest.push(pin);
+    const snap = parseSnapchatRequest(url, postData);
+    if (snap) stageSnapchat.push(snap);
+    const klav = parseKlaviyoRequest(url, postData);
+    if (klav) stageKlaviyo.push(klav);
+    const li = parseLinkedInRequest(url, postData);
+    if (li) stageLinkedIn.push(li);
   });
 
   context.on("response", (res) => {
@@ -569,9 +882,15 @@ async function scanDomain(browser, target) {
         postBody = res.request().postData() || "";
       } catch {}
     }
+    const isAnalyticsHost =
+      /(?:google-analytics|googletagmanager|doubleclick|facebook\.com|facebook\.net|tiktok\.com|pinterest\.com|snapchat\.com|klaviyo\.com|linkedin\.com|clarity\.ms|reddit\.com|bat\.bing\.com|criteo\.com|taboola\.com|adroll\.com|a\.run\.app\/events|cloud\.run\/events)/i.test(
+        url
+      );
     const isCartApiUrl =
       !isStaticAsset &&
+      !isAnalyticsHost &&
       (/\/cart\/add(\.js)?(\?|$)/i.test(url) ||
+        /\/cart\/update(\.js)?(\?|$)/i.test(url) ||
         /wc-ajax=add_to_cart/i.test(url) ||
         /\/wp-json\/wc\/store\/.*cart\/add-item/i.test(url) ||
         /\/checkout\/cart\/add/i.test(url) ||
@@ -580,8 +899,10 @@ async function scanDomain(browser, target) {
         /\/api\/.*(?:cart|bag|basket).*(?:add|item|create|update)/i.test(url) ||
         /(?:graphql|gql).*(?:cartLinesAdd|createCart|cartCreate|addToCart|addItemToCart|addProductsToCart)/i.test(url));
     const isCartGraphqlBody =
+      !isAnalyticsHost &&
       Boolean(postBody) &&
-      /(?:mutation|operationName|queryName)[\s\S]{0,160}(?:createCart|cartCreate|cartLinesAdd|addToCart|addItemToCart|addCartLines|addProductsToCart)/i.test(postBody);
+      /(?:graphql|gql|storefront|cart)/i.test(url) &&
+      /\b(?:createCart|cartCreate|cartLinesAdd|addToCart|addItemToCart|addCartLines|addProductsToCart)\b/i.test(postBody);
     if (status >= 200 && status < 300 && (isCartApiUrl || isCartGraphqlBody)) {
       cartApiHitRef.hit = true;
       cartApiHitRef.url = url.slice(0, 120);
@@ -593,47 +914,95 @@ async function scanDomain(browser, target) {
   const allGa4 = [];
   const allMeta = [];
   const allTikTok = [];
+  const allGoogleAds = [];
+  const allPinterest = [];
+  const allSnapchat = [];
+  const allKlaviyo = [];
+  const allLinkedIn = [];
+  let siteType = "ecommerce";
+  let detectedPlatform = "Website";
+  let botBlocked = false;
+  let botBlockReason = "";
   let productUrl = "";
+  let secondaryPageUrl = "";
+  let secondaryPageVerified = false;
   let consentAccepted = "";
   let atcConfirmed = false;
   let atcMethod = "";
   let checkoutConfirmed = false;
+  let checkoutGate = "";
   let checkoutMethod = "Not triggered";
   let checkoutUrl = "";
   let status = "OK";
 
+  const flushStageExtra = () => {
+    allGoogleAds.push(...stageGoogleAds);
+    allPinterest.push(...stagePinterest);
+    allSnapchat.push(...stageSnapchat);
+    allKlaviyo.push(...stageKlaviyo);
+    allLinkedIn.push(...stageLinkedIn);
+  };
+  const resetStageBuffers = () => {
+    stageGA4 = [];
+    stageMeta = [];
+    stageTikTok = [];
+    stageGoogleAds = [];
+    stagePinterest = [];
+    stageSnapchat = [];
+    stageKlaviyo = [];
+    stageLinkedIn = [];
+    stageGtmErrors = [];
+  };
+
   try {
     // === STAGE 1: HOMEPAGE ===
-    await page.goto(homeUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
+    const homeRes = await page.goto(homeUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
     await page.waitForTimeout(3500);
 
+    const botCheck = await detectBotChallenge(page, homeRes ? homeRes.status() : 200);
+    if (botCheck.blocked) {
+      botBlocked = true;
+      botBlockReason = botCheck.reason;
+    }
+
     // Handle cookie consent banner if present so post-consent tags actually fire
-    const accepted = await tryAcceptConsent(page);
-    if (accepted) {
-      consentAccepted = accepted;
-      await page.waitForTimeout(2000);
+    if (!botBlocked) {
+      const accepted = await tryAcceptConsent(page);
+      if (accepted) {
+        consentAccepted = accepted;
+        await page.waitForTimeout(2000);
+      }
     }
 
     const dlHome = await readDataLayerEvents(page, 0);
     allGa4.push(...stageGA4);
     allMeta.push(...stageMeta);
     allTikTok.push(...stageTikTok);
+    flushStageExtra();
 
-    const homeAnalysis = analyzeStage({
-      stage: "homepage",
-      pageUrl: page.url(),
-      ga4Events: stageGA4,
-      metaEvents: stageMeta,
-      gtmErrors: stageGtmErrors,
-      dataLayerEvents: dlHome.events,
-      siteHasGA4: allGa4.length > 0,
-      siteHasMeta: allMeta.length > 0,
-    });
-    allCritical.push(...homeAnalysis.criticalBugs);
-    allWarnings.push(...homeAnalysis.warnings);
+    if (!botBlocked) {
+      const homeAnalysis = analyzeStage({
+        stage: "homepage",
+        pageUrl: page.url(),
+        ga4Events: stageGA4,
+        metaEvents: stageMeta,
+        gtmErrors: stageGtmErrors,
+        dataLayerEvents: dlHome.events,
+        siteHasGA4: allGa4.length > 0,
+        siteHasMeta: allMeta.length > 0,
+      });
+      allCritical.push(...homeAnalysis.criticalBugs);
+      allWarnings.push(...homeAnalysis.warnings);
+    }
+
+    const siteCtx = botBlocked
+      ? { siteType: "website", detectedPlatform: "Protected", collectionUrl: "", secondaryPageUrl: "" }
+      : await inspectSiteContext(page);
+    siteType = target.pinnedProductUrl ? "ecommerce" : siteCtx.siteType;
+    detectedPlatform = siteCtx.detectedPlatform;
 
     // Prefer store's pinned in-stock product URL (validated strictly on same domain), fallback to auto-discovery
-    if (target.pinnedProductUrl) {
+    if (!botBlocked && target.pinnedProductUrl) {
       try {
         const pinned = new URL(
           target.pinnedProductUrl.startsWith("http")
@@ -652,16 +1021,58 @@ async function scanDomain(browser, target) {
         // Invalid pinned URL -> fall back to auto-discovery
       }
     }
-    if (!productUrl) {
+    if (!botBlocked && siteType === "ecommerce" && !productUrl) {
       productUrl = await findRealProductUrl(page);
     }
 
-    // === STAGE 2: PRODUCT PAGE ===
-    if (productUrl) {
-      stageGA4 = [];
-      stageMeta = [];
-      stageTikTok = [];
-      stageGtmErrors = [];
+    // 1-hop collection fallback for editorial ecommerce homepages (e.g. hero banner -> /collections/all or /shop)
+    if (!botBlocked && siteType === "ecommerce" && !productUrl && siteCtx.collectionUrl) {
+      try {
+        await page.goto(siteCtx.collectionUrl, { waitUntil: "domcontentloaded", timeout: 20000 });
+        await page.waitForTimeout(2500);
+        const hopProduct = await findRealProductUrl(page);
+        if (hopProduct) productUrl = hopProduct;
+      } catch {
+        // collection hop optional
+      }
+    }
+
+    // === GENERAL / SAAS / LEAD-GEN WEBSITE PATH: MULTI-PAGE AUDIT ===
+    if (!botBlocked && siteType === "website" && siteCtx.secondaryPageUrl) {
+      secondaryPageUrl = siteCtx.secondaryPageUrl;
+      resetStageBuffers();
+      try {
+        const secRes = await page.goto(secondaryPageUrl, { waitUntil: "domcontentloaded", timeout: 20000 });
+        if (!secRes || secRes.status() < 400) {
+          await page.waitForTimeout(3500);
+          const dlSec = await readDataLayerEvents(page, 0);
+          allGa4.push(...stageGA4);
+          allMeta.push(...stageMeta);
+          allTikTok.push(...stageTikTok);
+          flushStageExtra();
+          secondaryPageVerified = true;
+
+          const secAnalysis = analyzeStage({
+            stage: "secondary_page",
+            pageUrl: page.url(),
+            ga4Events: stageGA4,
+            metaEvents: stageMeta,
+            gtmErrors: stageGtmErrors,
+            dataLayerEvents: dlSec.events,
+            siteHasGA4: allGa4.length > 0,
+            siteHasMeta: allMeta.length > 0,
+          });
+          allCritical.push(...secAnalysis.criticalBugs);
+          allWarnings.push(...secAnalysis.warnings);
+        }
+      } catch {
+        // secondary page failed to load
+      }
+    }
+
+    // === STAGE 2: ECOMMERCE PRODUCT PAGE ===
+    if (!botBlocked && productUrl) {
+      resetStageBuffers();
 
       const prodRes = await page.goto(productUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
       if (target.pinnedProductUrl && prodRes && prodRes.status() >= 400) {
@@ -670,10 +1081,7 @@ async function scanDomain(browser, target) {
         const fallbackUrl = await findRealProductUrl(page);
         if (fallbackUrl) {
           productUrl = fallbackUrl;
-          stageGA4 = [];
-          stageMeta = [];
-          stageTikTok = [];
-          stageGtmErrors = [];
+          resetStageBuffers();
           await page.goto(productUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
         }
       }
@@ -686,6 +1094,7 @@ async function scanDomain(browser, target) {
       allGa4.push(...stageGA4);
       allMeta.push(...stageMeta);
       allTikTok.push(...stageTikTok);
+      flushStageExtra();
 
       const prodAnalysis = analyzeStage({
         stage: "product_page",
@@ -701,10 +1110,7 @@ async function scanDomain(browser, target) {
       allWarnings.push(...prodAnalysis.warnings);
 
       // === STAGE 3: VERIFIED ADD-TO-CART ===
-      stageGA4 = [];
-      stageMeta = [];
-      stageTikTok = [];
-      stageGtmErrors = [];
+      resetStageBuffers();
       cartApiHitRef.hit = false;
       cartApiHitRef.url = "";
 
@@ -723,6 +1129,7 @@ async function scanDomain(browser, target) {
         allGa4.push(...stageGA4);
         allMeta.push(...stageMeta);
         allTikTok.push(...stageTikTok);
+        flushStageExtra();
 
         const atcAnalysis = analyzeStage({
           stage: "add_to_cart",
@@ -746,15 +1153,13 @@ async function scanDomain(browser, target) {
       let checkoutNavConfirmed = false;
 
       if (atc.confirmed) {
-        stageGA4 = [];
-        stageMeta = [];
-        stageTikTok = [];
-        stageGtmErrors = [];
+        resetStageBuffers();
         const prevDlLen = await readDataLayerEvents(page, 0)
           .then((r) => r.len)
           .catch(() => 0);
 
         const checkout = await tryCheckoutInitiation(page);
+        checkoutGate = checkout.gate || "";
         if (checkout.attempted) {
           const dlCo = await readDataLayerEvents(page, prevDlLen);
           dlCheckoutEvents = dlCo.events;
@@ -763,6 +1168,7 @@ async function scanDomain(browser, target) {
           allGa4.push(...stageGA4);
           allMeta.push(...stageMeta);
           allTikTok.push(...stageTikTok);
+          flushStageExtra();
 
           const hasCheckoutBeacon =
             checkoutGa4Events.some((e) => e.event === "begin_checkout") ||
@@ -829,19 +1235,41 @@ async function scanDomain(browser, target) {
   const ga4Ids = [...new Set(allGa4.map((e) => e.tid).filter(Boolean))];
   const metaIds = [...new Set(allMeta.map((e) => e.pixelId).filter(Boolean))];
   const tiktokIds = [...new Set(allTikTok.map((e) => e.pixelId).filter(Boolean))];
+  const googleAdsIds = [...new Set(allGoogleAds.map((e) => e.pixelId).filter(Boolean))];
+  const pinterestIds = [...new Set(allPinterest.map((e) => e.pixelId).filter(Boolean))];
+  const snapchatIds = [...new Set(allSnapchat.map((e) => e.pixelId).filter(Boolean))];
+  const klaviyoIds = [...new Set(allKlaviyo.map((e) => e.pixelId).filter(Boolean))];
+  const linkedinIds = [...new Set(allLinkedIn.map((e) => e.pixelId).filter(Boolean))];
   const capiStats = summarizeMetaEventIdCoverage(allMeta);
+  const extraSampleHits = [
+    ...new Set([
+      ...allGoogleAds.map((e) => e.rawSample),
+      ...allTikTok.map((e) => e.rawSample),
+      ...allPinterest.map((e) => e.rawSample),
+      ...allSnapchat.map((e) => e.rawSample),
+      ...allKlaviyo.map((e) => e.rawSample),
+      ...allLinkedIn.map((e) => e.rawSample),
+    ]),
+  ].slice(0, 8);
 
   const result = {
     domain,
     notes,
     status,
     scannedAt,
+    siteType,
+    detectedPlatform,
+    botBlocked,
+    botBlockReason,
     consentAccepted,
     productFound: Boolean(productUrl),
     productUrl,
+    secondaryPageUrl,
+    secondaryPageVerified,
     atcConfirmed,
     atcMethod,
     checkoutConfirmed,
+    checkoutGate,
     checkoutMethod,
     checkoutUrl,
     metaEventIdCount: capiStats.metaEventIdCount,
@@ -849,14 +1277,25 @@ async function scanDomain(browser, target) {
     ga4Ids,
     metaIds,
     tiktokIds,
+    googleAdsIds,
+    pinterestIds,
+    snapchatIds,
+    klaviyoIds,
+    linkedinIds,
     ga4HitCount: allGa4.length,
     metaHitCount: allMeta.length,
     tiktokHitCount: allTikTok.length,
+    googleAdsHitCount: allGoogleAds.length,
+    pinterestHitCount: allPinterest.length,
+    snapchatHitCount: allSnapchat.length,
+    klaviyoHitCount: allKlaviyo.length,
+    linkedinHitCount: allLinkedIn.length,
     criticalBugCount: dedupCritical.length,
     criticalBugs: dedupCritical,
     warnings: dedupWarnings,
     ga4SampleHits: [...new Set(allGa4.map((e) => e.rawSample))].slice(0, 6),
     metaSampleHits: [...new Set(allMeta.map((e) => e.rawSample))].slice(0, 6),
+    extraSampleHits,
     proofImage: "",
   };
 

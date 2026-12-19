@@ -57,17 +57,17 @@ export function parseGA4Request(urlStr, postData = "", timestamp = Date.now()) {
     /\/g\/(?:s\/)?collect\b|\/g\/c(?:\/|$)|\/collect$/i.test(urlObj.pathname);
   const isGA4 =
     isGA4Path &&
-    (spBase.get("v") === "2" || tidBase.startsWith("G-"));
+    (spBase.get("v") === "2" || /^G-[A-Z0-9]{4,}$/i.test(tidBase));
 
   if (!isGA4) return events;
-  // Ignore Google Ads (AW-...) hits unless they are GA4 (G-...)
-  if (tidBase && !tidBase.startsWith("G-")) return events;
+  // Ignore Google Ads (AW-...) hits unless they are real GA4 (G-...)
+  if (tidBase && !/^G-[A-Z0-9]{4,}$/i.test(tidBase)) return events;
 
   const extractEvent = (sp, isBatch) => {
     const en = sp.get("en");
     if (!en) return null;
     const tid = sp.get("tid") || tidBase || "UNKNOWN";
-    if (!tid.startsWith("G-")) return null;
+    if (!/^G-[A-Z0-9]{4,}$/i.test(tid)) return null;
 
     const dl = sp.get("dl") || spBase.get("dl") || "";
     const cu =
@@ -234,6 +234,187 @@ export function parseTikTokRequest(urlStr, postData = "", timestamp = Date.now()
   } catch {
     return null;
   }
+}
+
+function mergeUrlAndFormParams(urlObj, postData) {
+  const params = new URLSearchParams(urlObj.search);
+  if (postData && typeof postData === "string" && !postData.trim().startsWith("{")) {
+    try {
+      const bp = new URLSearchParams(postData);
+      for (const [k, v] of bp.entries()) {
+        if (!params.has(k)) params.set(k, v);
+      }
+    } catch {}
+  }
+  return params;
+}
+
+/**
+ * Parse Google Ads conversion & remarketing beacons (including Google Tag Gateway proxies)
+ */
+export function parseGoogleAdsRequest(urlStr, postData = "", timestamp = Date.now()) {
+  let urlObj;
+  try {
+    urlObj = new URL(urlStr);
+  } catch {
+    return null;
+  }
+  const isStandardAds =
+    (urlObj.hostname.includes("googleadservices.com") ||
+      urlObj.hostname.includes("doubleclick.net")) &&
+    /\/pagead\/(?:conversion|viewthroughconversion)/i.test(urlObj.pathname);
+  const isGatewayAds = /\/ccm\/conversion\/\d+/i.test(urlObj.pathname);
+  if (!isStandardAds && !isGatewayAds) return null;
+
+  const params = mergeUrlAndFormParams(urlObj, postData);
+  const pathMatch = urlObj.pathname.match(/\/(?:conversion|viewthroughconversion)\/(\d+)/i);
+  const rawId = pathMatch?.[1] || params.get("id") || "";
+  if (!rawId) return null;
+  const pixelId = rawId.startsWith("AW-") ? rawId : `AW-${rawId}`;
+  const label = params.get("label") || "";
+  const isViewThrough = urlObj.pathname.toLowerCase().includes("viewthroughconversion");
+  const event = label ? `Conversion (${label})` : isViewThrough ? "Remarketing" : "Conversion";
+  const value = params.get("value") ?? "";
+  const currency = params.get("currency_code") ?? params.get("currency") ?? "";
+
+  return {
+    platform: "GOOGLE_ADS",
+    pixelId,
+    event,
+    value,
+    currency,
+    timestamp,
+    rawSample: `${urlObj.hostname}${urlObj.pathname}?id=${pixelId}${label ? `&label=${label}` : ""}${value ? `&value=${value}` : ""}${currency ? `&currency=${currency}` : ""}`,
+  };
+}
+
+/**
+ * Parse Pinterest Tag requests (ct.pinterest.com)
+ */
+export function parsePinterestRequest(urlStr, postData = "", timestamp = Date.now()) {
+  let urlObj;
+  try {
+    urlObj = new URL(urlStr);
+  } catch {
+    return null;
+  }
+  if (!urlObj.hostname.includes("ct.pinterest.com")) return null;
+  const params = mergeUrlAndFormParams(urlObj, postData);
+  const tid = params.get("tid");
+  if (!tid) return null;
+  const event = params.get("event") || "init";
+  return {
+    platform: "PINTEREST",
+    pixelId: tid,
+    event,
+    timestamp,
+    rawSample: `ct.pinterest.com${urlObj.pathname}?tid=${tid}&event=${event}`,
+  };
+}
+
+/**
+ * Parse Snapchat Pixel requests (tr.snapchat.com)
+ */
+export function parseSnapchatRequest(urlStr, postData = "", timestamp = Date.now()) {
+  let urlObj;
+  try {
+    urlObj = new URL(urlStr);
+  } catch {
+    return null;
+  }
+  if (!urlObj.hostname.includes("tr.snapchat.com")) return null;
+  const params = mergeUrlAndFormParams(urlObj, postData);
+  let json = null;
+  if (postData && typeof postData === "string" && postData.trim().startsWith("{")) {
+    try {
+      json = JSON.parse(postData);
+    } catch {}
+  }
+  const pixelId = params.get("pid") || json?.pid || json?.pixel_id || "";
+  if (!pixelId) return null;
+  const event = params.get("ev") || json?.ev || json?.event_type || "PIXEL";
+  return {
+    platform: "SNAPCHAT",
+    pixelId,
+    event,
+    timestamp,
+    rawSample: `tr.snapchat.com${urlObj.pathname}?pid=${pixelId}&ev=${event}`,
+  };
+}
+
+/**
+ * Parse Klaviyo onsite & track requests
+ */
+export function parseKlaviyoRequest(urlStr, postData = "", timestamp = Date.now()) {
+  let urlObj;
+  try {
+    urlObj = new URL(urlStr);
+  } catch {
+    return null;
+  }
+  const isKlaviyo =
+    urlObj.hostname.includes("a.klaviyo.com") &&
+    (/^\/api\/(?:track|onsite|events|client)/i.test(urlObj.pathname) ||
+      urlObj.hostname.startsWith("fast.a.klaviyo.com"));
+  if (!isKlaviyo) return null;
+
+  const params = mergeUrlAndFormParams(urlObj, postData);
+  let bodyJson = null;
+  if (postData && typeof postData === "string" && postData.trim().startsWith("{")) {
+    try {
+      bodyJson = JSON.parse(postData);
+    } catch {}
+  }
+  let decodedData = null;
+  const b64 = params.get("data");
+  if (b64) {
+    try {
+      decodedData = JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
+    } catch {}
+  }
+  const pixelId =
+    params.get("company_id") || decodedData?.token || bodyJson?.token || "";
+  if (!pixelId) return null;
+  const event =
+    bodyJson?.data?.attributes?.metric?.data?.attributes?.name ||
+    bodyJson?.event ||
+    decodedData?.event ||
+    (urlObj.pathname.includes("onsite") ? "Onsite Ping" : "Track Event");
+  return {
+    platform: "KLAVIYO",
+    pixelId,
+    event,
+    timestamp,
+    rawSample: `${urlObj.hostname}${urlObj.pathname}?company=${pixelId}&event=${event}`,
+  };
+}
+
+/**
+ * Parse LinkedIn Insight Tag requests (px.ads.linkedin.com/collect)
+ */
+export function parseLinkedInRequest(urlStr, postData = "", timestamp = Date.now()) {
+  let urlObj;
+  try {
+    urlObj = new URL(urlStr);
+  } catch {
+    return null;
+  }
+  if (!urlObj.hostname.includes("px.ads.linkedin.com") || !urlObj.pathname.includes("/collect")) {
+    return null;
+  }
+  const params = mergeUrlAndFormParams(urlObj, postData);
+  const rawPid = params.get("pid") || "";
+  if (!rawPid) return null;
+  const pid = rawPid.split(",")[0].trim();
+  if (!pid) return null;
+  const convId = params.get("conversionId") || "";
+  return {
+    platform: "LINKEDIN",
+    pixelId: pid,
+    event: convId ? `Conversion (${convId})` : "PageView",
+    timestamp,
+    rawSample: `px.ads.linkedin.com/collect?pid=${pid}${convId ? `&conversionId=${convId}` : ""}`,
+  };
 }
 
 /**

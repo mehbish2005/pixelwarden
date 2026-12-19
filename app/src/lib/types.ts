@@ -57,16 +57,33 @@ export interface TelemetryBug {
 export type DiagnosticVerdict = "pass" | "fail" | "partial" | "unverified";
 
 export interface ScanSummary {
+  siteType?: "ecommerce" | "website";
+  detectedPlatform?: string;
+  botBlocked?: boolean;
+  botBlockReason?: string;
   ga4Ids: string[];
   metaIds: string[];
   tiktokIds: string[];
+  googleAdsIds?: string[];
+  pinterestIds?: string[];
+  snapchatIds?: string[];
+  klaviyoIds?: string[];
+  linkedinIds?: string[];
   ga4HitCount: number;
   metaHitCount: number;
   tiktokHitCount: number;
+  googleAdsHitCount?: number;
+  pinterestHitCount?: number;
+  snapchatHitCount?: number;
+  klaviyoHitCount?: number;
+  linkedinHitCount?: number;
   productFound?: boolean;
+  secondaryPageUrl?: string;
+  secondaryPageVerified?: boolean;
   atcConfirmed: boolean;
   atcMethod: string;
   checkoutConfirmed?: boolean;
+  checkoutGate?: string;
   checkoutMethod?: string;
   checkoutUrl?: string;
   metaEventIdCount?: number;
@@ -75,6 +92,7 @@ export interface ScanSummary {
   productUrl: string;
   ga4SampleHits: string[];
   metaSampleHits: string[];
+  extraSampleHits?: string[];
   warnings: string[];
   verdict?: DiagnosticVerdict;
 }

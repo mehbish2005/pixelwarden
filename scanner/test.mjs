@@ -4,6 +4,11 @@ import {
   parseGA4Request,
   parseMetaRequest,
   parseTikTokRequest,
+  parseGoogleAdsRequest,
+  parsePinterestRequest,
+  parseSnapchatRequest,
+  parseKlaviyoRequest,
+  parseLinkedInRequest,
   validatePriceValue,
   analyzeStage,
   evaluateFunnelIntegrity,
@@ -366,4 +371,36 @@ test("parseGA4Request captures first-party Google Tag Gateway (/g/c) and /g/s/co
     "https://stats.g.doubleclick.net/g/collect?v=2&tid=G-XPENFB4WKB&en=page_view"
   );
   assert.equal(signalsMirror.length, 0);
+});
+
+test("Multi-platform parsers extract Google Ads (standard & gateway), Pinterest, Snapchat, Klaviyo & LinkedIn strictly from real IDs", () => {
+  const gads = parseGoogleAdsRequest(
+    "https://www.googleadservices.com/pagead/conversion/315577355/?label=Buy&value=159&currency_code=INR"
+  );
+  assert.equal(gads.pixelId, "AW-315577355");
+  assert.equal(gads.value, "159");
+  assert.equal(gads.currency, "INR");
+
+  const gadsGw = parseGoogleAdsRequest(
+    "https://www.meatigo.com/metrics/as/d/ccm/conversion/315577355/?random=123"
+  );
+  assert.equal(gadsGw.pixelId, "AW-315577355");
+  assert.equal(parseGoogleAdsRequest("https://www.googleadservices.com/pagead/conversion/"), null);
+
+  const pin = parsePinterestRequest("https://ct.pinterest.com/v3/?tid=2612345678901&event=pagevisit");
+  assert.equal(pin.pixelId, "2612345678901");
+  assert.equal(parsePinterestRequest("https://ct.pinterest.com/v3/?event=pagevisit"), null);
+
+  const snap = parseSnapchatRequest("https://tr.snapchat.com/p?pid=snap-99&ev=PAGE_VIEW");
+  assert.equal(snap.pixelId, "snap-99");
+  assert.equal(parseSnapchatRequest("https://tr.snapchat.com/p?ev=PAGE_VIEW"), null);
+
+  const klav = parseKlaviyoRequest("https://a.klaviyo.com/api/onsite?company_id=KlavXYZ");
+  assert.equal(klav.pixelId, "KlavXYZ");
+  assert.equal(parseKlaviyoRequest("https://a.klaviyo.com/api/onsite"), null);
+
+  const li = parseLinkedInRequest("https://px.ads.linkedin.com/collect?pid=7654321&conversionId=9988");
+  assert.equal(li.pixelId, "7654321");
+  assert.equal(li.event, "Conversion (9988)");
+  assert.equal(parseLinkedInRequest("https://px.ads.linkedin.com/collect"), null);
 });
