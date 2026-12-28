@@ -40,9 +40,12 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Webhook payload too large." }, { status: 413 });
     }
     const body = JSON.parse(rawText || "{}") as Record<string, unknown>;
-    const orderRef = String(
-      body.order_number ?? body.id ?? body.name ?? ""
-    ).trim();
+    // Use canonical numeric Shopify Order ID (`body.id`) so orders/create webhook joins 1:1 with checkout_completed pixel (`checkout.order.id`)
+    const rawOrderId = body.id ?? body.order_id ?? body.order_number ?? body.name ?? "";
+    const orderRef = String(rawOrderId)
+      .trim()
+      .replace(/^gid:\/\/shopify\/Order\//i, "")
+      .replace(/^#/, "");
     const valueAmount = Number(
       body.current_total_price ?? body.total_price ?? body.subtotal_price ?? 0
     );

@@ -287,6 +287,45 @@ export function enrichBugWithPlaybook(bug: TelemetryBug): TelemetryBug {
       ],
     };
   }
+  if (bug.code === "COLLECTOR_HTTP_ERROR") {
+    return {
+      ...bug,
+      severity: "critical",
+      plainEnglishImpact:
+        "Your browser emitted tracking beacons, but the receiving analytics/server-GTM collector endpoint returned an HTTP 4xx/5xx error (e.g. 502 Bad Gateway). Events were dropped before reaching GA4 or Meta.",
+      fixSteps: [
+        "Open your first-party server-side GTM (sGTM / Stape / Cloud Run) hosting logs and inspect why the collector endpoint returned an HTTP error.",
+        "Verify DNS CNAME records, SSL certificates, and container billing/quota on your tagging server.",
+        "Confirm the collector responds with HTTP 200/204 in DevTools Network or sGTM Preview, then re-run PixelWarden.",
+      ],
+    };
+  }
+  if (bug.code === "GA4_CONSENT_AD_SIGNALS_DENIED") {
+    return {
+      ...bug,
+      severity: "critical",
+      plainEnglishImpact:
+        "After cookie consent was accepted, GA4 granted storage but kept Consent Mode v2 advertising signals (ad_user_data and/or ad_personalization) denied — blocking Google Ads remarketing audiences and conversion modeling.",
+      fixSteps: [
+        "Update your CMP Consent Mode v2 integration to grant all four required parameters on Accept All: ad_storage, analytics_storage, ad_user_data, and ad_personalization.",
+        "Verify in Google Tag Assistant that the outbound gcd parameter flips all four letters to granted (r/t/v) after clicking Accept.",
+        "Click Retest & Verify Fix to confirm full Consent Mode v2 compliance.",
+      ],
+    };
+  }
+  if (bug.code === "GA4_CONSENT_NO_POST_ACCEPT_UPDATE") {
+    return {
+      ...bug,
+      severity: "critical",
+      plainEnglishImpact:
+        "GA4 fired a cookieless denied ping before consent, but zero updated GA4 hits fired after clicking Accept All — leaving session attribution and conversions unmeasured after opt-in.",
+      fixSteps: [
+        "Confirm your CMP calls gtag('consent', 'update', { ad_storage: 'granted', analytics_storage: 'granted', ad_user_data: 'granted', ad_personalization: 'granted' }) immediately on acceptance.",
+        "Verify your GTM container triggers a consent-update event or allows GA4 tags to dispatch updated hits post-acceptance.",
+        "Test in Tag Assistant and re-run PixelWarden to confirm granted post-accept hits arrive.",
+      ],
+    };
+  }
   if (bug.code === "EXPECTED_GA4_PIXEL_MISSING") {
     return {
       ...bug,
@@ -644,6 +683,21 @@ export function getBugPresentation(bug: TelemetryBug): BugPresentation {
     riskCategory = "Advisory";
     expectedBehavior =
       "Consent Mode v2 defaults start in denied state (gcd tokens p/q/m) until the visitor accepts cookies.";
+  } else if (code === "COLLECTOR_HTTP_ERROR") {
+    title = "Analytics / server-GTM collector returned an HTTP error";
+    riskCategory = "Tag Failure";
+    expectedBehavior =
+      "Every GA4, Meta, or first-party sGTM collector request returns HTTP 200 or 204 so events are accepted and forwarded.";
+  } else if (code === "GA4_CONSENT_AD_SIGNALS_DENIED") {
+    title = "GA4 Consent Mode v2 kept ad_user_data / ad_personalization denied after accept";
+    riskCategory = "Revenue-Breaking";
+    expectedBehavior =
+      "Accepting cookies updates all 4 Consent Mode v2 signals (ad_storage, analytics_storage, ad_user_data, ad_personalization) to granted.";
+  } else if (code === "GA4_CONSENT_NO_POST_ACCEPT_UPDATE") {
+    title = "GA4 received zero post-accept update hits after cookie consent was accepted";
+    riskCategory = "Funnel Drop";
+    expectedBehavior =
+      "Accepting the cookie banner sends an updated granted GA4 hit (gcd letters r/n/v) for every active GA4 property.";
   } else if (code === "GA4_CONSENT_STUCK_DENIED") {
     title = "GA4 Consent Mode v2 stayed stuck in denied state after accepting cookies";
     riskCategory = "Revenue-Breaking";

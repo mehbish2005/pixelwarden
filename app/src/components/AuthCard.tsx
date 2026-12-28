@@ -157,7 +157,7 @@ export function AuthCard({ mode }: AuthCardProps) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(
           mode === "signup"
-            ? { email, password, fullName, companyName }
+            ? { email, password, fullName, companyName, nextPath: buildPostAuthTarget() }
             : { email, password }
         ),
       });

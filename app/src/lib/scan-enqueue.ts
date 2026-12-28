@@ -2,6 +2,7 @@ import {
   countRecentScans24h,
   countRetestsForBaseline,
   createScanRecord,
+  extractExactTargetUrl,
   hasActiveStoreScan,
   isValidDomain,
   listUserStores,
@@ -98,6 +99,7 @@ export async function enqueueLiveScan(
   // 3. Monitored store ownership, active subscription, domain integrity & in-flight lock
   let ownedStore: MonitoredStore | null = null;
   let targetDomain = "";
+  let exactTargetUrl: string | null = null;
 
   if (params.storeId) {
     if (!user) {
@@ -130,6 +132,7 @@ export async function enqueueLiveScan(
           error: `Domain "${suppliedDomain}" does not match monitored store "${ownedStore.domain}".`,
         };
       }
+      exactTargetUrl = extractExactTargetUrl(String(params.domainInput));
     }
 
     // In-flight duplicate lock (blocks spamming overlapping browser scans for the same store)
@@ -145,12 +148,14 @@ export async function enqueueLiveScan(
 
     targetDomain = ownedStore.domain;
   } else {
-    targetDomain = normalizeDomain(String(params.domainInput || ""));
+    const rawInput = String(params.domainInput || "").trim();
+    targetDomain = normalizeDomain(rawInput);
+    exactTargetUrl = extractExactTargetUrl(rawInput);
     if (!isValidDomain(targetDomain)) {
       return {
         ok: false,
         status: 400,
-        error: "Enter a valid store domain (for example: allbirds.com).",
+        error: "Enter a valid store domain or URL (for example: allbirds.com or a Shopify preview link).",
       };
     }
   }
@@ -178,6 +183,7 @@ export async function enqueueLiveScan(
   const dispatch = await dispatchLiveScan({
     scanId: scan.id,
     domain: targetDomain,
+    targetUrl: exactTargetUrl,
     storeId: ownedStore?.id || null,
     pinnedProductUrl: ownedStore?.pinned_product_url || null,
     alertEmail: ownedStore

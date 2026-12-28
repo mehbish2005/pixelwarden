@@ -14,8 +14,10 @@ import {
   decodeConsentModeGcd,
   evaluateConsentCompliance,
   evaluateFunnelIntegrity,
+  buildEventVerificationMatrix,
   summarizeMetaEventIdCoverage,
 } from "./parsers.mjs";
+import { validateCartApiResponse } from "./scan.mjs";
 import { isBlockedScannerUrl } from "./ssrf-guard.mjs";
 
 test("GA4 parses top-level cu=USD currency without false positive", () => {
@@ -282,9 +284,9 @@ test("Checkout stage detects duplicate InitiateCheckout without matching event_i
   assert.ok(res.criticalBugs.some((b) => b.code === "META_DUPLICATE_INITIATECHECKOUT"));
 });
 
-test("Checkout stage passes cleanly when InitiateCheckout & begin_checkout carry valid revenue + matching eid", () => {
+test("Checkout stage passes cleanly when InitiateCheckout & begin_checkout carry valid revenue + matching eid + active Consent Mode v2", () => {
   const g1 = parseGA4Request(
-    "https://analytics.google.com/g/collect?v=2&tid=G-CHK12345&en=begin_checkout&epn.value=120.00&cu=USD&gcd=13l3l3l3l1"
+    "https://analytics.google.com/g/collect?v=2&tid=G-CHK12345&en=begin_checkout&epn.value=120.00&cu=USD&gcd=13r3r3r3r5"
   );
   const m1 = parseMetaRequest(
     "https://www.facebook.com/tr/?id=991122&ev=InitiateCheckout&cd[value]=120.00&cd[currency]=USD&cd[content_ids]=[1]&eid=chk_same_1"
@@ -299,6 +301,18 @@ test("Checkout stage passes cleanly when InitiateCheckout & begin_checkout carry
   });
   assert.equal(res.criticalBugs.length, 0);
   assert.equal(res.warnings.length, 0);
+
+  // Confirm all-unset gcd=13l3l3l3l1 IS caught as GA4_MISSING_CONSENT_MODE_V2 advisory
+  const gUnset = parseGA4Request(
+    "https://analytics.google.com/g/collect?v=2&tid=G-UNSET123&en=page_view&gcd=13l3l3l3l1"
+  );
+  const resUnset = analyzeStage({
+    stage: "homepage",
+    pageUrl: "https://shop.com/",
+    ga4Events: gUnset,
+    siteHasGA4: true,
+  });
+  assert.ok(resUnset.warnings.some((w) => w.code === "GA4_MISSING_CONSENT_MODE_V2"));
 });
 
 test("DataLayer begin_checkout drop on confirmed checkout triggers DATALAYER_BEGIN_CHECKOUT_DROPPED", () => {
@@ -457,4 +471,167 @@ test("decodeConsentModeGcd & evaluateConsentCompliance detect pre-consent violat
   });
   assert.equal(noCmp.criticalBugs.length, 0);
   assert.equal(noCmp.warnings.length, 0);
+});
+
+test("Per-property Consent Mode v2 catches second-property stuck denied, ad_user_data/ad_personalization denied, missing post-accept hit, unknown gcd, and ignores denied->granted replay", () => {
+  // 1. Property A grants consent, Property B stays denied -> MUST flag Property B
+  const preA = parseGA4Request("https://www.google-analytics.com/g/collect?v=2&tid=G-PROPA11111&en=page_view&gcd=13p3p3p3p5");
+  const preB = parseGA4Request("https://www.google-analytics.com/g/collect?v=2&tid=G-PROPB22222&en=page_view&gcd=13p3p3p3p5");
+  const postA = parseGA4Request("https://www.google-analytics.com/g/collect?v=2&tid=G-PROPA11111&en=page_view&gcd=13r3r3r3r5");
+  const postB = parseGA4Request("https://www.google-analytics.com/g/collect?v=2&tid=G-PROPB22222&en=page_view&gcd=13p3p3p3p5");
+  const resPartial = evaluateConsentCompliance({
+    cmpAccepted: "#onetrust-accept-btn-handler",
+    preConsentGa4: [...preA, ...preB],
+    preConsentMeta: [],
+    postConsentGa4: [...postA, ...postB],
+    pageUrl: "https://multi.example.de/",
+  });
+  assert.ok(resPartial.criticalBugs.some((b) => b.code === "GA4_CONSENT_STUCK_DENIED" && b.pixelId === "G-PROPB22222"));
+  assert.ok(!resPartial.criticalBugs.some((b) => b.pixelId === "G-PROPA11111"));
+
+  // 2. Storage granted (r,r) but ad_user_data & ad_personalization stayed denied (p,p) -> GA4_CONSENT_AD_SIGNALS_DENIED
+  const postAdDenied = parseGA4Request("https://www.google-analytics.com/g/collect?v=2&tid=G-ADV2333333&en=page_view&gcd=13r3r3p3p5");
+  const resAd = evaluateConsentCompliance({
+    cmpAccepted: "#onetrust-accept-btn-handler",
+    preConsentGa4: [],
+    preConsentMeta: [],
+    postConsentGa4: postAdDenied,
+    pageUrl: "https://adv2.example.de/",
+  });
+  assert.ok(resAd.criticalBugs.some((b) => b.code === "GA4_CONSENT_AD_SIGNALS_DENIED" && b.pixelId === "G-ADV2333333"));
+
+  // 3. Pre-consent denied hit sent, ZERO post-accept hit arrived -> GA4_CONSENT_NO_POST_ACCEPT_UPDATE
+  const resNoPost = evaluateConsentCompliance({
+    cmpAccepted: "#onetrust-accept-btn-handler",
+    preConsentGa4: preA,
+    preConsentMeta: [],
+    postConsentGa4: [],
+    pageUrl: "https://silent.example.de/",
+  });
+  assert.ok(resNoPost.criticalBugs.some((b) => b.code === "GA4_CONSENT_NO_POST_ACCEPT_UPDATE" && b.pixelId === "G-PROPA11111"));
+
+  // 4. Unfamiliar gcd encoding -> reported as unknown, ZERO false failure
+  const unk = decodeConsentModeGcd("99z9z9z9z9");
+  assert.equal(unk.unknownEncoding, true);
+  assert.equal(unk.ad_storage, "unknown");
+  const postUnk = parseGA4Request("https://www.google-analytics.com/g/collect?v=2&tid=G-UNK4444444&en=page_view&gcd=99z9z9z9z9");
+  const resUnk = evaluateConsentCompliance({
+    cmpAccepted: "#onetrust-accept-btn-handler",
+    preConsentGa4: [],
+    preConsentMeta: [],
+    postConsentGa4: postUnk,
+    pageUrl: "https://unk.example.de/",
+  });
+  assert.equal(resUnk.criticalBugs.length, 0);
+  assert.equal(resUnk.propertyConsentStates[0].status, "unknown");
+
+  // 5. Legitimate Consent Mode v2 denied->granted page_view replay is NOT flagged as GA4_DUPLICATE_PAGEVIEW
+  const replayDenied = parseGA4Request("https://www.google-analytics.com/g/collect?v=2&tid=G-REPLAY1234&en=page_view&gcd=13p3p3p3p5&dl=https%3A%2F%2Fshop.de%2F");
+  const replayGranted = parseGA4Request("https://www.google-analytics.com/g/collect?v=2&tid=G-REPLAY1234&en=page_view&gcd=13r3r3r3r5&dl=https%3A%2F%2Fshop.de%2F");
+  const replayRes = analyzeStage({
+    stage: "homepage",
+    pageUrl: "https://shop.de/",
+    ga4Events: [...replayDenied, ...replayGranted],
+    siteHasGA4: true,
+  });
+  assert.equal(replayRes.criticalBugs.filter((b) => b.code === "GA4_DUPLICATE_PAGEVIEW").length, 0);
+});
+
+test("Custom first-party GA4 collector paths, HTTP 502 collector errors, and per-property funnel coverage", () => {
+  // 1. Custom first-party path carrying valid MP v2 payload
+  const custom = parseGA4Request(
+    "https://metrics.brand.com/pw-ingest?v=2&tid=G-CUSTOM1234&en=add_to_cart&epn.value=49.00&cu=USD"
+  );
+  assert.equal(custom.length, 1);
+  assert.equal(custom[0].customCollector, true);
+  assert.equal(custom[0].tid, "G-CUSTOM1234");
+
+  // 2. Collector returning HTTP 502 emits COLLECTOR_HTTP_ERROR and does NOT count as delivered
+  const failed502 = parseGA4Request(
+    "https://sgtm.brand.com/g/collect?v=2&tid=G-FAIL502000&en=add_to_cart&epn.value=50&cu=USD"
+  );
+  failed502[0].httpStatus = 502;
+  failed502[0].deliveryState = "failed";
+  failed502[0].failureReason = "HTTP 502";
+  const stage502 = analyzeStage({
+    stage: "add_to_cart",
+    pageUrl: "https://brand.com/products/shirt",
+    ga4Events: failed502,
+    siteHasGA4: true,
+  });
+  assert.ok(stage502.criticalBugs.some((b) => b.code === "COLLECTOR_HTTP_ERROR" && b.pixelId === "G-FAIL502000"));
+
+  // 3. Multi-property masking prevention: Property B fires add_to_cart, Property A only fired page_view -> Property A MUST be flagged
+  const propBAtc = parseGA4Request(
+    "https://www.google-analytics.com/g/collect?v=2&tid=G-PROPB99999&en=add_to_cart&epn.value=49&cu=USD"
+  );
+  const funnel = evaluateFunnelIntegrity({
+    productUrl: "https://brand.com/products/shirt",
+    allProductGa4Events: propBAtc,
+    cartMutationConfirmed: true,
+    siteHasGA4: true,
+    siteGa4Ids: ["G-PROPA11111", "G-PROPB99999"],
+  });
+  assert.ok(funnel.some((f) => f.code === "GA4_ADD_TO_CART_NOT_FIRING" && f.pixelId === "G-PROPA11111"));
+  assert.ok(!funnel.some((f) => f.pixelId === "G-PROPB99999"));
+
+  // 4. Event verification matrix accurately distinguishes verified vs failed vs missing vs not_tested
+  const matrix = buildEventVerificationMatrix({
+    siteType: "ecommerce",
+    ga4Events: [...failed502, ...propBAtc],
+    metaEvents: [],
+    ga4Ids: ["G-FAIL502000", "G-PROPB99999"],
+    metaIds: [],
+    productFound: true,
+    atcConfirmed: true,
+    atcMethod: "network:/cart/add.js",
+    checkoutConfirmed: false,
+  });
+  assert.ok(matrix.some((r) => r.stage === "add_to_cart" && r.pixelId === "G-FAIL502000" && r.status === "failed" && r.httpStatus === 502));
+  assert.ok(matrix.some((r) => r.stage === "add_to_cart" && r.pixelId === "G-PROPB99999" && r.status === "verified"));
+  assert.ok(matrix.some((r) => r.stage === "checkout" && r.status === "not_tested"));
+});
+
+test("validateCartApiResponse confirms Shopify /cart/add.js 200 and rejects GraphQL userErrors out-of-stock", () => {
+  const shopifyOk = validateCartApiResponse({
+    url: "https://store.example.com/cart/add.js",
+    status: 200,
+    text: JSON.stringify({ id: 44123456, variant_id: 44123456, quantity: 1, title: "Espresso Kettle" }),
+    isGraphql: false,
+  });
+  assert.equal(shopifyOk.confirmed, true);
+  assert.equal(shopifyOk.rejected, false);
+
+  const gqlNoStock = validateCartApiResponse({
+    url: "https://store.example.com/api/2024-07/graphql.json",
+    status: 200,
+    text: JSON.stringify({
+      data: {
+        cartLinesAdd: {
+          cart: null,
+          userErrors: [{ field: ["lines"], message: "The product is out of stock." }],
+        },
+      },
+    }),
+    isGraphql: true,
+  });
+  assert.equal(gqlNoStock.confirmed, false);
+  assert.equal(gqlNoStock.rejected, true);
+  assert.match(gqlNoStock.reason, /out of stock/i);
+
+  const gqlOk = validateCartApiResponse({
+    url: "https://store.example.com/api/2024-07/graphql.json",
+    status: 200,
+    text: JSON.stringify({
+      data: {
+        cartLinesAdd: {
+          cart: { id: "gid://shopify/Cart/abc123", totalQuantity: 1 },
+          userErrors: [],
+        },
+      },
+    }),
+    isGraphql: true,
+  });
+  assert.equal(gqlOk.confirmed, true);
+  assert.equal(gqlOk.rejected, false);
 });

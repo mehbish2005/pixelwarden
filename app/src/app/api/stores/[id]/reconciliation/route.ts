@@ -31,17 +31,32 @@ export async function GET(
 
   const collectUrl = `${origin}/api/telemetry/collect`;
 
-  const customPixelSnippet = `// PixelWarden Checkout Purchase Reconciliation Pixel (Zero PII)
+  const customPixelSnippet = `// PixelWarden Checkout Reconciliation Listener (Zero PII)
 // Shopify Admin -> Settings -> Customer events -> Add custom pixel
+// Records Shopify checkout_completed on the canonical numeric Shopify Order ID
+// so it matches your orders/create webhook 1:1 without overstating pixel delivery.
 analytics.subscribe("checkout_completed", (event) => {
   const co = event?.data?.checkout || {};
   const ord = co.order || {};
-  const orderRef = String(ord.id || co.token || "").split("/").pop();
+  const rawOrderId = String(ord.id || "").trim();
+  const orderRef = rawOrderId.replace(/^gid:\\/\\/shopify\\/Order\\//i, "").split("/").pop();
   if (!orderRef) return;
+
+  // Strictly inspect purchase-specific dataLayer entries only (never infer from generic fbq or unrelated event IDs)
   const dl = typeof window !== "undefined" && Array.isArray(window.dataLayer) ? window.dataLayer : [];
-  const hasGa4Purchase = dl.some((e) => e && (e.event === "purchase" || e[1] === "purchase"));
-  const hasMetaPurchase = typeof window !== "undefined" && typeof window.fbq === "function";
-  const hasMetaEventId = dl.some((e) => Boolean(e && (e.event_id || e.eventID)));
+  const purchaseEntries = dl.filter(
+    (e) => e && typeof e === "object" && (e.event === "purchase" || (e[0] === "event" && e[1] === "purchase"))
+  );
+  const hasGa4Purchase = purchaseEntries.length > 0;
+  const metaPurchaseEntries = dl.filter(
+    (e) => e && typeof e === "object" && (e.event === "meta_purchase" || e.event === "Purchase")
+  );
+  const hasMetaPurchase = metaPurchaseEntries.length > 0;
+  const hasMetaEventId = [...metaPurchaseEntries, ...purchaseEntries].some((e) => {
+    const payload = e[2] && typeof e[2] === "object" ? e[2] : e;
+    return Boolean(payload && (payload.event_id || payload.eventID));
+  });
+
   fetch("${collectUrl}", {
     method: "POST",
     keepalive: true,
@@ -49,6 +64,7 @@ analytics.subscribe("checkout_completed", (event) => {
     body: JSON.stringify({
       storeId: "${stats.storeId}",
       token: "${stats.ingestToken}",
+      eventSource: "shopify_checkout_completed",
       orderRef,
       value: Number(co.totalPrice?.amount || 0),
       currency: String(co.currencyCode || co.totalPrice?.currencyCode || "USD"),

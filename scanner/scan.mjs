@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
 import {
   parseGA4Request,
@@ -14,6 +14,7 @@ import {
   analyzeStage,
   evaluateConsentCompliance,
   evaluateFunnelIntegrity,
+  buildEventVerificationMatrix,
   deduplicateFindings,
   summarizeMetaEventIdCoverage,
 } from "./parsers.mjs";
@@ -43,13 +44,204 @@ function parseCsvTargets(filePath) {
   const rows = [];
   for (let i = 1; i < lines.length; i++) {
     const parts = lines[i].split(",").map((s) => s.trim().replace(/^"|"$/g, ""));
-    let domain = parts[0];
-    if (!domain) continue;
-    domain = domain.replace(/^https?:\/\//i, "").replace(/\/.*$/, "").trim();
+    const rawCol0 = parts[0] || "";
+    if (!rawCol0) continue;
+    const rawTargetUrl = parts[3] || (/^https?:\/\//i.test(rawCol0) ? rawCol0 : "");
+    let domain = rawCol0;
+    if (/^https?:\/\//i.test(rawCol0)) {
+      try {
+        domain = new URL(rawCol0).hostname.replace(/^www\./i, "").toLowerCase();
+      } catch {
+        domain = rawCol0.replace(/^https?:\/\//i, "").replace(/\/.*$/, "").trim();
+      }
+    } else {
+      domain = rawCol0.replace(/^https?:\/\//i, "").replace(/\/.*$/, "").trim();
+    }
     const pinnedProductUrl = parts[2] || "";
-    rows.push({ domain, notes: parts[1] || "", pinnedProductUrl });
+    rows.push({ domain, notes: parts[1] || "", pinnedProductUrl, targetUrl: rawTargetUrl });
   }
   return rows;
+}
+
+/**
+ * Validate a cart mutation HTTP response body so:
+ * - Shopify Ajax `POST /cart/add.js` 200 with valid item/cart JSON is CONFIRMED
+ * - GraphQL 200 with `errors` or `userErrors` or `cart: null` (e.g. out of stock) is REJECTED
+ * - WooCommerce `{ error: true }` or Shopify `{ status: 422 }` is REJECTED
+ */
+export function validateCartApiResponse({ url, status, text = "", isGraphql = false }) {
+  if (status < 200 || status >= 300) {
+    return { confirmed: false, rejected: true, reason: `HTTP ${status}` };
+  }
+  const trimmed = String(text || "").trim();
+  if (!trimmed) {
+    // 204 No Content or empty 200 on non-GraphQL REST endpoint is ambiguous; let cart state verify
+    return { confirmed: !isGraphql, rejected: false, ambiguous: true, reason: "empty_body" };
+  }
+
+  let json = null;
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      json = JSON.parse(trimmed);
+    } catch {
+      return { confirmed: false, rejected: false, ambiguous: true, reason: "non_json" };
+    }
+  }
+
+  if (isGraphql) {
+    if (!json || typeof json !== "object") {
+      return { confirmed: false, rejected: true, reason: "GraphQL response was not valid JSON" };
+    }
+    if (Array.isArray(json.errors) && json.errors.length > 0) {
+      const msg = json.errors[0]?.message || "GraphQL error";
+      return { confirmed: false, rejected: true, reason: `GraphQL errors: ${String(msg).slice(0, 120)}` };
+    }
+    const data = json.data;
+    if (!data || typeof data !== "object") {
+      return { confirmed: false, rejected: true, reason: "GraphQL response missing data" };
+    }
+    let foundConfirmedCart = false;
+    for (const val of Object.values(data)) {
+      if (!val || typeof val !== "object") continue;
+      if (Array.isArray(val.userErrors) && val.userErrors.length > 0) {
+        const msg = val.userErrors[0]?.message || "userErrors present";
+        return {
+          confirmed: false,
+          rejected: true,
+          reason: `GraphQL userErrors: ${String(msg).slice(0, 120)}`,
+        };
+      }
+      if (Array.isArray(val.errors) && val.errors.length > 0) {
+        const msg = val.errors[0]?.message || "mutation errors present";
+        return {
+          confirmed: false,
+          rejected: true,
+          reason: `GraphQL errors: ${String(msg).slice(0, 120)}`,
+        };
+      }
+      if (Object.prototype.hasOwnProperty.call(val, "cart")) {
+        if (!val.cart || typeof val.cart !== "object") {
+          return { confirmed: false, rejected: true, reason: "GraphQL returned cart: null" };
+        }
+        const totalQty = Number(val.cart.totalQuantity ?? val.cart.total_quantity ?? NaN);
+        const linesEdges = val.cart.lines?.edges || val.cart.lines?.nodes || val.cart.items;
+        if (
+          (Number.isFinite(totalQty) && totalQty > 0) ||
+          (Array.isArray(linesEdges) && linesEdges.length > 0) ||
+          Boolean(val.cart.id)
+        ) {
+          foundConfirmedCart = true;
+        } else {
+          return { confirmed: false, rejected: true, reason: "GraphQL cart has 0 items" };
+        }
+      } else if (val.id || (Array.isArray(val.items) && val.items.length > 0)) {
+        foundConfirmedCart = true;
+      }
+    }
+    return foundConfirmedCart
+      ? { confirmed: true, rejected: false, reason: "graphql_cart_confirmed" }
+      : { confirmed: false, rejected: true, reason: "GraphQL mutation returned no cart confirmation" };
+  }
+
+  // Non-GraphQL JSON (Shopify /cart/add.js, WooCommerce wc-ajax, BigCommerce, custom REST)
+  if (json && typeof json === "object") {
+    if (json.error === true || (typeof json.status === "number" && json.status >= 400)) {
+      return {
+        confirmed: false,
+        rejected: true,
+        reason: String(json.description || json.message || "Cart API returned error payload").slice(0, 120),
+      };
+    }
+    if (
+      json.id ||
+      json.variant_id ||
+      json.key ||
+      json.product_id ||
+      json.cart_hash ||
+      json.fragments ||
+      (Array.isArray(json.items) && json.items.length > 0) ||
+      (typeof json.item_count === "number" && json.item_count > 0) ||
+      (json.cart && typeof json.cart === "object") ||
+      json.success === true
+    ) {
+      return { confirmed: true, rejected: false, reason: "cart_api_json_confirmed" };
+    }
+    return { confirmed: false, rejected: false, ambiguous: true, reason: "ambiguous_cart_json" };
+  }
+
+  // HTML or redirect response from non-AJAX form POST /cart/add
+  return {
+    confirmed: /\/cart\/add(?:\.js|\.json)?(?:\?|$)/i.test(url),
+    rejected: false,
+    ambiguous: true,
+    reason: "non_json_2xx",
+  };
+}
+
+/**
+ * Shopify Guaranteed In-Stock SKU Discovery via `/products.json?limit=15`:
+ * Finds a real, available, positive-priced physical product (skipping gift cards,
+ * warranties, samples, pre-order/sold-out hero launches) in ~150ms.
+ */
+async function findShopifyInStockProductUrl(page, excludePath = "") {
+  try {
+    return await page.evaluate(async (skipPath) => {
+      try {
+        const res = await fetch("/products.json?limit=15", {
+          credentials: "same-origin",
+          cache: "no-store",
+        });
+        if (!res.ok) return "";
+        const data = await res.json();
+        const products = Array.isArray(data?.products) ? data.products : [];
+        const badSlug =
+          /(gift[-_]?card|e[-_]?gift|digital[-_]?gift|sample|warranty|shipping[-_]?protection|route[-_]?protection|donation|tip|pre[-_]?order|coming[-_]?soon|deposit|waitlist)/i;
+        for (const p of products) {
+          if (!p?.handle || badSlug.test(p.handle) || badSlug.test(p.title || "")) continue;
+          const candidatePath = `/products/${p.handle}`;
+          if (skipPath && skipPath.toLowerCase().includes(candidatePath.toLowerCase())) continue;
+          const variants = Array.isArray(p.variants) ? p.variants : [];
+          const hasInStock = variants.some(
+            (v) => v && v.available === true && Number(v.price) > 0
+          );
+          if (hasInStock) {
+            return `${location.origin}${candidatePath}`;
+          }
+        }
+        return "";
+      } catch {
+        return "";
+      }
+    }, excludePath);
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Snapshot Shopify `/cart.js` item_count cleanly in-page (returns null on non-Shopify sites).
+ */
+async function readShopifyCartItemCount(page) {
+  try {
+    return await page.evaluate(async () => {
+      try {
+        const res = await fetch("/cart.js", { credentials: "same-origin", cache: "no-store" });
+        if (!res.ok) return null;
+        const ct = (res.headers.get("content-type") || "").toLowerCase();
+        if (!ct.includes("json") && !ct.includes("javascript")) return null;
+        const data = await res.json();
+        if (typeof data?.item_count === "number") return data.item_count;
+        if (Array.isArray(data?.items)) {
+          return data.items.reduce((sum, it) => sum + Number(it?.quantity || 1), 0);
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    });
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -277,7 +469,7 @@ async function inspectSiteContext(page) {
 /**
  * Pick a REAL physical product URL (strictly skipping gift cards, warranties, samples, donations)
  */
-async function findRealProductUrl(page) {
+async function findRealProductUrls(page) {
   return page.evaluate(() => {
     const host = location.hostname.replace(/^www\./, "");
     const badSlug =
@@ -362,7 +554,18 @@ async function findRealProductUrl(page) {
       .filter(Boolean)
       .sort((a, b) => b.score - a.score);
 
-    if (scored[0]?.href) return scored[0].href;
+    const unique = [];
+    const seenPath = new Set();
+    for (const item of scored) {
+      try {
+        const p = new URL(item.href).pathname.replace(/\/+$/, "").toLowerCase();
+        if (seenPath.has(p)) continue;
+        seenPath.add(p);
+        unique.push(item.href);
+        if (unique.length >= 4) break;
+      } catch {}
+    }
+    if (unique.length > 0) return unique;
 
     // Fallback: inspect JSON-LD for an explicit schema.org Product URL
     for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
@@ -377,15 +580,20 @@ async function findRealProductUrl(page) {
           if (n && String(n["@type"] || "").toLowerCase() === "product" && typeof n.url === "string") {
             const u = new URL(n.url, location.href);
             if (u.hostname.replace(/^www\./, "").endsWith(host) && !badSlug.test(u.pathname)) {
-              return u.href;
+              return [u.href];
             }
           }
         }
       } catch {}
     }
 
-    return "";
+    return [];
   });
+}
+
+async function findRealProductUrl(page) {
+  const list = await findRealProductUrls(page);
+  return list[0] || "";
 }
 
 async function readDataLayerEvents(page, prevLen = 0) {
@@ -493,6 +701,9 @@ async function tryAddToCart(page, onCartApiHitRef) {
     '[class*="addToCart" i]:not([disabled])',
   ];
 
+  // Snapshot authoritative Shopify /cart.js item_count BEFORE clicking Add to Cart
+  const beforeCartCount = await readShopifyCartItemCount(page);
+
   let clickedSelector = null;
   for (const sel of atcSelectors) {
     try {
@@ -533,16 +744,27 @@ async function tryAddToCart(page, onCartApiHitRef) {
   }
 
   if (!clickedSelector) {
-    return { attempted: false, confirmed: false, method: "" };
+    return { attempted: false, confirmed: false, method: "No Add-to-Cart button found" };
   }
 
-  await page.waitForTimeout(4000);
+  // Wait up to 3.5s for cart API mutation & UI update, then settle any pending response body checks
+  await page.waitForTimeout(3500);
+  if (Array.isArray(onCartApiHitRef.pendingChecks) && onCartApiHitRef.pendingChecks.length > 0) {
+    await Promise.allSettled(onCartApiHitRef.pendingChecks);
+  }
 
-  // Confirm cart mutation via network hit (/cart/add 200, GraphQL cartLinesAdd, wc-ajax) OR cart redirect OR visible checkout button in opened cart drawer
+  // Authoritative before/after Shopify /cart.js delta verification when response alone is absent or ambiguous
+  const afterCartCount = await readShopifyCartItemCount(page);
+  const cartDeltaConfirmed =
+    beforeCartCount !== null &&
+    afterCartCount !== null &&
+    afterCartCount > beforeCartCount;
+
+  // Confirm cart mutation via validated network response OR cart.js item_count delta OR cart redirect OR drawer checkout (unless explicitly rejected by GraphQL/API error!)
   const urlNow = page.url();
   const redirectedToCart = /\/cart(\b|\/|\?)|\/warenkorb(\b|\/|\?)/i.test(urlNow);
   let drawerOpened = false;
-  if (!onCartApiHitRef.hit && !redirectedToCart) {
+  if (!onCartApiHitRef.hit && !cartDeltaConfirmed && !redirectedToCart && !onCartApiHitRef.rejectedReason) {
     try {
       const drawerCheckout = page.locator(
         'cart-drawer button[name="checkout"], [id*="CartDrawer" i] button[name="checkout"], [class*="cart-drawer" i] button[name="checkout"], [class*="cart-drawer" i] a[href*="/checkout"], [id*="cart-drawer" i] a[href*="/checkout"]'
@@ -550,17 +772,27 @@ async function tryAddToCart(page, onCartApiHitRef) {
       drawerOpened = await drawerCheckout.isVisible({ timeout: 450 }).catch(() => false);
     } catch {}
   }
-  const confirmed = Boolean(onCartApiHitRef.hit || redirectedToCart || drawerOpened);
+
+  const confirmed = Boolean(
+    onCartApiHitRef.hit ||
+      cartDeltaConfirmed ||
+      (!onCartApiHitRef.rejectedReason && (redirectedToCart || drawerOpened))
+  );
 
   return {
     attempted: true,
     confirmed,
+    rejectedReason: onCartApiHitRef.rejectedReason || "",
     method: onCartApiHitRef.hit
       ? `network:${onCartApiHitRef.url}`
-      : redirectedToCart
+      : cartDeltaConfirmed
+      ? `cart_delta:${beforeCartCount}->${afterCartCount}`
+      : confirmed && redirectedToCart
       ? "redirect:/cart"
-      : drawerOpened
+      : confirmed && drawerOpened
       ? "drawer:cart-opened"
+      : onCartApiHitRef.rejectedReason
+      ? `rejected:${onCartApiHitRef.rejectedReason}`
       : "unconfirmed",
   };
 }
@@ -753,10 +985,12 @@ async function renderProofCard(browser, result, outPath) {
     .map((h) => `<li><code>${esc(h)}</code></li>`)
     .join("");
 
-  const hasPixels =
+  const hasPrimaryPixels =
     result.ga4HitCount > 0 ||
     result.metaHitCount > 0 ||
-    result.tiktokHitCount > 0 ||
+    result.tiktokHitCount > 0;
+  const hasAnyPixels =
+    hasPrimaryPixels ||
     (result.googleAdsHitCount || 0) > 0 ||
     (result.pinterestHitCount || 0) > 0 ||
     (result.snapchatHitCount || 0) > 0 ||
@@ -765,12 +999,17 @@ async function renderProofCard(browser, result, outPath) {
     result.ga4Ids.length > 0 ||
     result.metaIds.length > 0 ||
     result.tiktokIds.length > 0;
+  const hasMissingCartSignal = (result.warnings || []).some((w) => {
+    const code = typeof w === "string" ? w : w?.code || "";
+    return /GA4_ADD_TO_CART_NOT_FIRING|META_ADD_TO_CART_NOT_FIRING/i.test(code);
+  });
 
   const isWebsiteMode = result.siteType === "website";
   const isVerifiedPass =
     !result.botBlocked &&
     result.criticalBugs.length === 0 &&
-    hasPixels &&
+    hasPrimaryPixels &&
+    !hasMissingCartSignal &&
     (isWebsiteMode
       ? Boolean(result.secondaryPageVerified)
       : Boolean(result.productFound) && Boolean(result.atcConfirmed));
@@ -788,17 +1027,23 @@ async function renderProofCard(browser, result, outPath) {
             <div class="detail-pass">${
               isWebsiteMode
                 ? "0 critical tracking defects detected across homepage, consent banner, and verified secondary page navigation."
-                : "0 critical GA4 or Meta Pixel defects detected across homepage, product page, consent banner, and verified Add-to-Cart mutation."
+                : result.checkoutConfirmed
+                  ? "0 critical GA4 or Meta Pixel defects detected across homepage, consent banner, product page, confirmed Add-to-Cart, and checkout initiation."
+                  : "0 critical GA4 or Meta Pixel defects detected across homepage, consent banner, product page, and confirmed Add-to-Cart. Checkout initiation was not tested."
             }</div>
            </div>`
         : `<div class="warn-box">
-            <span class="badge-warn">${hasPixels ? "PARTIAL CHECK · NOT FULLY TESTED" : "NOT TESTED · NO PIXELS OBSERVED"}</span>
+            <span class="badge-warn">${hasAnyPixels ? "PARTIAL CHECK · REVIEW COVERAGE" : "NOT TESTED · NO PIXELS OBSERVED"}</span>
             <div class="detail-warn">${
-              hasPixels
-                ? isWebsiteMode
-                  ? "Tracking tags were observed on the homepage, but multi-page navigation could not be confirmed automatically."
-                  : "Tracking tags were observed, but the full product page and Add-to-Cart funnel could not be verified automatically. PixelWarden does not issue a green Pass without confirmed cart coverage."
-                : "No GA4, Meta, Google Ads, TikTok, LinkedIn, Pinterest, Snapchat, or Klaviyo tracking requests were observed during headless capture."
+              hasAnyPixels
+                ? hasMissingCartSignal
+                  ? "Cart mutation was confirmed, but an expected GA4 or Meta Add-to-Cart browser beacon was not observed. Inspect the verification matrix below."
+                  : !hasPrimaryPixels
+                    ? "Only secondary ad/retention tags were observed without primary GA4 or Meta Pixel telemetry."
+                    : isWebsiteMode
+                      ? "Tracking tags were observed on the landing page, but multi-page navigation could not be confirmed automatically."
+                      : "Tracking tags were observed, but full product page and Add-to-Cart funnel coverage could not be verified automatically."
+                : "No accepted GA4, Meta, Google Ads, TikTok, LinkedIn, Pinterest, Snapchat, or Klaviyo tracking requests were observed during browser capture."
             }</div>
            </div>`;
 
@@ -847,9 +1092,9 @@ async function renderProofCard(browser, result, outPath) {
         ${
           isWebsiteMode
             ? `Secondary Page: ${esc(result.secondaryPageUrl || "None discovered")} &nbsp;|&nbsp; Verified: ${esc(result.secondaryPageVerified ? "Yes" : "No")} &nbsp;|&nbsp; Google Ads: ${esc((result.googleAdsIds || []).join(", ") || "None")} &nbsp;|&nbsp; LinkedIn: ${esc((result.linkedinIds || []).join(", ") || "None")}`
-            : `Product URL: ${esc(result.productUrl || "None discovered")} &nbsp;|&nbsp; ATC Verified: ${esc(result.atcConfirmed ? "Yes" : "No")} &nbsp;|&nbsp; Checkout: ${esc(result.checkoutConfirmed ? "Yes" : result.checkoutGate === "otp_login_required" ? "OTP/Login Gate" : "No")} &nbsp;|&nbsp; CAPI event_id: ${esc(
+            : `Product URL: ${esc(result.productUrl || "None discovered")} &nbsp;|&nbsp; ATC Verified: ${esc(result.atcConfirmed ? "Yes" : "No")} &nbsp;|&nbsp; Checkout: ${esc(result.checkoutConfirmed ? "Yes" : result.checkoutGate === "otp_login_required" ? "OTP/Login Gate" : "Not tested")} &nbsp;|&nbsp; Browser event_id: ${esc(
                 result.metaConversionEventCount > 0
-                  ? `${result.metaEventIdCount}/${result.metaConversionEventCount} paired`
+                  ? `${result.metaEventIdCount}/${result.metaConversionEventCount} present`
                   : "n/a"
               )}`
         }
@@ -866,10 +1111,40 @@ async function renderProofCard(browser, result, outPath) {
   await page.close();
 }
 
-async function scanDomain(browser, target) {
+function appendPreviewParamIfNeeded(rawUrl, previewThemeId, expectedDomain) {
+  if (!rawUrl || !previewThemeId) return rawUrl;
+  try {
+    const u = new URL(rawUrl);
+    const cleanHost = u.hostname.replace(/^www\./i, "").toLowerCase();
+    const cleanDom = String(expectedDomain || "").replace(/^www\./i, "").toLowerCase();
+    if (cleanHost === cleanDom || cleanHost.endsWith(`.${cleanDom}`)) {
+      if (!u.searchParams.has("preview_theme_id")) {
+        u.searchParams.set("preview_theme_id", previewThemeId);
+      }
+      return u.href;
+    }
+  } catch {}
+  return rawUrl;
+}
+
+export async function scanDomain(browser, target, opts = {}) {
   const { domain, notes } = target;
-  const homeUrl = `https://${domain}`;
+  const rawTargetUrl = target.targetUrl && /^https?:\/\//i.test(target.targetUrl) ? target.targetUrl : "";
+  const homeUrl = rawTargetUrl || `https://${domain}`;
+  let previewThemeId = "";
+  let targetUrlIsProduct = false;
+  try {
+    const parsedTarget = new URL(homeUrl);
+    previewThemeId =
+      parsedTarget.searchParams.get("preview_theme_id") ||
+      parsedTarget.searchParams.get("pb") ||
+      "";
+    targetUrlIsProduct = /\/products?\/[^/?#]+|\/p\/[^/?#]+|\/item\/[^/?#]+/i.test(parsedTarget.pathname);
+  } catch {}
+  const isPreviewUrl = Boolean(previewThemeId);
   const scannedAt = new Date().toISOString();
+  const skipProof = Boolean(opts.skipProof);
+  const allowLocalhost = Boolean(opts.allowLocalhost);
 
   const context = await browser.newContext({
     userAgent:
@@ -881,6 +1156,15 @@ async function scanDomain(browser, target) {
   const dnsSafeCache = new Map();
   await context.route("**/*", async (route) => {
     const reqUrl = route.request().url();
+    if (allowLocalhost) {
+      try {
+        const u = new URL(reqUrl);
+        if (u.hostname === "127.0.0.1" || u.hostname === "localhost") {
+          await route.continue().catch(() => {});
+          return;
+        }
+      } catch {}
+    }
     const ok = await checkScannerRouteSafety(reqUrl, dnsSafeCache);
     if (!ok) {
       await route.abort("blockedbyclient").catch(() => {});
@@ -898,33 +1182,117 @@ async function scanDomain(browser, target) {
   let stageKlaviyo = [];
   let stageLinkedIn = [];
   let stageGtmErrors = [];
-  const cartApiHitRef = { hit: false, url: "" };
+  let stageCollectorErrors = [];
+  let currentStageName = "homepage";
+  let lastAnalyticsEventAt = 0;
+  const reqToEvents = new WeakMap();
+  const cartApiHitRef = { hit: false, url: "", rejectedReason: "", pendingChecks: [] };
 
   // Context-level listeners catch main frame, sandboxed iframes, AND Web Workers!
   context.on("request", (req) => {
     const url = req.url();
     const postData = req.postData() || "";
+    const parsedForReq = [];
+
     const ga4 = parseGA4Request(url, postData);
-    if (ga4.length) stageGA4.push(...ga4);
+    if (ga4.length) {
+      stageGA4.push(...ga4);
+      parsedForReq.push(...ga4);
+    }
     const meta = parseMetaRequest(url, postData);
-    if (meta) stageMeta.push(meta);
+    if (meta) {
+      stageMeta.push(meta);
+      parsedForReq.push(meta);
+    }
     const tt = parseTikTokRequest(url, postData);
-    if (tt) stageTikTok.push(tt);
+    if (tt) {
+      stageTikTok.push(tt);
+      parsedForReq.push(tt);
+    }
     const gads = parseGoogleAdsRequest(url, postData);
-    if (gads) stageGoogleAds.push(gads);
+    if (gads) {
+      stageGoogleAds.push(gads);
+      parsedForReq.push(gads);
+    }
     const pin = parsePinterestRequest(url, postData);
-    if (pin) stagePinterest.push(pin);
+    if (pin) {
+      stagePinterest.push(pin);
+      parsedForReq.push(pin);
+    }
     const snap = parseSnapchatRequest(url, postData);
-    if (snap) stageSnapchat.push(snap);
+    if (snap) {
+      stageSnapchat.push(snap);
+      parsedForReq.push(snap);
+    }
     const klav = parseKlaviyoRequest(url, postData);
-    if (klav) stageKlaviyo.push(klav);
+    if (klav) {
+      stageKlaviyo.push(klav);
+      parsedForReq.push(klav);
+    }
     const li = parseLinkedInRequest(url, postData);
-    if (li) stageLinkedIn.push(li);
+    if (li) {
+      stageLinkedIn.push(li);
+      parsedForReq.push(li);
+    }
+
+    if (parsedForReq.length > 0) {
+      lastAnalyticsEventAt = Date.now();
+      reqToEvents.set(req, parsedForReq);
+    }
+  });
+
+  context.on("requestfailed", (req) => {
+    const tracked = reqToEvents.get(req);
+    if (!tracked || tracked.length === 0) return;
+    const errText = req.failure()?.errorText || "request_failed";
+    // Only flag unambiguous hard transport/DNS/TLS failures; ignore Chromium's benign
+    // ERR_ABORTED / generic ERR_FAILED on no-cors keepalive/sendBeacon unload pings!
+    const isHardTransportFailure =
+      /ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_TIMED_OUT|ERR_CERT_|ERR_SSL_|ERR_TUNNEL_CONNECTION_FAILED|ERR_INTERNET_DISCONNECTED/i.test(
+        errText
+      );
+    if (!isHardTransportFailure) return;
+    for (const ev of tracked) {
+      ev.deliveryState = "failed";
+      ev.failureReason = errText;
+      stageCollectorErrors.push({
+        platform: ev.platform,
+        pixelId: ev.tid || ev.pixelId || "",
+        event: ev.event || "",
+        status: errText,
+        url: ev.endpointUrl || req.url().slice(0, 160),
+        stage: currentStageName,
+      });
+    }
   });
 
   context.on("response", (res) => {
+    const req = res.request();
     const url = res.url();
     const status = res.status();
+
+    // Update HTTP delivery status for any tracked analytics/ad beacon
+    const tracked = reqToEvents.get(req);
+    if (tracked && tracked.length > 0) {
+      for (const ev of tracked) {
+        ev.httpStatus = status;
+        if (status >= 400) {
+          ev.deliveryState = "failed";
+          ev.failureReason = `HTTP ${status}`;
+          stageCollectorErrors.push({
+            platform: ev.platform,
+            pixelId: ev.tid || ev.pixelId || "",
+            event: ev.event || "",
+            status,
+            url: ev.endpointUrl || url.slice(0, 160),
+            stage: currentStageName,
+          });
+        } else {
+          ev.deliveryState = "endpoint_accepted";
+        }
+      }
+    }
+
     if (
       (url.includes("googletagmanager.com/gtm.js") ||
         url.includes("googletagmanager.com/gtag/js")) &&
@@ -932,38 +1300,70 @@ async function scanDomain(browser, target) {
     ) {
       stageGtmErrors.push({ url, status });
     }
-    const reqMethod = res.request().method();
-    const isStaticAsset = /\.(?:svg|png|jpe?g|webp|gif|ico|css|js|woff2?|ttf)(?:\?|$)/i.test(url);
+
+    // Cart mutation classification by browser resource type + HTTP method (NEVER excludes `/cart/add.js`!)
+    const reqMethod = req.method().toUpperCase();
+    const resourceType = req.resourceType();
+    const isMediaOrStyle =
+      resourceType === "image" ||
+      resourceType === "stylesheet" ||
+      resourceType === "font" ||
+      resourceType === "media" ||
+      resourceType === "script";
+    const isMutationMethod = reqMethod === "POST" || reqMethod === "PUT";
     let postBody = "";
-    if (!isStaticAsset && (reqMethod === "POST" || reqMethod === "PUT")) {
+    if (!isMediaOrStyle && isMutationMethod) {
       try {
-        postBody = res.request().postData() || "";
+        postBody = req.postData() || "";
       } catch {}
     }
     const isAnalyticsHost =
       /(?:google-analytics|googletagmanager|doubleclick|facebook\.com|facebook\.net|tiktok\.com|pinterest\.com|snapchat\.com|klaviyo\.com|linkedin\.com|clarity\.ms|reddit\.com|bat\.bing\.com|criteo\.com|taboola\.com|adroll\.com|a\.run\.app\/events|cloud\.run\/events)/i.test(
         url
       );
-    const isCartApiUrl =
-      !isStaticAsset &&
+
+    const isShopifyOrRestCartUrl =
+      !isMediaOrStyle &&
       !isAnalyticsHost &&
-      (/\/cart\/add(\.js)?(\?|$)/i.test(url) ||
-        /\/cart\/update(\.js)?(\?|$)/i.test(url) ||
+      isMutationMethod &&
+      (/\/cart\/(?:add|change|update)(?:\.js|\.json)?(?:\?|$)/i.test(url) ||
         /wc-ajax=add_to_cart/i.test(url) ||
         /\/wp-json\/wc\/store\/.*cart\/add-item/i.test(url) ||
         /\/checkout\/cart\/add/i.test(url) ||
         /\/remote\/v1\/cart\/add/i.test(url) ||
         /\/api\/storefront\/carts/i.test(url) ||
-        /\/api\/.*(?:cart|bag|basket).*(?:add|item|create|update)/i.test(url) ||
-        /(?:graphql|gql).*(?:cartLinesAdd|createCart|cartCreate|addToCart|addItemToCart|addProductsToCart)/i.test(url));
-    const isCartGraphqlBody =
+        /\/api\/.*(?:cart|bag|basket).*(?:add|item|create|update)/i.test(url));
+
+    const isCartGraphql =
+      !isMediaOrStyle &&
       !isAnalyticsHost &&
-      Boolean(postBody) &&
-      /(?:graphql|gql|storefront|cart)/i.test(url) &&
-      /\b(?:createCart|cartCreate|cartLinesAdd|addToCart|addItemToCart|addCartLines|addProductsToCart)\b/i.test(postBody);
-    if (status >= 200 && status < 300 && (isCartApiUrl || isCartGraphqlBody)) {
-      cartApiHitRef.hit = true;
-      cartApiHitRef.url = url.slice(0, 120);
+      isMutationMethod &&
+      (/(?:graphql|gql).*(?:cartLinesAdd|createCart|cartCreate|addToCart|addItemToCart|addProductsToCart)/i.test(url) ||
+        (Boolean(postBody) &&
+          /(?:graphql|gql|storefront|cart)/i.test(url) &&
+          /\b(?:createCart|cartCreate|cartLinesAdd|addToCart|addItemToCart|addCartLines|addProductsToCart)\b/i.test(postBody)));
+
+    if (isShopifyOrRestCartUrl || isCartGraphql) {
+      const checkPromise = (async () => {
+        let bodyText = "";
+        try {
+          bodyText = await res.text();
+        } catch {}
+        const verdict = validateCartApiResponse({
+          url,
+          status,
+          text: bodyText,
+          isGraphql: isCartGraphql,
+        });
+        if (verdict.confirmed) {
+          cartApiHitRef.hit = true;
+          cartApiHitRef.url = url.slice(0, 120);
+          cartApiHitRef.rejectedReason = "";
+        } else if (verdict.rejected && !cartApiHitRef.hit) {
+          cartApiHitRef.rejectedReason = verdict.reason || `HTTP ${status}`;
+        }
+      })();
+      cartApiHitRef.pendingChecks.push(checkPromise);
     }
   });
 
@@ -977,6 +1377,8 @@ async function scanDomain(browser, target) {
   const allSnapchat = [];
   const allKlaviyo = [];
   const allLinkedIn = [];
+  let propertyConsentStates = [];
+  let observationWindowTruncated = false;
   let siteType = "ecommerce";
   let detectedPlatform = "Website";
   let botBlocked = false;
@@ -1000,7 +1402,8 @@ async function scanDomain(browser, target) {
     allKlaviyo.push(...stageKlaviyo);
     allLinkedIn.push(...stageLinkedIn);
   };
-  const resetStageBuffers = () => {
+  const resetStageBuffers = (nextStage = "homepage") => {
+    currentStageName = nextStage;
     stageGA4 = [];
     stageMeta = [];
     stageTikTok = [];
@@ -1010,10 +1413,12 @@ async function scanDomain(browser, target) {
     stageKlaviyo = [];
     stageLinkedIn = [];
     stageGtmErrors = [];
+    stageCollectorErrors = [];
   };
 
   try {
-    // === STAGE 1: HOMEPAGE ===
+    // === STAGE 1: HOMEPAGE / EXACT TARGET LANDING ===
+    currentStageName = "homepage";
     const homeRes = await page.goto(homeUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
     await page.waitForTimeout(3500);
 
@@ -1024,6 +1429,8 @@ async function scanDomain(browser, target) {
     }
 
     // Snapshot pre-consent hits BEFORE clicking cookie consent banner
+    for (const e of stageGA4) e.consentPhase = "pre_accept";
+    for (const e of stageMeta) e.consentPhase = "pre_accept";
     const preConsentGa4 = [...stageGA4];
     const preConsentMeta = [...stageMeta];
     const preConsentGa4Count = stageGA4.length;
@@ -1033,8 +1440,9 @@ async function scanDomain(browser, target) {
       const accepted = await tryAcceptConsent(page);
       if (accepted) {
         consentAccepted = accepted;
-        await page.waitForTimeout(2000);
+        await page.waitForTimeout(2200);
         const postConsentGa4 = stageGA4.slice(preConsentGa4Count);
+        for (const e of postConsentGa4) e.consentPhase = "post_accept";
         const consentEval = evaluateConsentCompliance({
           cmpAccepted: consentAccepted,
           preConsentGa4,
@@ -1044,6 +1452,7 @@ async function scanDomain(browser, target) {
         });
         allCritical.push(...consentEval.criticalBugs);
         allWarnings.push(...consentEval.warnings);
+        propertyConsentStates = consentEval.propertyConsentStates || [];
       }
     }
 
@@ -1060,9 +1469,10 @@ async function scanDomain(browser, target) {
         ga4Events: stageGA4,
         metaEvents: stageMeta,
         gtmErrors: stageGtmErrors,
+        collectorErrors: stageCollectorErrors,
         dataLayerEvents: dlHome.events,
-        siteHasGA4: allGa4.length > 0,
-        siteHasMeta: allMeta.length > 0,
+        siteHasGA4: allGa4.some((e) => e.deliveryState !== "failed"),
+        siteHasMeta: allMeta.some((e) => e.deliveryState !== "failed"),
       });
       allCritical.push(...homeAnalysis.criticalBugs);
       allWarnings.push(...homeAnalysis.warnings);
@@ -1071,11 +1481,13 @@ async function scanDomain(browser, target) {
     const siteCtx = botBlocked
       ? { siteType: "website", detectedPlatform: "Protected", collectionUrl: "", secondaryPageUrl: "" }
       : await inspectSiteContext(page);
-    siteType = target.pinnedProductUrl ? "ecommerce" : siteCtx.siteType;
+    siteType = target.pinnedProductUrl || targetUrlIsProduct ? "ecommerce" : siteCtx.siteType;
     detectedPlatform = siteCtx.detectedPlatform;
 
-    // Prefer store's pinned in-stock product URL (validated strictly on same domain), fallback to auto-discovery
-    if (!botBlocked && target.pinnedProductUrl) {
+    // Prefer store's pinned in-stock product URL (or exact product targetUrl), fallback to auto-discovery
+    if (!botBlocked && targetUrlIsProduct && !target.pinnedProductUrl) {
+      productUrl = page.url();
+    } else if (!botBlocked && target.pinnedProductUrl) {
       try {
         const pinned = new URL(
           target.pinnedProductUrl.startsWith("http")
@@ -1088,23 +1500,33 @@ async function scanDomain(browser, target) {
           (pinned.protocol === "https:" || pinned.protocol === "http:") &&
           (cleanHost === cleanDomain || cleanHost.endsWith(`.${cleanDomain}`))
         ) {
-          productUrl = pinned.href;
+          productUrl = appendPreviewParamIfNeeded(pinned.href, previewThemeId, domain);
         }
       } catch {
         // Invalid pinned URL -> fall back to auto-discovery
       }
     }
+    let discoveredProductCandidates = [];
     if (!botBlocked && siteType === "ecommerce" && !productUrl) {
-      productUrl = await findRealProductUrl(page);
+      discoveredProductCandidates = (await findRealProductUrls(page)).map((u) =>
+        appendPreviewParamIfNeeded(u, previewThemeId, domain)
+      );
+      productUrl = discoveredProductCandidates[0] || "";
     }
 
     // 1-hop collection fallback for editorial ecommerce homepages (e.g. hero banner -> /collections/all or /shop)
     if (!botBlocked && siteType === "ecommerce" && !productUrl && siteCtx.collectionUrl) {
       try {
-        await page.goto(siteCtx.collectionUrl, { waitUntil: "domcontentloaded", timeout: 20000 });
+        const colUrl = appendPreviewParamIfNeeded(siteCtx.collectionUrl, previewThemeId, domain);
+        await page.goto(colUrl, { waitUntil: "domcontentloaded", timeout: 20000 });
         await page.waitForTimeout(2500);
-        const hopProduct = await findRealProductUrl(page);
-        if (hopProduct) productUrl = hopProduct;
+        const hopCandidates = (await findRealProductUrls(page)).map((u) =>
+          appendPreviewParamIfNeeded(u, previewThemeId, domain)
+        );
+        if (hopCandidates.length > 0) {
+          discoveredProductCandidates = hopCandidates;
+          productUrl = hopCandidates[0];
+        }
       } catch {
         // collection hop optional
       }
@@ -1112,8 +1534,8 @@ async function scanDomain(browser, target) {
 
     // === GENERAL / SAAS / LEAD-GEN WEBSITE PATH: MULTI-PAGE AUDIT ===
     if (!botBlocked && siteType === "website" && siteCtx.secondaryPageUrl) {
-      secondaryPageUrl = siteCtx.secondaryPageUrl;
-      resetStageBuffers();
+      secondaryPageUrl = appendPreviewParamIfNeeded(siteCtx.secondaryPageUrl, previewThemeId, domain);
+      resetStageBuffers("secondary_page");
       try {
         const secRes = await page.goto(secondaryPageUrl, { waitUntil: "domcontentloaded", timeout: 20000 });
         if (!secRes || secRes.status() < 400) {
@@ -1131,9 +1553,10 @@ async function scanDomain(browser, target) {
             ga4Events: stageGA4,
             metaEvents: stageMeta,
             gtmErrors: stageGtmErrors,
+            collectorErrors: stageCollectorErrors,
             dataLayerEvents: dlSec.events,
-            siteHasGA4: allGa4.length > 0,
-            siteHasMeta: allMeta.length > 0,
+            siteHasGA4: allGa4.some((e) => e.deliveryState !== "failed"),
+            siteHasMeta: allMeta.some((e) => e.deliveryState !== "failed"),
           });
           allCritical.push(...secAnalysis.criticalBugs);
           allWarnings.push(...secAnalysis.warnings);
@@ -1145,56 +1568,168 @@ async function scanDomain(browser, target) {
 
     // === STAGE 2: ECOMMERCE PRODUCT PAGE ===
     if (!botBlocked && productUrl) {
-      resetStageBuffers();
+      const alreadyOnProduct =
+        targetUrlIsProduct &&
+        page.url().replace(/#.*$/, "") === productUrl.replace(/#.*$/, "");
 
-      const prodRes = await page.goto(productUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
-      if (target.pinnedProductUrl && prodRes && prodRes.status() >= 400) {
-        // Pinned SKU returned 404/error -> auto-discover a live in-stock product instead
-        await page.goto(homeUrl, { waitUntil: "domcontentloaded", timeout: 20000 });
-        const fallbackUrl = await findRealProductUrl(page);
-        if (fallbackUrl) {
-          productUrl = fallbackUrl;
-          resetStageBuffers();
-          await page.goto(productUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
+      let dlProd;
+      let prodPageUrl;
+      let prodSessionGa4;
+      let prodSessionMeta;
+
+      if (alreadyOnProduct) {
+        dlProd = dlHome;
+        prodPageUrl = page.url();
+        prodSessionGa4 = [...allGa4];
+        prodSessionMeta = [...allMeta];
+        const prodAnalysis = analyzeStage({
+          stage: "product_page",
+          pageUrl: prodPageUrl,
+          ga4Events: prodSessionGa4,
+          metaEvents: prodSessionMeta,
+          gtmErrors: [],
+          collectorErrors: [],
+          dataLayerEvents: dlProd.events,
+          siteHasGA4: allGa4.some((e) => e.deliveryState !== "failed"),
+          siteHasMeta: allMeta.some((e) => e.deliveryState !== "failed"),
+        });
+        allCritical.push(...prodAnalysis.criticalBugs);
+        allWarnings.push(...prodAnalysis.warnings);
+      } else {
+        resetStageBuffers("product_page");
+
+        const prodRes = await page.goto(productUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
+        if (target.pinnedProductUrl && prodRes && prodRes.status() >= 400) {
+          // Pinned SKU returned 404/error -> auto-discover a live in-stock product instead
+          await page.goto(homeUrl, { waitUntil: "domcontentloaded", timeout: 20000 });
+          const fallbackUrl = appendPreviewParamIfNeeded(
+            await findRealProductUrl(page),
+            previewThemeId,
+            domain
+          );
+          if (fallbackUrl) {
+            productUrl = fallbackUrl;
+            resetStageBuffers("product_page");
+            await page.goto(productUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
+          }
         }
+        await page.waitForTimeout(5500);
+
+        dlProd = await readDataLayerEvents(page, 0);
+        prodPageUrl = page.url();
+        prodSessionGa4 = [...stageGA4];
+        prodSessionMeta = [...stageMeta];
+        allGa4.push(...stageGA4);
+        allMeta.push(...stageMeta);
+        allTikTok.push(...stageTikTok);
+        flushStageExtra();
+
+        const prodAnalysis = analyzeStage({
+          stage: "product_page",
+          pageUrl: prodPageUrl,
+          ga4Events: stageGA4,
+          metaEvents: stageMeta,
+          gtmErrors: stageGtmErrors,
+          collectorErrors: stageCollectorErrors,
+          dataLayerEvents: dlProd.events,
+          siteHasGA4: allGa4.some((e) => e.deliveryState !== "failed"),
+          siteHasMeta: allMeta.some((e) => e.deliveryState !== "failed"),
+        });
+        allCritical.push(...prodAnalysis.criticalBugs);
+        allWarnings.push(...prodAnalysis.warnings);
       }
-      await page.waitForTimeout(5500);
-
-      const dlProd = await readDataLayerEvents(page, 0);
-      const prodPageUrl = page.url();
-      const prodSessionGa4 = [...stageGA4];
-      const prodSessionMeta = [...stageMeta];
-      allGa4.push(...stageGA4);
-      allMeta.push(...stageMeta);
-      allTikTok.push(...stageTikTok);
-      flushStageExtra();
-
-      const prodAnalysis = analyzeStage({
-        stage: "product_page",
-        pageUrl: prodPageUrl,
-        ga4Events: stageGA4,
-        metaEvents: stageMeta,
-        gtmErrors: stageGtmErrors,
-        dataLayerEvents: dlProd.events,
-        siteHasGA4: allGa4.length > 0,
-        siteHasMeta: allMeta.length > 0,
-      });
-      allCritical.push(...prodAnalysis.criticalBugs);
-      allWarnings.push(...prodAnalysis.warnings);
 
       // === STAGE 3: VERIFIED ADD-TO-CART ===
-      resetStageBuffers();
+      resetStageBuffers("add_to_cart");
       cartApiHitRef.hit = false;
       cartApiHitRef.url = "";
+      cartApiHitRef.rejectedReason = "";
+      cartApiHitRef.pendingChecks = [];
 
-      const atc = await tryAddToCart(page, cartApiHitRef);
+      let atc = await tryAddToCart(page, cartApiHitRef);
+
+      // Automatic In-Stock SKU Fallback: if the hero product had no Add-to-Cart button (e.g. Coming Soon / Sold Out launch),
+      // try Shopify `/products.json` first, then fall back to the 2nd ranked product candidate from the DOM!
+      if (!atc.attempted && !target.pinnedProductUrl && !targetUrlIsProduct) {
+        let altProductUrl = "";
+        if (detectedPlatform === "Shopify") {
+          altProductUrl = appendPreviewParamIfNeeded(
+            await findShopifyInStockProductUrl(page, productUrl),
+            previewThemeId,
+            domain
+          );
+        }
+        if (!altProductUrl || altProductUrl === productUrl) {
+          altProductUrl =
+            discoveredProductCandidates.find(
+              (u) => u && u.replace(/#.*$/, "") !== productUrl.replace(/#.*$/, "")
+            ) || "";
+        }
+        if (altProductUrl && altProductUrl !== productUrl) {
+          productUrl = altProductUrl;
+          resetStageBuffers("product_page");
+          await page.goto(productUrl, { waitUntil: "domcontentloaded", timeout: 25000 }).catch(() => {});
+          await page.waitForTimeout(4500);
+          dlProd = await readDataLayerEvents(page, 0);
+          prodPageUrl = page.url();
+          prodSessionGa4.push(...stageGA4);
+          prodSessionMeta.push(...stageMeta);
+          allGa4.push(...stageGA4);
+          allMeta.push(...stageMeta);
+          allTikTok.push(...stageTikTok);
+          flushStageExtra();
+
+          resetStageBuffers("add_to_cart");
+          cartApiHitRef.hit = false;
+          cartApiHitRef.url = "";
+          cartApiHitRef.rejectedReason = "";
+          cartApiHitRef.pendingChecks = [];
+          atc = await tryAddToCart(page, cartApiHitRef);
+        }
+      }
+
       atcConfirmed = atc.confirmed;
       atcMethod = atc.method;
 
       let dlAtcEvents = [];
       if (atc.attempted) {
-        // Wait an extra 2s so GA4 5s batch timers flush completely before evaluating
-        await page.waitForTimeout(2000);
+        // Bounded smart flush wait (up to +5,000ms on top of 3,500ms = 8,500ms total post-click!)
+        // Captures delayed 6.8s GA4 batch timers while exiting quickly once all expected tags settle.
+        const expectedGa4Ids = [...new Set(allGa4.filter((e) => e.deliveryState !== "failed").map((e) => e.tid).filter(Boolean))];
+        const expectedMetaIds = [...new Set(allMeta.filter((e) => e.deliveryState !== "failed").map((e) => e.pixelId).filter(Boolean))];
+        const flushStart = Date.now();
+        const MAX_EXTRA_FLUSH_MS = 5000;
+        let settledEarly = false;
+        while (Date.now() - flushStart < MAX_EXTRA_FLUSH_MS) {
+          const allGa4AtcSeen =
+            expectedGa4Ids.length === 0 ||
+            expectedGa4Ids.every((tid) =>
+              stageGA4.some((e) => e.tid === tid && e.event === "add_to_cart" && e.deliveryState !== "failed")
+            );
+          const allMetaAtcSeen =
+            expectedMetaIds.length === 0 ||
+            expectedMetaIds.every((pid) =>
+              stageMeta.some((e) => e.pixelId === pid && e.event === "AddToCart" && e.deliveryState !== "failed")
+            );
+          const quietMs = Date.now() - lastAnalyticsEventAt;
+          if (allGa4AtcSeen && allMetaAtcSeen && Date.now() - flushStart >= 1200 && quietMs >= 1000) {
+            settledEarly = true;
+            break;
+          }
+          await page.waitForTimeout(350);
+        }
+        if (atc.confirmed && !settledEarly) {
+          const stillMissingGa4 = expectedGa4Ids.some(
+            (tid) => !stageGA4.some((e) => e.tid === tid && e.event === "add_to_cart" && e.deliveryState !== "failed")
+          );
+          const stillMissingMeta = expectedMetaIds.some(
+            (pid) => !stageMeta.some((e) => e.pixelId === pid && e.event === "AddToCart" && e.deliveryState !== "failed")
+          );
+          if (stillMissingGa4 || stillMissingMeta) {
+            observationWindowTruncated = true;
+          }
+        }
+
         const dlAtc = await readDataLayerEvents(page, dlProd.len);
         dlAtcEvents = dlAtc.events;
         prodSessionGa4.push(...stageGA4);
@@ -1210,10 +1745,11 @@ async function scanDomain(browser, target) {
           ga4Events: stageGA4,
           metaEvents: stageMeta,
           gtmErrors: stageGtmErrors,
+          collectorErrors: stageCollectorErrors,
           dataLayerEvents: dlAtc.events,
           cartMutationConfirmed: atc.confirmed,
-          siteHasGA4: allGa4.length > 0,
-          siteHasMeta: allMeta.length > 0,
+          siteHasGA4: allGa4.some((e) => e.deliveryState !== "failed"),
+          siteHasMeta: allMeta.some((e) => e.deliveryState !== "failed"),
         });
         allCritical.push(...atcAnalysis.criticalBugs);
         allWarnings.push(...atcAnalysis.warnings);
@@ -1226,7 +1762,7 @@ async function scanDomain(browser, target) {
       let checkoutNavConfirmed = false;
 
       if (atc.confirmed) {
-        resetStageBuffers();
+        resetStageBuffers("checkout");
         const prevDlLen = await readDataLayerEvents(page, 0)
           .then((r) => r.len)
           .catch(() => 0);
@@ -1244,8 +1780,8 @@ async function scanDomain(browser, target) {
           flushStageExtra();
 
           const hasCheckoutBeacon =
-            checkoutGa4Events.some((e) => e.event === "begin_checkout") ||
-            checkoutMetaEvents.some((e) => e.event === "InitiateCheckout");
+            checkoutGa4Events.some((e) => e.event === "begin_checkout" && e.deliveryState !== "failed") ||
+            checkoutMetaEvents.some((e) => e.event === "InitiateCheckout" && e.deliveryState !== "failed");
           checkoutNavConfirmed = Boolean(checkout.confirmed || hasCheckoutBeacon);
           checkoutConfirmed = checkoutNavConfirmed;
           checkoutUrl = checkout.url || page.url();
@@ -1262,9 +1798,10 @@ async function scanDomain(browser, target) {
               ga4Events: checkoutGa4Events,
               metaEvents: checkoutMetaEvents,
               gtmErrors: stageGtmErrors,
+              collectorErrors: stageCollectorErrors,
               dataLayerEvents: dlCheckoutEvents,
-              siteHasGA4: allGa4.length > 0,
-              siteHasMeta: allMeta.length > 0,
+              siteHasGA4: allGa4.some((e) => e.deliveryState !== "failed"),
+              siteHasMeta: allMeta.some((e) => e.deliveryState !== "failed"),
             });
             allCritical.push(...checkoutAnalysis.criticalBugs);
             allWarnings.push(...checkoutAnalysis.warnings);
@@ -1272,7 +1809,13 @@ async function scanDomain(browser, target) {
         }
       }
 
-      // Full-funnel post-flush integrity check (eliminates GA4 5s batch-flush false positives)
+      // Full-funnel post-flush integrity check (per GA4 property + per Meta pixel!)
+      const activeSiteGa4Ids = [
+        ...new Set(allGa4.filter((e) => e.deliveryState !== "failed").map((e) => e.tid).filter(Boolean)),
+      ];
+      const activeSiteMetaIds = [
+        ...new Set(allMeta.filter((e) => e.deliveryState !== "failed").map((e) => e.pixelId).filter(Boolean)),
+      ];
       const funnelFindings = evaluateFunnelIntegrity({
         productUrl: prodPageUrl,
         allProductGa4Events: prodSessionGa4,
@@ -1285,8 +1828,11 @@ async function scanDomain(browser, target) {
         checkoutMetaEvents,
         checkoutDataLayerEvents: dlCheckoutEvents,
         checkoutNavConfirmed,
-        siteHasGA4: allGa4.length > 0,
-        siteHasMeta: allMeta.length > 0,
+        siteHasGA4: activeSiteGa4Ids.length > 0,
+        siteHasMeta: activeSiteMetaIds.length > 0,
+        siteGa4Ids: activeSiteGa4Ids,
+        siteMetaIds: activeSiteMetaIds,
+        observationWindowTruncated,
       });
       for (const f of funnelFindings) {
         if (f.severity === "warning") {
@@ -1305,6 +1851,19 @@ async function scanDomain(browser, target) {
   // Deduplicate & group repeated defects by (code + pixelId) across stages
   const dedupCritical = deduplicateFindings(allCritical);
   const dedupWarnings = deduplicateFindings(allWarnings);
+  const acceptedGa4 = allGa4.filter((e) => e.deliveryState !== "failed");
+  const acceptedMeta = allMeta.filter((e) => e.deliveryState !== "failed");
+  const acceptedTikTok = allTikTok.filter((e) => e.deliveryState !== "failed");
+  const acceptedGoogleAds = allGoogleAds.filter((e) => e.deliveryState !== "failed");
+  const acceptedPinterest = allPinterest.filter((e) => e.deliveryState !== "failed");
+  const acceptedSnapchat = allSnapchat.filter((e) => e.deliveryState !== "failed");
+  const acceptedKlaviyo = allKlaviyo.filter((e) => e.deliveryState !== "failed");
+  const acceptedLinkedIn = allLinkedIn.filter((e) => e.deliveryState !== "failed");
+  const failedCollectorHitCount =
+    allGa4.length - acceptedGa4.length +
+    (allMeta.length - acceptedMeta.length) +
+    (allTikTok.length - acceptedTikTok.length);
+
   const ga4Ids = [...new Set(allGa4.map((e) => e.tid).filter(Boolean))];
   const metaIds = [...new Set(allMeta.map((e) => e.pixelId).filter(Boolean))];
   const tiktokIds = [...new Set(allTikTok.map((e) => e.pixelId).filter(Boolean))];
@@ -1313,20 +1872,53 @@ async function scanDomain(browser, target) {
   const snapchatIds = [...new Set(allSnapchat.map((e) => e.pixelId).filter(Boolean))];
   const klaviyoIds = [...new Set(allKlaviyo.map((e) => e.pixelId).filter(Boolean))];
   const linkedinIds = [...new Set(allLinkedIn.map((e) => e.pixelId).filter(Boolean))];
-  const capiStats = summarizeMetaEventIdCoverage(allMeta);
+  const capiStats = summarizeMetaEventIdCoverage(acceptedMeta);
+
+  const eventMatrix = buildEventVerificationMatrix({
+    siteType,
+    ga4Events: allGa4,
+    metaEvents: allMeta,
+    ga4Ids,
+    metaIds,
+    productFound: Boolean(productUrl),
+    secondaryPageVerified,
+    secondaryPageUrl,
+    atcConfirmed,
+    atcMethod,
+    checkoutConfirmed,
+    checkoutGate,
+    checkoutMethod,
+    consentAccepted,
+    propertyConsentStates,
+  });
+
   const extraSampleHits = [
     ...new Set([
-      ...allGoogleAds.map((e) => e.rawSample),
-      ...allTikTok.map((e) => e.rawSample),
-      ...allPinterest.map((e) => e.rawSample),
-      ...allSnapchat.map((e) => e.rawSample),
-      ...allKlaviyo.map((e) => e.rawSample),
-      ...allLinkedIn.map((e) => e.rawSample),
+      ...acceptedGoogleAds.map((e) => e.rawSample),
+      ...acceptedTikTok.map((e) => e.rawSample),
+      ...acceptedPinterest.map((e) => e.rawSample),
+      ...acceptedSnapchat.map((e) => e.rawSample),
+      ...acceptedKlaviyo.map((e) => e.rawSample),
+      ...acceptedLinkedIn.map((e) => e.rawSample),
     ]),
   ].slice(0, 8);
 
+  const formatHitWithStatus = (e) =>
+    `${e.rawSample}${
+      e.deliveryState === "failed"
+        ? ` [FAILED: ${e.httpStatus ? `HTTP ${e.httpStatus}` : e.failureReason || "error"}]`
+        : e.httpStatus
+          ? ` [HTTP ${e.httpStatus}]`
+          : ""
+    }`;
+
   const result = {
     domain,
+    targetUrl: homeUrl,
+    isPreviewUrl,
+    previewCoverageNote: isPreviewUrl
+      ? "Shopify visitor preview links expire after 2 days and checkout access requires an authenticated merchant preview."
+      : "",
     notes,
     status,
     scannedAt,
@@ -1335,6 +1927,8 @@ async function scanDomain(browser, target) {
     botBlocked,
     botBlockReason,
     consentAccepted,
+    propertyConsentStates,
+    observationWindowTruncated,
     productFound: Boolean(productUrl),
     productUrl,
     secondaryPageUrl,
@@ -1355,24 +1949,26 @@ async function scanDomain(browser, target) {
     snapchatIds,
     klaviyoIds,
     linkedinIds,
-    ga4HitCount: allGa4.length,
-    metaHitCount: allMeta.length,
-    tiktokHitCount: allTikTok.length,
-    googleAdsHitCount: allGoogleAds.length,
-    pinterestHitCount: allPinterest.length,
-    snapchatHitCount: allSnapchat.length,
-    klaviyoHitCount: allKlaviyo.length,
-    linkedinHitCount: allLinkedIn.length,
+    ga4HitCount: acceptedGa4.length,
+    metaHitCount: acceptedMeta.length,
+    tiktokHitCount: acceptedTikTok.length,
+    googleAdsHitCount: acceptedGoogleAds.length,
+    pinterestHitCount: acceptedPinterest.length,
+    snapchatHitCount: acceptedSnapchat.length,
+    klaviyoHitCount: acceptedKlaviyo.length,
+    linkedinHitCount: acceptedLinkedIn.length,
+    failedCollectorHitCount,
+    eventMatrix,
     criticalBugCount: dedupCritical.length,
     criticalBugs: dedupCritical,
     warnings: dedupWarnings,
-    ga4SampleHits: [...new Set(allGa4.map((e) => e.rawSample))].slice(0, 6),
-    metaSampleHits: [...new Set(allMeta.map((e) => e.rawSample))].slice(0, 6),
+    ga4SampleHits: [...new Set(allGa4.map(formatHitWithStatus))].slice(0, 6),
+    metaSampleHits: [...new Set(allMeta.map(formatHitWithStatus))].slice(0, 6),
     extraSampleHits,
     proofImage: "",
   };
 
-  if (status === "OK") {
+  if (status === "OK" && !skipProof) {
     const imgPath = path.join(
       SCREENSHOTS_DIR,
       `${domain.replace(/[^a-z0-9.-]/gi, "_")}_proof.png`
@@ -1498,7 +2094,9 @@ async function main() {
   console.log(`JSON: ${jsonPath}`);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

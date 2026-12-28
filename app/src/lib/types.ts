@@ -17,6 +17,7 @@ export interface UserProfile {
   referred_by_code: string | null;
   is_partner: boolean;
   partner_code: string | null;
+  creator_grant?: boolean;
   created_at: string;
 }
 
@@ -56,7 +57,52 @@ export interface TelemetryBug {
 
 export type DiagnosticVerdict = "pass" | "fail" | "partial" | "unverified";
 
+export interface PropertyConsentState {
+  pixelId: string;
+  preState: {
+    raw: string;
+    ad_storage: string;
+    analytics_storage: string;
+    ad_user_data: string;
+    ad_personalization: string;
+    configured?: boolean;
+    unknownEncoding?: boolean;
+  } | null;
+  postState: {
+    raw: string;
+    ad_storage: string;
+    analytics_storage: string;
+    ad_user_data: string;
+    ad_personalization: string;
+    configured?: boolean;
+    unknownEncoding?: boolean;
+  } | null;
+  status:
+    | "granted"
+    | "stuck_denied"
+    | "ad_signals_denied"
+    | "no_post_accept_update"
+    | "not_configured"
+    | "unknown";
+}
+
+export interface EventMatrixEntry {
+  stage: string;
+  action: string;
+  destination: string;
+  pixelId: string;
+  expectedEvent: string;
+  status: "verified" | "missing" | "failed" | "not_tested";
+  httpStatus: number | null;
+  deliveryState: "endpoint_accepted" | "failed" | "attempted" | "not_observed";
+  consentState?: string;
+  evidence: string;
+}
+
 export interface ScanSummary {
+  targetUrl?: string;
+  isPreviewUrl?: boolean;
+  previewCoverageNote?: string;
   siteType?: "ecommerce" | "website";
   detectedPlatform?: string;
   botBlocked?: boolean;
@@ -77,6 +123,10 @@ export interface ScanSummary {
   snapchatHitCount?: number;
   klaviyoHitCount?: number;
   linkedinHitCount?: number;
+  failedCollectorHitCount?: number;
+  observationWindowTruncated?: boolean;
+  propertyConsentStates?: PropertyConsentState[];
+  eventMatrix?: EventMatrixEntry[];
   productFound?: boolean;
   secondaryPageUrl?: string;
   secondaryPageVerified?: boolean;
@@ -167,8 +217,16 @@ export interface PartnerReferral {
   plan_tier: PlanTier;
   amount_usd: number;
   commission_usd: number;
-  status: "pending" | "paid";
+  status: "pending" | "payable" | "paid" | "voided" | "refunded";
   created_at: string;
+}
+
+export interface PartnerLedgerBreakdown {
+  pendingUsd: number;
+  payableUsd: number;
+  paidUsd: number;
+  voidedUsd: number;
+  verifiedEarnedUsd: number;
 }
 
 export interface PlanDefinition {

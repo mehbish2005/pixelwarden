@@ -82,21 +82,28 @@ interface StoreHistoryData {
   weeklySummaryText: string;
 }
 
-function formatNextCheckLabel(
+function formatNextCheckStatus(
   lastScannedAt: string | null,
   intervalHours: number | null
-): string {
-  if (!intervalHours) return "On-demand only";
-  if (!lastScannedAt) return "Queued now";
+): { label: string; overdue: boolean } {
+  if (!intervalHours) return { label: "On-demand only", overdue: false };
+  if (!lastScannedAt) return { label: "Queued now", overdue: false };
   const lastMs = Date.parse(lastScannedAt);
-  if (!Number.isFinite(lastMs)) return `Every ${intervalHours}h`;
+  if (!Number.isFinite(lastMs)) return { label: `Every ${intervalHours}h`, overdue: false };
   const nextMs = lastMs + intervalHours * 60 * 60 * 1000;
   const diffMins = Math.round((nextMs - Date.now()) / 60_000);
-  if (diffMins <= 0) return "Due next hourly run";
-  if (diffMins < 60) return `Next in ${diffMins}m`;
+  if (diffMins <= -120) {
+    const overdueHrs = Math.round(Math.abs(diffMins) / 60);
+    return { label: `Overdue by ${overdueHrs}h`, overdue: true };
+  }
+  if (diffMins <= 0) return { label: "Due next hourly run", overdue: false };
+  if (diffMins < 60) return { label: `Next in ${diffMins}m`, overdue: false };
   const hrs = Math.floor(diffMins / 60);
   const mins = diffMins % 60;
-  return mins > 0 ? `Next in ${hrs}h ${mins}m` : `Next in ${hrs}h`;
+  return {
+    label: mins > 0 ? `Next in ${hrs}h ${mins}m` : `Next in ${hrs}h`,
+    overdue: false,
+  };
 }
 
 export function DashboardClient({
@@ -510,7 +517,10 @@ export function DashboardClient({
         setUpgradingTier(null);
         return;
       }
-      if (data.mode === "razorpay-order" && data.orderId && data.keyId) {
+      if (
+        (data.mode === "razorpay-subscription" && data.subscriptionId && data.keyId) ||
+        (data.mode === "razorpay-order" && data.orderId && data.keyId)
+      ) {
         const loadRazorpayScript = () =>
           new Promise<boolean>((resolve) => {
             if (typeof window === "undefined") return resolve(false);
@@ -537,20 +547,18 @@ export function DashboardClient({
           return;
         }
 
-        const rzp = new RazorpayCtor({
+        const modalOptions: Record<string, unknown> = {
           key: data.keyId,
-          amount: data.amount,
-          currency: data.currency || "USD",
           name: data.name || "PixelWarden",
           description: data.description || `PixelWarden ${PLAN_LIMITS[targetTier].name} Plan`,
-          order_id: data.orderId,
           prefill: data.prefill || { email: user.email },
           theme: { color: "#0A0A0A" },
           modal: {
             ondismiss: () => setUpgradingTier(null),
           },
           handler: async (rzpResponse: {
-            razorpay_order_id: string;
+            razorpay_order_id?: string;
+            razorpay_subscription_id?: string;
             razorpay_payment_id: string;
             razorpay_signature: string;
           }) => {
@@ -584,7 +592,17 @@ export function DashboardClient({
               setUpgradingTier(null);
             }
           },
-        });
+        };
+
+        if (data.mode === "razorpay-subscription") {
+          modalOptions.subscription_id = data.subscriptionId;
+        } else {
+          modalOptions.order_id = data.orderId;
+          modalOptions.amount = data.amount;
+          modalOptions.currency = data.currency || "USD";
+        }
+
+        const rzp = new RazorpayCtor(modalOptions);
         rzp.open();
         return;
       }
@@ -1292,17 +1310,30 @@ export function DashboardClient({
                               </div>
                             </td>
                             <td className="px-4 py-4 text-[12px]">
-                              <div className="text-[#0A0A0A]">
-                                {s.last_scanned_at
-                                  ? formatUtcShort(s.last_scanned_at)
-                                  : "Baseline running"}
-                              </div>
-                              <div className="mt-0.5 font-mono text-[10.5px] text-[#737373]">
-                                {formatNextCheckLabel(
+                              {(() => {
+                                const sched = formatNextCheckStatus(
                                   s.last_scanned_at,
                                   planInfo.sweepIntervalHours
-                                )}
-                              </div>
+                                );
+                                return (
+                                  <>
+                                    <div className="text-[#0A0A0A]">
+                                      {s.last_scanned_at
+                                        ? formatUtcShort(s.last_scanned_at)
+                                        : "Baseline running"}
+                                    </div>
+                                    <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10.5px]">
+                                      {sched.overdue ? (
+                                        <span className="rounded-full border border-[#FDE68A] bg-[#FFFBEB] px-2 py-0.5 font-semibold text-[#92400E]">
+                                          OVERDUE · {sched.label}
+                                        </span>
+                                      ) : (
+                                        <span className="text-[#737373]">{sched.label}</span>
+                                      )}
+                                    </div>
+                                  </>
+                                );
+                              })()}
                             </td>
                             <td className="px-6 py-4">
                               <div className="flex items-center justify-end gap-1.5">
@@ -1932,19 +1963,19 @@ export function DashboardClient({
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
                   <div className="font-mono text-[10px] uppercase tracking-[0.1em] text-[#737373]">
-                    Current Subscription
+                    {user.creator_grant ? "Complimentary Creator Entitlement" : "Current Subscription"}
                   </div>
-                  <div className="mt-1.5 flex items-center gap-3">
+                  <div className="mt-1.5 flex flex-wrap items-center gap-3">
                     <h2 className="font-display text-[26px] font-medium text-[#0A0A0A]">
-                      {planInfo.name} Plan
+                      {user.creator_grant ? "Creator Access (Agency Limits)" : `${planInfo.name} Plan`}
                     </h2>
                     <span className="rounded-full bg-[#0A0A0A] px-3 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-white">
-                      {user.plan_status}
+                      {user.creator_grant ? "creator grant" : user.plan_status}
                     </span>
                   </div>
                   <p className="mt-1.5 text-[13.5px] text-[#52525B]">
                     Monitored store capacity: {stores.length} used of{" "}
-                    {user.store_limit} allowed · {planInfo.sweepCadence} · SLA:{" "}
+                    {user.store_limit} allowed · {planInfo.dailyFreeScans} manual audits/24h · {planInfo.sweepCadence} · SLA:{" "}
                     {planInfo.slaLabel}.
                   </p>
                 </div>

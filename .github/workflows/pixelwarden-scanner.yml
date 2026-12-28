@@ -21,6 +21,11 @@ on:
         required: false
         type: string
         default: ""
+      target_url:
+        description: "Optional exact target URL (including Shopify draft preview_theme_id)"
+        required: false
+        type: string
+        default: ""
   schedule:
     # Runs every hour and executes a single batched concurrent Chromium sweep for due stores:
     #   - Scale ($299/mo): 6-hour checks (4x daily, up to 50 stores)
@@ -56,6 +61,7 @@ jobs:
           DOMAIN: ${{ inputs.domain }}
           STORE_ID: ${{ inputs.store_id }}
           PINNED_PRODUCT_URL: ${{ inputs.pinned_product_url }}
+          TARGET_URL: ${{ inputs.target_url }}
           APP_URL: ${{ secrets.PIXELWARDEN_APP_URL }}
           WEBHOOK_SECRET: ${{ secrets.SCANNER_WEBHOOK_SECRET }}
         run: node ci-runner.mjs --mode=single

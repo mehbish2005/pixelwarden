@@ -5,17 +5,17 @@ import {
   claimBillingWebhookEvent,
   getBillingCheckout,
   getCurrentUser,
+  releaseBillingWebhookClaim,
 } from "@/lib/data";
 import { PLAN_LIMITS } from "@/lib/types";
 
 /**
- * Verifies Razorpay Standard Checkout completion immediately after modal payment:
- * 1. Constant-time HMAC-SHA256 verification of `order_id|payment_id` against RAZORPAY_KEY_SECRET
- * 2. Server-to-server verification against Razorpay REST API (`/v1/orders` + `/v1/payments`)
- *    confirming exact USD currency, exact expected amount, bound checkout_id & owning user
- * 3. Captures authorized payment if not already captured
- * 4. Shares the exact same `billing_events` `payment_id UNIQUE` idempotency ledger as webhooks
- *    so instant verification + async webhook NEVER double-upgrade or double-commission.
+ * Verifies Razorpay Standard Checkout completion (both Subscriptions and Orders):
+ * 1. Constant-time HMAC-SHA256 verification:
+ *    - Subscriptions: `payment_id|subscription_id`
+ *    - Orders: `order_id|payment_id`
+ * 2. Server-to-server verification against Razorpay REST API confirming USD currency, amount & bound checkout_id
+ * 3. Retry-safe entitlement upgrade: if the DB write fails after claim, releases the claim so retry succeeds
  */
 export async function POST(req: Request) {
   const user = await getCurrentUser();
@@ -36,26 +36,32 @@ export async function POST(req: Request) {
     const body = (await req.json()) as {
       checkoutId?: string;
       razorpay_order_id?: string;
+      razorpay_subscription_id?: string;
       razorpay_payment_id?: string;
       razorpay_signature?: string;
     };
 
     const checkoutId = String(body.checkoutId || "").trim();
     const orderId = String(body.razorpay_order_id || "").trim();
+    const subscriptionId = String(body.razorpay_subscription_id || "").trim();
     const paymentId = String(body.razorpay_payment_id || "").trim();
     const signature = String(body.razorpay_signature || "").trim();
 
-    if (!checkoutId || !orderId || !paymentId || !signature) {
+    const isSubscription = Boolean(subscriptionId);
+    if (!checkoutId || !paymentId || !signature || (!orderId && !subscriptionId)) {
       return NextResponse.json(
         { error: "Missing payment verification fields." },
         { status: 400 }
       );
     }
 
-    // 1. Verify HMAC-SHA256(order_id + "|" + payment_id, keySecret)
+    // 1. Constant-time HMAC-SHA256 signature verification
+    const signInput = isSubscription
+      ? `${paymentId}|${subscriptionId}`
+      : `${orderId}|${paymentId}`;
     const expectedSig = crypto
       .createHmac("sha256", keySecret)
-      .update(`${orderId}|${paymentId}`)
+      .update(signInput)
       .digest("hex");
 
     const sigBuf = Buffer.from(signature);
@@ -76,50 +82,60 @@ export async function POST(req: Request) {
       );
     }
 
-    // 3. Server-to-server verify actual order & payment state from Razorpay API
+    // 3. Server-to-server verify actual order/subscription & payment state from Razorpay API
     const authHeader = Buffer.from(`${keyId}:${keySecret}`).toString("base64");
-    const [orderRes, paymentRes] = await Promise.all([
-      fetch(`https://api.razorpay.com/v1/orders/${encodeURIComponent(orderId)}`, {
+    const entityUrl = isSubscription
+      ? `https://api.razorpay.com/v1/subscriptions/${encodeURIComponent(subscriptionId)}`
+      : `https://api.razorpay.com/v1/orders/${encodeURIComponent(orderId)}`;
+
+    const [entityRes, paymentRes] = await Promise.all([
+      fetch(entityUrl, { headers: { Authorization: `Basic ${authHeader}` } }),
+      fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`, {
         headers: { Authorization: `Basic ${authHeader}` },
       }),
-      fetch(
-        `https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`,
-        {
-          headers: { Authorization: `Basic ${authHeader}` },
-        }
-      ),
     ]);
 
-    if (!orderRes.ok || !paymentRes.ok) {
+    if (!entityRes.ok || !paymentRes.ok) {
       return NextResponse.json(
         { error: "Could not verify payment with Razorpay." },
         { status: 502 }
       );
     }
 
-    const order = (await orderRes.json()) as {
+    const entity = (await entityRes.json()) as {
       id?: string;
       receipt?: string;
       currency?: string;
       amount?: number;
+      current_end?: number;
+      notes?: Record<string, unknown>;
     };
     let payment = (await paymentRes.json()) as {
       id?: string;
       order_id?: string;
+      subscription_id?: string;
       status?: string;
       currency?: string;
       amount?: number;
       customer_id?: string;
     };
 
-    if (order.receipt !== checkout.id || payment.order_id !== orderId) {
+    if (isSubscription) {
+      const noteCheckoutId = String(entity.notes?.checkout_id || "");
+      if (noteCheckoutId && noteCheckoutId !== checkout.id) {
+        return NextResponse.json(
+          { error: "Subscription does not match checkout session." },
+          { status: 400 }
+        );
+      }
+    } else if (entity.receipt !== checkout.id || payment.order_id !== orderId) {
       return NextResponse.json(
         { error: "Payment order does not match checkout session." },
         { status: 400 }
       );
     }
 
-    const currency = String(payment.currency || order.currency || "").toUpperCase();
+    const currency = String(payment.currency || entity.currency || "").toUpperCase();
     const amountCents = Number(payment.amount || 0);
     if (currency !== checkout.expected_currency || amountCents < checkout.expected_amount_cents) {
       return NextResponse.json(
@@ -160,10 +176,16 @@ export async function POST(req: Request) {
       );
     }
 
-    // 4. Transactional idempotency claim (shared with webhook via UNIQUE payment_id)
+    const periodEndIso =
+      isSubscription && Number(entity.current_end || 0) > 1_600_000_000
+        ? new Date(Number(entity.current_end) * 1000).toISOString()
+        : null;
+
+    // 4. Retry-safe transactional idempotency claim
+    const claimEventId = `checkout_verify:${paymentId}`;
     const claim = await claimBillingWebhookEvent({
-      eventId: `checkout_verify:${paymentId}`,
-      eventType: "checkout.verified",
+      eventId: claimEventId,
+      eventType: isSubscription ? "subscription.verified" : "checkout.verified",
       paymentId,
       userId: user.id,
       planTier: checkout.plan_tier,
@@ -172,15 +194,32 @@ export async function POST(req: Request) {
     });
 
     let updated = user;
-    if (claim.claimed) {
-      const upgraded = await applyPlanUpgrade({
-        userId: user.id,
-        planTier: checkout.plan_tier,
-        checkoutId: checkout.id,
-        razorpayCustomerId: payment.customer_id || undefined,
-        paymentId,
-      });
-      if (upgraded) updated = upgraded;
+    const needsApply = claim.claimed || checkout.status !== "paid" || user.plan_tier !== checkout.plan_tier;
+    if (needsApply) {
+      try {
+        const upgraded = await applyPlanUpgrade({
+          userId: user.id,
+          planTier: checkout.plan_tier,
+          checkoutId: checkout.id,
+          razorpayCustomerId: payment.customer_id || undefined,
+          razorpaySubscriptionId: isSubscription ? subscriptionId : undefined,
+          periodEndIso,
+          paymentId,
+        });
+        if (!upgraded) {
+          throw new Error("Profile entitlement row did not update.");
+        }
+        updated = upgraded;
+      } catch (dbErr) {
+        if (claim.claimed) {
+          await releaseBillingWebhookClaim(claimEventId);
+        }
+        console.error("[Razorpay Verify DB Apply Error]", dbErr);
+        return NextResponse.json(
+          { error: "Payment was captured, but entitlement update failed transiently. Please retry." },
+          { status: 500 }
+        );
+      }
     } else {
       const refreshed = await getCurrentUser();
       if (refreshed) updated = refreshed;

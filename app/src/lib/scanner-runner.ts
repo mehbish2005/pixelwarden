@@ -29,6 +29,7 @@ const REPORTS_DIR = path.resolve(process.cwd(), "../reports");
 export async function dispatchLiveScan(params: {
   scanId: string;
   domain: string;
+  targetUrl?: string | null;
   storeId?: string | null;
   pinnedProductUrl?: string | null;
   alertEmail?: string | null;
@@ -56,6 +57,7 @@ export async function dispatchLiveScan(params: {
               domain: params.domain,
               store_id: params.storeId || "",
               pinned_product_url: params.pinnedProductUrl || "",
+              target_url: params.targetUrl || "",
             },
           }),
         }
@@ -107,9 +109,10 @@ export async function dispatchLiveScan(params: {
   const csvPath = path.join(tmpDir, `${params.scanId}.csv`);
   const outPrefix = `live_${params.scanId}`;
   const safePinned = String(params.pinnedProductUrl || "").replace(/[\r\n,]+/g, "");
+  const safeTarget = String(params.targetUrl || "").replace(/[\r\n,]+/g, "");
   fs.writeFileSync(
     csvPath,
-    `domain,notes,product_url\n${params.domain},live_webapp,${safePinned}\n`,
+    `domain,notes,product_url,target_url\n${params.domain},live_webapp,${safePinned},${safeTarget}\n`,
     "utf8"
   );
 
@@ -212,6 +215,9 @@ export async function dispatchLiveScan(params: {
       );
 
       const summary: ScanSummary = {
+        targetUrl: rec.targetUrl || params.targetUrl || "",
+        isPreviewUrl: Boolean(rec.isPreviewUrl),
+        previewCoverageNote: rec.previewCoverageNote || "",
         siteType: rec.siteType || "ecommerce",
         detectedPlatform: rec.detectedPlatform || "",
         botBlocked: Boolean(rec.botBlocked),
@@ -232,6 +238,10 @@ export async function dispatchLiveScan(params: {
         snapchatHitCount: rec.snapchatHitCount || 0,
         klaviyoHitCount: rec.klaviyoHitCount || 0,
         linkedinHitCount: rec.linkedinHitCount || 0,
+        failedCollectorHitCount: Number(rec.failedCollectorHitCount || 0),
+        observationWindowTruncated: Boolean(rec.observationWindowTruncated),
+        propertyConsentStates: rec.propertyConsentStates || [],
+        eventMatrix: rec.eventMatrix || [],
         productFound:
           typeof rec.productFound === "boolean"
             ? rec.productFound

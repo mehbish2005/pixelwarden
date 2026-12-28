@@ -12,6 +12,10 @@ interface PartnerPortalClientProps {
     clicks: number;
     referrals: PartnerReferral[];
     monthlyRecurringUsd: number;
+    pendingUsd?: number;
+    payableUsd?: number;
+    paidUsd?: number;
+    voidedUsd?: number;
   } | null;
 }
 
@@ -271,30 +275,51 @@ export function PartnerPortalClient({
               </button>
             </div>
 
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-5">
               <div className="rounded-2xl border border-[#E4E4E7] bg-[#F3F3F1] p-5">
                 <div className="font-mono text-[10px] uppercase tracking-[0.1em] text-[#737373]">
-                  Tracked Link Visits
+                  Tracked Visits
                 </div>
-                <div className="mt-1.5 font-display text-[32px] font-medium tracking-[-0.03em] text-[#0A0A0A]">
+                <div className="mt-1.5 font-display text-[28px] font-medium tracking-[-0.03em] text-[#0A0A0A]">
                   {partner.clicks}
                 </div>
               </div>
               <div className="rounded-2xl border border-[#E4E4E7] bg-[#F3F3F1] p-5">
                 <div className="font-mono text-[10px] uppercase tracking-[0.1em] text-[#737373]">
-                  Paying Referrals
+                  Pending Clearance
                 </div>
-                <div className="mt-1.5 font-display text-[32px] font-medium tracking-[-0.03em] text-[#0A0A0A]">
-                  {partner.referrals.length}
+                <div className="mt-1.5 font-display text-[28px] font-medium tracking-[-0.03em] text-[#92400E]">
+                  ${Number(partner.pendingUsd ?? 0).toFixed(2)}
+                </div>
+              </div>
+              <div className="rounded-2xl border border-[#E4E4E7] bg-[#F3F3F1] p-5">
+                <div className="font-mono text-[10px] uppercase tracking-[0.1em] text-[#737373]">
+                  Payable Net
+                </div>
+                <div className="mt-1.5 font-display text-[28px] font-medium tracking-[-0.03em] text-[#065F46]">
+                  ${Number(partner.payableUsd ?? 0).toFixed(2)}
+                </div>
+              </div>
+              <div className="rounded-2xl border border-[#E4E4E7] bg-[#F3F3F1] p-5">
+                <div className="font-mono text-[10px] uppercase tracking-[0.1em] text-[#737373]">
+                  Paid Out
+                </div>
+                <div className="mt-1.5 font-display text-[28px] font-medium tracking-[-0.03em] text-[#0A0A0A]">
+                  ${Number(partner.paidUsd ?? 0).toFixed(2)}
                 </div>
               </div>
               <div className="rounded-2xl bg-[#0A0A0A] p-5 text-white">
                 <div className="font-mono text-[10px] uppercase tracking-[0.1em] text-[#A3A3A3]">
-                  Monthly Recurring Earned
+                  Verified Net Earned
                 </div>
-                <div className="mt-1.5 font-display text-[32px] font-medium tracking-[-0.03em] text-white">
+                <div className="mt-1.5 font-display text-[28px] font-medium tracking-[-0.03em] text-white">
                   ${partner.monthlyRecurringUsd.toFixed(2)}
                 </div>
+                {Number(partner.voidedUsd ?? 0) > 0 && (
+                  <div className="mt-1 font-mono text-[10px] text-[#FCA5A5]">
+                    ${Number(partner.voidedUsd).toFixed(2)} refunded/voided excluded
+                  </div>
+                )}
               </div>
             </div>
           </div>

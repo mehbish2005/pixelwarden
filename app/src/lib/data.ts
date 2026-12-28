@@ -59,6 +59,26 @@ export function normalizeDomain(input: string): string {
   return cleaned;
 }
 
+/**
+ * Extracts a safe exact HTTP(S) target URL (preserving path and Shopify preview_theme_id query params)
+ * when the user pastes a full URL instead of a bare domain. Returns null for bare root domains.
+ */
+export function extractExactTargetUrl(input: string): string | null {
+  const raw = String(input || "").trim();
+  if (!raw) return null;
+  const hasPathOrQuery =
+    /^(?:https?:\/\/)?[^/\s?#]+(?:\/[^\s]+|\?[^\s]+)/i.test(raw);
+  if (!hasPathOrQuery) return null;
+  try {
+    const u = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+    if ((u.pathname === "/" || u.pathname === "") && !u.search) return null;
+    return u.href.slice(0, 600);
+  } catch {
+    return null;
+  }
+}
+
 export function isValidDomain(domain: string): boolean {
   return /^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]?\.[a-z]{2,12}(\.[a-z]{2,6})?$/.test(domain);
 }
@@ -69,6 +89,12 @@ function generateId(prefix = ""): string {
 }
 
 function rowToProfile(row: Record<string, unknown>): UserProfile {
+  const subId = row.razorpay_subscription_id ? String(row.razorpay_subscription_id) : null;
+  const custId = row.razorpay_customer_id ? String(row.razorpay_customer_id) : null;
+  const creatorGrant =
+    subId === "creator_grant" ||
+    custId === "creator_grant" ||
+    Boolean(subId && subId.startsWith("grant_creator"));
   return {
     id: String(row.id),
     email: String(row.email),
@@ -77,14 +103,13 @@ function rowToProfile(row: Record<string, unknown>): UserProfile {
     plan_tier: normalizePlanTier(row.plan_tier),
     plan_status: (row.plan_status as UserProfile["plan_status"]) || "active",
     store_limit: Number(row.store_limit ?? 0),
-    razorpay_customer_id: row.razorpay_customer_id ? String(row.razorpay_customer_id) : null,
-    razorpay_subscription_id: row.razorpay_subscription_id
-      ? String(row.razorpay_subscription_id)
-      : null,
+    razorpay_customer_id: custId,
+    razorpay_subscription_id: subId,
     current_period_end: row.current_period_end ? String(row.current_period_end) : null,
     referred_by_code: row.referred_by_code ? String(row.referred_by_code) : null,
     is_partner: Boolean(row.is_partner),
     partner_code: row.partner_code ? String(row.partner_code) : null,
+    creator_grant: creatorGrant,
     created_at: String(row.created_at),
   };
 }
@@ -278,6 +303,7 @@ export async function registerUser(params: {
   fullName?: string;
   companyName?: string;
   referredByCode?: string | null;
+  nextPath?: string | null;
 }): Promise<{ user?: UserProfile; requiresEmailConfirmation?: boolean; error?: string }> {
   const email = params.email.trim().toLowerCase();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -295,11 +321,16 @@ export async function registerUser(params: {
     )
       .trim()
       .replace(/\/+$/, "");
+    const rawNext = String(params.nextPath || "/dashboard").trim();
+    const safeNext =
+      rawNext.startsWith("/") && !rawNext.startsWith("//") && !rawNext.includes("\\")
+        ? rawNext
+        : "/dashboard";
     const { data, error } = await supabase.auth.signUp({
       email,
       password: params.password,
       options: {
-        emailRedirectTo: `${appUrl}/auth/callback?next=/dashboard`,
+        emailRedirectTo: `${appUrl}/auth/callback?next=${encodeURIComponent(safeNext)}`,
         data: {
           full_name: params.fullName?.trim() || null,
           company_name: params.companyName?.trim() || null,
@@ -1151,8 +1182,41 @@ export async function updateScanRecord(
           pendingFingerprint = prevFp;
         }
       } else if (resolvedHealth === "pass" && prevFp) {
-        alertDecision = alertsEnabled && alertEmail ? "send_recovery" : "none";
-        pendingFingerprint = null;
+        // Strict stage-verified recovery gate: NEVER emit recovery if a prior checkout/consent/cart bug's stage wasn't tested!
+        const priorTokens = prevFp.split("|").filter(Boolean);
+        const summary = patch.summary || null;
+        const cmpChecked = Boolean(
+          summary?.consentAccepted && !/no blocking cmp/i.test(summary.consentAccepted)
+        );
+        const allPriorStagesVerified = priorTokens.every((tok) => {
+          const code = tok.split(":")[0]?.toUpperCase() || "";
+          if (
+            code.includes("CHECKOUT") ||
+            code.includes("BEGIN_CHECKOUT") ||
+            code.includes("INITIATECHECKOUT")
+          ) {
+            return Boolean(summary?.checkoutConfirmed);
+          }
+          if (code.includes("ADDTOCART") || code.includes("ADD_TO_CART")) {
+            return Boolean(summary?.atcConfirmed);
+          }
+          if (code.startsWith("CONSENT_") || code.startsWith("GA4_CONSENT_")) {
+            return cmpChecked;
+          }
+          if (code === "COLLECTOR_HTTP_ERROR") {
+            return (summary?.failedCollectorHitCount || 0) === 0;
+          }
+          return true;
+        });
+
+        if (allPriorStagesVerified) {
+          alertDecision = alertsEnabled && alertEmail ? "send_recovery" : "none";
+          pendingFingerprint = null;
+        } else {
+          // Keep prior alert fingerprint open until the previously failing stage is actually re-verified
+          alertDecision = "none";
+          pendingFingerprint = prevFp;
+        }
       }
     }
 
@@ -1706,6 +1770,30 @@ function didScanExerciseIncidentStage(
     return summary.metaIds.includes(incidentPixelId);
   }
 
+  // Checkout bugs require CONFIRMED checkout initiation on the later scan
+  if (
+    code.includes("CHECKOUT") ||
+    code.includes("BEGIN_CHECKOUT") ||
+    code.includes("INITIATECHECKOUT")
+  ) {
+    if (!summary.checkoutConfirmed) return false;
+    if (code.startsWith("META_")) return summary.metaHitCount > 0;
+    if (code.startsWith("GA4_") || code.startsWith("DATALAYER_")) {
+      return summary.ga4HitCount > 0;
+    }
+    return cov.primaryPixelsDetected;
+  }
+
+  // Consent Mode v2 / pre-consent bugs require an active CMP banner evaluation
+  if (code.startsWith("CONSENT_") || code.startsWith("GA4_CONSENT_")) {
+    return Boolean(summary.consentAccepted && !/no blocking cmp/i.test(summary.consentAccepted));
+  }
+
+  // Collector HTTP errors require 0 failed collector hits + live accepted tags
+  if (code === "COLLECTOR_HTTP_ERROR") {
+    return (summary.failedCollectorHitCount || 0) === 0 && cov.primaryPixelsDetected;
+  }
+
   // Cart / AddToCart / DataLayer bugs require CONFIRMED cart mutation + relevant pixel family
   if (
     code.includes("ADDTOCART") ||
@@ -2195,28 +2283,162 @@ export async function applyPlanUpgrade(params: {
 }
 
 /**
+ * Release an idempotency claim if the downstream DB entitlement write failed,
+ * so Razorpay retries or user re-verifications cleanly finish upgrading the account
+ * instead of silently returning `{ duplicate: true }` while stuck on the old plan.
+ */
+export async function releaseBillingWebhookClaim(eventId: string): Promise<void> {
+  if (!eventId) return;
+  try {
+    if (isSupabaseServerConfigured()) {
+      const admin = requireCloudAdmin();
+      await admin.from("billing_events").delete().eq("id", eventId);
+      return;
+    }
+    const db = getLocalSqlite();
+    db.prepare("DELETE FROM billing_events WHERE id = ?").run(eventId);
+  } catch {
+    // non-fatal cleanup
+  }
+}
+
+/**
+ * Look up the owning user_id for a payment_id across `billing_events` and `billing_checkouts`
+ * so payment-only refund webhooks (which omit `notes.user_id`) still revoke access reliably.
+ */
+export async function lookupUserIdByPaymentId(paymentId: string): Promise<string | null> {
+  if (!paymentId) return null;
+  if (isSupabaseServerConfigured()) {
+    const admin = requireCloudAdmin();
+    const { data: ev } = await admin
+      .from("billing_events")
+      .select("user_id")
+      .eq("payment_id", paymentId)
+      .not("user_id", "is", null)
+      .limit(1)
+      .maybeSingle();
+    if (ev?.user_id) return String(ev.user_id);
+
+    const { data: chk } = await admin
+      .from("billing_checkouts")
+      .select("user_id")
+      .eq("provider_payment_id", paymentId)
+      .limit(1)
+      .maybeSingle();
+    return chk?.user_id ? String(chk.user_id) : null;
+  }
+
+  const db = getLocalSqlite();
+  const ev = db
+    .prepare("SELECT user_id FROM billing_events WHERE payment_id = ? AND user_id IS NOT NULL LIMIT 1")
+    .get(paymentId) as { user_id?: string } | undefined;
+  if (ev?.user_id) return String(ev.user_id);
+
+  const chk = db
+    .prepare("SELECT user_id FROM billing_checkouts WHERE provider_payment_id = ? LIMIT 1")
+    .get(paymentId) as { user_id?: string } | undefined;
+  return chk?.user_id ? String(chk.user_id) : null;
+}
+
+/**
+ * Dedicated complimentary Creator Grant helper (verified user ID, recorded separately from paid billing).
+ * Grants Agency workspace limits: 15 monitored stores, 250 manual cloud audits/24h, no billing renewal date.
+ */
+export async function grantCreatorAccessByUserId(userId: string): Promise<UserProfile | null> {
+  const limit = PLAN_LIMITS.agency.storeLimit;
+  if (isSupabaseServerConfigured()) {
+    const admin = requireCloudAdmin();
+    const { data, error } = await admin
+      .from("profiles")
+      .update({
+        plan_tier: "agency",
+        plan_status: "active",
+        store_limit: limit,
+        razorpay_customer_id: "creator_grant",
+        razorpay_subscription_id: "creator_grant",
+        current_period_end: null,
+      })
+      .eq("id", userId)
+      .select("*")
+      .single();
+    if (error) throw new Error(`Creator grant update failed: ${error.message}`);
+    return data ? rowToProfile(data as Record<string, unknown>) : null;
+  }
+
+  const db = getLocalSqlite();
+  db.prepare(
+    `UPDATE profiles
+     SET plan_tier = 'agency', plan_status = 'active', store_limit = ?,
+         razorpay_customer_id = 'creator_grant', razorpay_subscription_id = 'creator_grant',
+         current_period_end = NULL
+     WHERE id = ?`
+  ).run(limit, userId);
+  const row = db.prepare("SELECT * FROM profiles WHERE id = ?").get(userId) as Record<string, unknown> | undefined;
+  return row ? rowToProfile(row) : null;
+}
+
+/**
  * Handles subscription cancellations, payment failures (past_due), and refunds
  * (revokes paid entitlement and voids partner commission on refunded payments).
+ * Hardening:
+ * - Resolves payment-only refunds via `billing_events` / `billing_checkouts` lookup when `userId` is absent.
+ * - Protects an already-active paid workspace from being downgraded to `past_due` on an unrelated failed upgrade order!
  */
 export async function updateBillingEntitlementStatus(params: {
   userId?: string | null;
   razorpaySubscriptionId?: string | null;
   paymentId?: string | null;
+  isSubscriptionEvent?: boolean;
   action: "cancel" | "past_due" | "refund";
 }): Promise<UserProfile | null> {
   const isRevoke = params.action === "cancel" || params.action === "refund";
   const nextStatus: UserProfile["plan_status"] = isRevoke ? "canceled" : "past_due";
 
+  let resolvedUserId = params.userId || null;
+  if (!resolvedUserId && params.paymentId) {
+    resolvedUserId = await lookupUserIdByPaymentId(params.paymentId);
+  }
+
+  const shouldSkipPastDueOnActivePaid = (profileRow: Record<string, unknown>): boolean => {
+    if (params.action !== "past_due") return false;
+    const currentTier = normalizePlanTier(profileRow.plan_tier);
+    const currentStatus = String(profileRow.plan_status || "active");
+    const activeSubId = profileRow.razorpay_subscription_id
+      ? String(profileRow.razorpay_subscription_id)
+      : null;
+
+    // Never touch complimentary creator grants on payment failures
+    if (activeSubId === "creator_grant") return true;
+
+    // If user is ALREADY on an active paid plan and this failure is NOT for their active subscription,
+    // do NOT break their existing workspace (e.g. a declined card on a separate upgrade attempt)!
+    if (currentTier !== "free" && currentStatus === "active") {
+      if (!params.isSubscriptionEvent && !params.razorpaySubscriptionId) return true;
+      if (
+        params.razorpaySubscriptionId &&
+        activeSubId &&
+        params.razorpaySubscriptionId !== activeSubId
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   if (isSupabaseServerConfigured()) {
     const admin = requireCloudAdmin();
-    let query = admin.from("profiles").select("id");
-    if (params.userId) query = query.eq("id", params.userId);
+    let query = admin.from("profiles").select("*");
+    if (resolvedUserId) query = query.eq("id", resolvedUserId);
     else if (params.razorpaySubscriptionId)
       query = query.eq("razorpay_subscription_id", params.razorpaySubscriptionId);
     else return null;
 
     const { data: match } = await query.single();
     if (!match?.id) return null;
+
+    if (shouldSkipPastDueOnActivePaid(match as Record<string, unknown>)) {
+      return rowToProfile(match as Record<string, unknown>);
+    }
 
     const updateFields: Record<string, unknown> = { plan_status: nextStatus };
     if (isRevoke) {
@@ -2243,16 +2465,20 @@ export async function updateBillingEntitlementStatus(params: {
 
   const db = getLocalSqlite();
   let targetRow: Record<string, unknown> | undefined;
-  if (params.userId) {
+  if (resolvedUserId) {
     targetRow = db
       .prepare("SELECT * FROM profiles WHERE id = ?")
-      .get(params.userId) as Record<string, unknown> | undefined;
+      .get(resolvedUserId) as Record<string, unknown> | undefined;
   } else if (params.razorpaySubscriptionId) {
     targetRow = db
       .prepare("SELECT * FROM profiles WHERE razorpay_subscription_id = ?")
       .get(params.razorpaySubscriptionId) as Record<string, unknown> | undefined;
   }
   if (!targetRow?.id) return null;
+
+  if (shouldSkipPastDueOnActivePaid(targetRow)) {
+    return rowToProfile(targetRow);
+  }
 
   if (isRevoke) {
     db.prepare(
@@ -2407,15 +2633,60 @@ export async function activatePartnerAccount(
   }
 }
 
+function summarizePartnerLedger(referrals: PartnerReferral[]): {
+  pendingUsd: number;
+  payableUsd: number;
+  paidUsd: number;
+  voidedUsd: number;
+  monthlyRecurringUsd: number;
+} {
+  let pending = 0;
+  let payable = 0;
+  let paid = 0;
+  let voided = 0;
+  for (const r of referrals) {
+    const amt = Number(r.commission_usd || 0);
+    if (!Number.isFinite(amt) || amt <= 0) continue;
+    const st = String(r.status || "pending").toLowerCase();
+    if (st === "voided" || st === "refunded") voided += amt;
+    else if (st === "paid") paid += amt;
+    else if (st === "payable") payable += amt;
+    else pending += amt;
+  }
+  // Verified net earned strictly includes cleared `payable` + `paid` receipts (excludes pending & voided/refunded!)
+  const verifiedEarned = payable + paid;
+  return {
+    pendingUsd: Number(pending.toFixed(2)),
+    payableUsd: Number(payable.toFixed(2)),
+    paidUsd: Number(paid.toFixed(2)),
+    voidedUsd: Number(voided.toFixed(2)),
+    monthlyRecurringUsd: Number(verifiedEarned.toFixed(2)),
+  };
+}
+
 export async function getPartnerPortalData(partnerCode: string): Promise<{
   clicks: number;
   referrals: PartnerReferral[];
   monthlyRecurringUsd: number;
+  pendingUsd: number;
+  payableUsd: number;
+  paidUsd: number;
+  voidedUsd: number;
 }> {
   if (isSupabaseServerConfigured()) {
     const admin = createSupabaseAdminClient();
     const client = admin || (await createSupabaseServerClient());
-    if (!client) return { clicks: 0, referrals: [], monthlyRecurringUsd: 0 };
+    if (!client) {
+      return {
+        clicks: 0,
+        referrals: [],
+        monthlyRecurringUsd: 0,
+        pendingUsd: 0,
+        payableUsd: 0,
+        paidUsd: 0,
+        voidedUsd: 0,
+      };
+    }
     const [{ count: clicks }, { data: refs }] = await Promise.all([
       client
         .from("partner_clicks")
@@ -2428,10 +2699,8 @@ export async function getPartnerPortalData(partnerCode: string): Promise<{
         .order("created_at", { ascending: false }),
     ]);
     const list = (refs || []) as PartnerReferral[];
-    const monthlyRecurringUsd = Number(
-      list.reduce((sum, r) => sum + Number(r.commission_usd || 0), 0).toFixed(2)
-    );
-    return { clicks: clicks || 0, referrals: list, monthlyRecurringUsd };
+    const ledger = summarizePartnerLedger(list);
+    return { clicks: clicks || 0, referrals: list, ...ledger };
   }
 
   const db = getLocalSqlite();
@@ -2448,10 +2717,8 @@ export async function getPartnerPortalData(partnerCode: string): Promise<{
     amount_usd: Number(r.amount_usd ?? 0),
     commission_usd: Number(r.commission_usd ?? 0),
   })) as unknown as PartnerReferral[];
-  const monthlyRecurringUsd = Number(
-    referrals.reduce((sum, r) => sum + Number(r.commission_usd || 0), 0).toFixed(2)
-  );
-  return { clicks: Number(clickRow?.c || 0), referrals, monthlyRecurringUsd };
+  const ledger = summarizePartnerLedger(referrals);
+  return { clicks: Number(clickRow?.c || 0), referrals, ...ledger };
 }
 
 /* ============================================================================

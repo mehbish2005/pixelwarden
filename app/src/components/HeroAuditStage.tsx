@@ -311,7 +311,7 @@ export function HeroAuditStage() {
             type="text"
             value={domain}
             onChange={(e) => setDomain(e.target.value)}
-            placeholder="Enter your store domain (e.g. allbirds.com)"
+            placeholder="Enter store domain, product URL, or Shopify ?preview_theme_id=... link"
             className="h-12 flex-1 rounded-full bg-transparent px-5 font-mono text-[14px] text-white placeholder:font-sans placeholder:text-[#737373] focus:outline-none"
             disabled={submitting}
           />

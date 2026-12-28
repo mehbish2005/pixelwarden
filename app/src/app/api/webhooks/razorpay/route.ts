@@ -4,6 +4,7 @@ import {
   applyPlanUpgrade,
   claimBillingWebhookEvent,
   getBillingCheckout,
+  releaseBillingWebhookClaim,
   updateBillingEntitlementStatus,
 } from "@/lib/data";
 import { sendTransactionalEmail } from "@/lib/mailer";
@@ -51,16 +52,26 @@ export async function POST(req: Request) {
   const eventType = String(event.event || "");
   const payload = (event.payload || {}) as Record<string, { entity?: Record<string, unknown> }>;
   const paymentEntity = payload.payment?.entity || null;
+  const orderEntity = payload.order?.entity || null;
   const subEntity = payload.subscription?.entity || null;
   const linkEntity = payload.payment_link?.entity || null;
   const refundEntity = payload.refund?.entity || null;
 
-  // Merge notes safely so subscription-level notes are NEVER masked by an empty payment.notes object
+  // Merge notes safely so subscription/order-level notes are NEVER masked by an empty payment.notes object
   const mergedNotes: Record<string, unknown> = {
     ...((linkEntity?.notes as Record<string, unknown>) || {}),
     ...((subEntity?.notes as Record<string, unknown>) || {}),
+    ...((orderEntity?.notes as Record<string, unknown>) || {}),
     ...((paymentEntity?.notes as Record<string, unknown>) || {}),
   };
+
+  // Multi-app Razorpay isolation guard: ignore foreign SaaS app events (e.g. Calio) with 200 OK
+  if (mergedNotes.app && String(mergedNotes.app).trim().toLowerCase() !== "pixelwarden") {
+    return NextResponse.json(
+      { received: true, ignored: true, reason: "foreign_app", app: String(mergedNotes.app) },
+      { status: 200 }
+    );
+  }
 
   const paymentId =
     (paymentEntity?.id ? String(paymentEntity.id) : null) ||
@@ -169,15 +180,28 @@ export async function POST(req: Request) {
         ? new Date(providerPeriodEndSec * 1000).toISOString()
         : null;
 
-    const updated = await applyPlanUpgrade({
-      userId,
-      planTier: candidateTier,
-      razorpayCustomerId: customerId,
-      razorpaySubscriptionId: subscriptionId,
-      periodEndIso,
-      paymentId: paymentId || dedupeEventId,
-      checkoutId: checkout?.id || null,
-    });
+    let updated = null;
+    try {
+      updated = await applyPlanUpgrade({
+        userId,
+        planTier: candidateTier,
+        razorpayCustomerId: customerId,
+        razorpaySubscriptionId: subscriptionId,
+        periodEndIso,
+        paymentId: paymentId || dedupeEventId,
+        checkoutId: checkout?.id || null,
+      });
+      if (!updated) {
+        throw new Error("applyPlanUpgrade returned null");
+      }
+    } catch (dbErr) {
+      await releaseBillingWebhookClaim(dedupeEventId);
+      console.error("[Razorpay Webhook Upgrade Error]", dbErr);
+      return NextResponse.json(
+        { error: "Transient entitlement DB error; please retry webhook." },
+        { status: 500 }
+      );
+    }
 
     if (updated) {
       await sendTransactionalEmail({
@@ -245,6 +269,8 @@ export async function POST(req: Request) {
     const updated = await updateBillingEntitlementStatus({
       userId: mergedNotes.user_id ? String(mergedNotes.user_id) : null,
       razorpaySubscriptionId: subscriptionId,
+      paymentId,
+      isSubscriptionEvent: eventType === "subscription.pending" || Boolean(subscriptionId),
       action: "past_due",
     });
     return NextResponse.json({

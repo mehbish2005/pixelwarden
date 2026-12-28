@@ -151,6 +151,9 @@ async function deliverRecordForJob(job, rec) {
     warnings: rec.warnings || [],
     proofPngBase64,
     summary: {
+      targetUrl: rec.targetUrl || "",
+      isPreviewUrl: Boolean(rec.isPreviewUrl),
+      previewCoverageNote: rec.previewCoverageNote || "",
       siteType: rec.siteType || "ecommerce",
       detectedPlatform: rec.detectedPlatform || "",
       botBlocked: Boolean(rec.botBlocked),
@@ -171,6 +174,10 @@ async function deliverRecordForJob(job, rec) {
       snapchatHitCount: rec.snapchatHitCount || 0,
       klaviyoHitCount: rec.klaviyoHitCount || 0,
       linkedinHitCount: rec.linkedinHitCount || 0,
+      failedCollectorHitCount: Number(rec.failedCollectorHitCount || 0),
+      observationWindowTruncated: Boolean(rec.observationWindowTruncated),
+      propertyConsentStates: rec.propertyConsentStates || [],
+      eventMatrix: rec.eventMatrix || [],
       productFound:
         typeof rec.productFound === "boolean"
           ? rec.productFound
@@ -211,7 +218,7 @@ async function executeSingleJob(job) {
 
   fs.writeFileSync(
     csvPath,
-    `domain,notes,product_url\n${csvSafeCell(job.domain)},${csvSafeCell(job.scanId)},${csvSafeCell(job.pinnedProductUrl || "")}\n`,
+    `domain,notes,product_url,target_url\n${csvSafeCell(job.domain)},${csvSafeCell(job.scanId)},${csvSafeCell(job.pinnedProductUrl || "")},${csvSafeCell(job.targetUrl || "")}\n`,
     "utf8"
   );
 
@@ -274,10 +281,10 @@ async function executeBatchedSchedule(jobs) {
     const jsonOut = path.join(REPORTS_DIR, `${outPrefix}.json`);
     const csvOut = path.join(REPORTS_DIR, `${outPrefix}.csv`);
 
-    const lines = ["domain,notes,product_url"];
+    const lines = ["domain,notes,product_url,target_url"];
     for (const job of chunk) {
       lines.push(
-        `${csvSafeCell(job.domain)},${csvSafeCell(job.scanId)},${csvSafeCell(job.pinnedProductUrl || "")}`
+        `${csvSafeCell(job.domain)},${csvSafeCell(job.scanId)},${csvSafeCell(job.pinnedProductUrl || "")},${csvSafeCell(job.targetUrl || "")}`
       );
     }
     fs.writeFileSync(csvPath, lines.join("\n") + "\n", "utf8");
@@ -351,11 +358,12 @@ async function main() {
     const domain = process.env.DOMAIN || "";
     const storeId = process.env.STORE_ID || null;
     const pinnedProductUrl = process.env.PINNED_PRODUCT_URL || "";
+    const targetUrl = process.env.TARGET_URL || "";
     if (!scanId || !domain) {
       console.error("[ci-runner] --mode=single requires SCAN_ID and DOMAIN.");
       process.exit(1);
     }
-    const outcome = await executeSingleJob({ scanId, domain, storeId, pinnedProductUrl });
+    const outcome = await executeSingleJob({ scanId, domain, storeId, pinnedProductUrl, targetUrl });
     if (!outcome.ok) process.exit(1);
     return;
   }

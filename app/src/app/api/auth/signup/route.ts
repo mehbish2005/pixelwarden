@@ -25,6 +25,7 @@ export async function POST(req: Request) {
       fullName: body.fullName ? String(body.fullName).slice(0, 80) : undefined,
       companyName: body.companyName ? String(body.companyName).slice(0, 80) : undefined,
       referredByCode: referredByCode ? String(referredByCode).slice(0, 32) : null,
+      nextPath: body.nextPath ? String(body.nextPath).slice(0, 300) : null,
     });
 
     if (result.error) {

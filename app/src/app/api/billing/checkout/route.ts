@@ -29,9 +29,86 @@ export async function POST(req: Request) {
     const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
     const planMeta = PLAN_LIMITS[targetPlan];
 
-    // 1. Preferred Production Path: Server-side Razorpay Orders API + Embedded Standard Checkout Modal
-    //    (Works cleanly for International USD cards without forcing phone collection upfront,
-    //     locks exact server-owned USD amount/plan/notes, and verifies via both HMAC + Razorpay API + Webhook.)
+    // 1. Preferred Production Path A: Razorpay Subscriptions API when recurring plan IDs are configured
+    const subPlanIdMap: Record<Exclude<typeof targetPlan, "free">, string | undefined> = {
+      starter: process.env.RAZORPAY_PLAN_ID_STARTER?.trim(),
+      agency: process.env.RAZORPAY_PLAN_ID_AGENCY?.trim(),
+      scale: process.env.RAZORPAY_PLAN_ID_SCALE?.trim(),
+    };
+    const configuredSubPlanId = subPlanIdMap[targetPlan];
+
+    if (razorpayKeyId && razorpayKeySecret && configuredSubPlanId) {
+      const checkout = await createBillingCheckout({
+        userId: user.id,
+        planTier: targetPlan,
+      });
+      const authHeader = Buffer.from(
+        `${razorpayKeyId}:${razorpayKeySecret}`
+      ).toString("base64");
+
+      const rzpRes = await fetch("https://api.razorpay.com/v1/subscriptions", {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${authHeader}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          plan_id: configuredSubPlanId,
+          total_count: 120,
+          quantity: 1,
+          customer_notify: 1,
+          notes: {
+            app: "pixelwarden",
+            checkout_id: checkout.id,
+            user_id: user.id,
+            plan_tier: targetPlan,
+            ...(user.referred_by_code
+              ? { referred_by_code: user.referred_by_code }
+              : {}),
+          },
+        }),
+      });
+
+      const rzpJson = (await rzpRes.json().catch(() => ({}))) as {
+        id?: string;
+        short_url?: string;
+        error?: { description?: string };
+      };
+      if (!rzpRes.ok || !rzpJson.id) {
+        console.error(
+          "[Razorpay Subscription API Error]",
+          rzpRes.status,
+          rzpJson?.error?.description || "unknown"
+        );
+        return NextResponse.json(
+          {
+            error:
+              rzpJson?.error?.description ||
+              "Could not create Razorpay subscription. Please try again.",
+          },
+          { status: 502 }
+        );
+      }
+
+      return NextResponse.json({
+        mode: "razorpay-subscription",
+        checkoutId: checkout.id,
+        subscriptionId: rzpJson.id,
+        shortUrl: rzpJson.short_url || null,
+        keyId: razorpayKeyId,
+        amount: checkout.expected_amount_cents,
+        currency: "USD",
+        billingCycle: "recurring_monthly",
+        name: "PixelWarden",
+        description: `${planMeta.name} Monthly Subscription · ${planMeta.storeLimit} stores · ${planMeta.sweepCadence}`,
+        prefill: {
+          name: user.full_name || user.company_name || user.email.split("@")[0],
+          email: user.email,
+        },
+      });
+    }
+
+    // 1b. Production Path B: Server-side Razorpay Orders API (30-day pass, honest one-time payment)
     if (razorpayKeyId && razorpayKeySecret) {
       const checkout = await createBillingCheckout({
         userId: user.id,
@@ -53,6 +130,7 @@ export async function POST(req: Request) {
           currency: "USD",
           receipt: checkout.id,
           notes: {
+            app: "pixelwarden",
             checkout_id: checkout.id,
             user_id: user.id,
             plan_tier: targetPlan,
@@ -92,8 +170,9 @@ export async function POST(req: Request) {
         keyId: razorpayKeyId,
         amount: checkout.expected_amount_cents,
         currency: "USD",
+        billingCycle: "one_time_30d",
         name: "PixelWarden",
-        description: `${planMeta.name} Plan · ${planMeta.storeLimit} stores · ${planMeta.sweepCadence}`,
+        description: `${planMeta.name} 30-Day Pass (one-time, no auto-renewal) · ${planMeta.storeLimit} stores`,
         prefill: {
           name: user.full_name || user.company_name || user.email.split("@")[0],
           email: user.email,

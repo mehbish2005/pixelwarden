@@ -36,8 +36,12 @@ export function parseGA4Items(params) {
   return items;
 }
 
+const STATIC_ASSET_EXT_RE =
+  /\.(?:js|mjs|cjs|css|map|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|eot|otf|mp4|webm|mp3|pdf|zip)(?:\?|$)/i;
+
 /**
- * Parse GA4 Measurement Protocol v2 requests (google-analytics.com OR custom first-party sGTM domains)
+ * Parse GA4 Measurement Protocol v2 requests (google-analytics.com, standard sGTM paths,
+ * AND custom first-party collector paths carrying valid GA4 MP v2 `v=2&tid=G-...&en=...` payloads).
  */
 export function parseGA4Request(urlStr, postData = "", timestamp = Date.now()) {
   const events = [];
@@ -50,18 +54,29 @@ export function parseGA4Request(urlStr, postData = "", timestamp = Date.now()) {
 
   // Ignore Google Signals companion beacons (stats.g.doubleclick.net mirrors every GA4 hit and is NOT a duplicate tag)
   if (urlObj.hostname === "stats.g.doubleclick.net") return events;
+  if (STATIC_ASSET_EXT_RE.test(urlObj.pathname)) return events;
 
   const spBase = urlObj.searchParams;
   const tidBase = spBase.get("tid") || "";
-  const isGA4Path =
+  const isStandardGA4Path =
     /\/g\/(?:s\/)?collect\b|\/g\/c(?:\/|$)|\/collect$/i.test(urlObj.pathname);
+  const hasGa4Tid = /^G-[A-Z0-9]{4,}$/i.test(tidBase);
+  const hasPostEn =
+    typeof postData === "string" &&
+    postData.length > 0 &&
+    /(?:^|[&\r\n])en=[a-z0-9_.-]+/i.test(postData);
+  const hasAnyEn = Boolean(spBase.get("en")) || hasPostEn;
+
+  // Accept either standard GA4 / sGTM paths OR any custom collector path with explicit MP v2 signature (v=2 + G-xxx + en=)
+  const isCustomMpV2Collector =
+    !isStandardGA4Path && spBase.get("v") === "2" && hasGa4Tid && hasAnyEn;
   const isGA4 =
-    isGA4Path &&
-    (spBase.get("v") === "2" || /^G-[A-Z0-9]{4,}$/i.test(tidBase));
+    (isStandardGA4Path && (spBase.get("v") === "2" || hasGa4Tid)) ||
+    isCustomMpV2Collector;
 
   if (!isGA4) return events;
   // Ignore Google Ads (AW-...) hits unless they are real GA4 (G-...)
-  if (tidBase && !/^G-[A-Z0-9]{4,}$/i.test(tidBase)) return events;
+  if (tidBase && !hasGa4Tid) return events;
 
   const extractEvent = (sp, isBatch) => {
     const en = sp.get("en");
@@ -94,6 +109,9 @@ export function parseGA4Request(urlStr, postData = "", timestamp = Date.now()) {
     return {
       platform: "GA4",
       endpointHost: urlObj.hostname,
+      endpointPath: urlObj.pathname,
+      endpointUrl: `${urlObj.origin}${urlObj.pathname}`,
+      customCollector: isCustomMpV2Collector,
       tid,
       event: en,
       dl,
@@ -105,6 +123,9 @@ export function parseGA4Request(urlStr, postData = "", timestamp = Date.now()) {
       transactionId: txId,
       gcs,
       gcd,
+      httpStatus: null,
+      deliveryState: "attempted",
+      failureReason: "",
       timestamp,
       rawSample: `${urlObj.hostname}${urlObj.pathname}${
         isBatch ? " [POST batch]" : ""
@@ -182,6 +203,9 @@ export function parseMetaRequest(urlStr, postData = "", timestamp = Date.now()) 
 
   return {
     platform: "META",
+    endpointHost: urlObj.hostname,
+    endpointPath: urlObj.pathname,
+    endpointUrl: `${urlObj.origin}${urlObj.pathname}`,
     pixelId: id || "UNKNOWN",
     event: ev,
     dl,
@@ -190,6 +214,9 @@ export function parseMetaRequest(urlStr, postData = "", timestamp = Date.now()) 
     currency,
     contentIds,
     eventId,
+    httpStatus: null,
+    deliveryState: "attempted",
+    failureReason: "",
     timestamp,
     rawSample: `facebook.com/tr?id=${id || "?"}&ev=${ev}${
       value !== "" ? `&cd[value]=${value}` : ""
@@ -480,12 +507,34 @@ export function summarizeMetaEventIdCoverage(metaEvents = []) {
  * @param {boolean} ctx.siteHasGA4 - whether GA4 fired anywhere on site
  * @param {boolean} ctx.siteHasMeta - whether Meta Pixel fired anywhere on site
  */
+/**
+ * Helper: determine coarse GA4 consent bucket ("denied" | "granted" | "unset")
+ * so legitimate Consent Mode v2 denied->granted page_view replays are NOT flagged as duplicates.
+ */
+function getGa4ConsentBucket(ev) {
+  if (!ev) return "unset";
+  const dec = decodeConsentModeGcd(ev.gcd);
+  if (dec && !dec.unknownEncoding && dec.configured) {
+    if (dec.ad_storage === "denied" || dec.analytics_storage === "denied") {
+      return "denied";
+    }
+    if (dec.ad_storage === "granted" || dec.analytics_storage === "granted") {
+      return "granted";
+    }
+  }
+  if (/^G1(?:00|01|10)$/.test(ev.gcs || "")) return "denied";
+  if (ev.gcs === "G111") return "granted";
+  if (ev.consentPhase === "pre_accept") return "pre_accept";
+  return "unset";
+}
+
 export function analyzeStage({
   stage,
   pageUrl,
   ga4Events = [],
   metaEvents = [],
   gtmErrors = [],
+  collectorErrors = [],
   dataLayerEvents = [],
   cartMutationConfirmed = false,
   siteHasGA4 = false,
@@ -505,30 +554,81 @@ export function analyzeStage({
     });
   }
 
-  // 2. GA4 duplicate page_view (ONLY if same tid AND same normalized dl pathname!)
+  // 1b. Analytics / ad collector HTTP error (e.g. first-party sGTM returning HTTP 502/500/403)
+  const failedFromEvents = [...ga4Events, ...metaEvents].filter(
+    (e) => e && e.deliveryState === "failed"
+  );
+  const allCollectorErrs = [
+    ...collectorErrors,
+    ...failedFromEvents.map((e) => ({
+      platform: e.platform,
+      pixelId: e.tid || e.pixelId || "",
+      event: e.event || "",
+      status: e.httpStatus || e.failureReason || "failed",
+      url: e.endpointUrl || e.rawSample || pageUrl,
+    })),
+  ];
+  const seenCollectorErrKeys = new Set();
+  for (const err of allCollectorErrs) {
+    const key = `${err.platform || "COLLECTOR"}::${err.pixelId || ""}::${err.status || ""}::${err.url || ""}`;
+    if (seenCollectorErrKeys.has(key)) continue;
+    seenCollectorErrKeys.add(key);
+    criticalBugs.push({
+      code: "COLLECTOR_HTTP_ERROR",
+      stage,
+      url: pageUrl,
+      pixelId: err.pixelId || undefined,
+      severity: "critical",
+      detail: `${err.platform || "Analytics"} collector${err.pixelId ? ` (${err.pixelId})` : ""} rejected ${err.event ? `${err.event} ` : ""}with ${typeof err.status === "number" ? `HTTP ${err.status}` : err.status} at ${err.url}`,
+    });
+  }
+
+  // Filter out failed collector hits so broken 5xx endpoints never masquerade as healthy beacons
+  const deliveredGa4 = ga4Events.filter((e) => e && e.deliveryState !== "failed");
+  const deliveredMeta = metaEvents.filter((e) => e && e.deliveryState !== "failed");
+
+  // 2. GA4 duplicate page_view (same tid + normalized dl; EXCLUDES legitimate denied->granted Consent Mode replays!)
   if (stage === "homepage" || stage === "product_page") {
     const pvByKey = new Map();
-    for (const e of ga4Events) {
+    for (const e of deliveredGa4) {
       if (e.event !== "page_view") continue;
       const dlKey = e.normalizedDl || stagePath;
       const key = `${e.tid}::${dlKey}`;
-      pvByKey.set(key, (pvByKey.get(key) || 0) + 1);
+      const arr = pvByKey.get(key) || [];
+      arr.push(e);
+      pvByKey.set(key, arr);
     }
-    for (const [key, count] of pvByKey.entries()) {
-      if (count >= 2) {
-        const [tid, dlKey] = key.split("::");
-        criticalBugs.push({
-          code: "GA4_DUPLICATE_PAGEVIEW",
-          stage,
-          url: pageUrl,
-          detail: `GA4 (${tid}) fired page_view ${count}x for identical path (${dlKey}) on a single ${stage} load`,
-        });
+    for (const [key, arr] of pvByKey.entries()) {
+      if (arr.length >= 2) {
+        // Count per consent state: 1 denied pre-consent ping + 1 granted post-consent replay is normal Advanced Consent Mode!
+        const byBucket = new Map();
+        for (const ev of arr) {
+          const b = getGa4ConsentBucket(ev);
+          byBucket.set(b, (byBucket.get(b) || 0) + 1);
+        }
+        const maxSameBucket = Math.max(...byBucket.values());
+        const isLegitConsentReplay =
+          arr.length === 2 &&
+          byBucket.size === 2 &&
+          (byBucket.has("denied") || byBucket.has("pre_accept")) &&
+          byBucket.has("granted");
+
+        if (!isLegitConsentReplay && maxSameBucket >= 2) {
+          const [tid, dlKey] = key.split("::");
+          criticalBugs.push({
+            code: "GA4_DUPLICATE_PAGEVIEW",
+            stage,
+            url: pageUrl,
+            pixelId: tid,
+            detail: `GA4 (${tid}) fired page_view ${maxSameBucket}x for identical path (${dlKey}) in the same consent state on a single ${stage} load`,
+          });
+        }
       }
     }
 
     // 3. Meta duplicate PageView (same pixelId + same normalized dl + NOT deduplicated by identical eid)
     const metaPvByKey = new Map();
-    for (const e of metaEvents) {
+    for (const e of deliveredMeta) {
       if (e.event !== "PageView") continue;
       const dlKey = e.normalizedDl || stagePath;
       const key = `${e.pixelId}::${dlKey}`;
@@ -547,7 +647,8 @@ export function analyzeStage({
             code: "META_DUPLICATE_PAGEVIEW",
             stage,
             url: pageUrl,
-            detail: `Meta Pixel (${pixelId}) fired PageView ${arr.length}x for identical path (${dlKey}) without matching event_id deduplication`,
+            pixelId,
+            detail: `Meta Pixel (${pixelId}) fired PageView ${arr.length}x for identical path (${dlKey}) without matching browser event_id deduplication`,
           });
         }
       }
@@ -559,8 +660,8 @@ export function analyzeStage({
   if (stageCfg) {
     const { metaEv: targetMetaEv, ga4Ev: targetGa4Ev, highImpact } = stageCfg;
 
-    const mEvents = metaEvents.filter((e) => e.event === targetMetaEv);
-    const gEvents = ga4Events.filter((e) => e.event === targetGa4Ev);
+    const mEvents = deliveredMeta.filter((e) => e.event === targetMetaEv);
+    const gEvents = deliveredGa4.filter((e) => e.event === targetGa4Ev);
 
     // 4a. Meta value / currency / content_ids / event_id validation
     for (const e of mEvents) {
@@ -601,7 +702,7 @@ export function analyzeStage({
           url: pageUrl,
           pixelId: e.pixelId,
           severity: "warning",
-          detail: `Meta Pixel (${e.pixelId}) ${targetMetaEv} fired with empty eid (CAPI deduplication risk)`,
+          detail: `Meta Pixel (${e.pixelId}) ${targetMetaEv} fired without a browser event_id (eid) parameter for server CAPI deduplication`,
         });
       }
     }
@@ -625,7 +726,7 @@ export function analyzeStage({
             url: pageUrl,
             pixelId,
             severity: highImpact ? "critical" : "warning",
-            detail: `Meta Pixel (${pixelId}) fired ${targetMetaEv} ${arr.length}x on a single ${stage} action without matching event_id deduplication`,
+            detail: `Meta Pixel (${pixelId}) fired ${targetMetaEv} ${arr.length}x on a single ${stage} action without matching browser event_id deduplication`,
           });
         }
       }
@@ -674,33 +775,62 @@ export function analyzeStage({
         });
       }
     }
-
-    // 4e & 4f (dataLayer drop + ATC/checkout silence) are evaluated in evaluateFunnelIntegrity()
-    // across the full product+ATC+checkout window so delayed 5s GA4 batches NEVER trigger false positives.
   }
 
-  // 5. Secondary Warning: GA4 missing Consent Mode v2 (gcd)
-  if (ga4Events.length > 0 && ga4Events.every((e) => !e.gcd)) {
-    warnings.push({
-      code: "GA4_MISSING_CONSENT_MODE_V2",
-      stage,
-      url: pageUrl,
-      detail: `GA4 (${ga4Events[0].tid}) sent hits without Consent Mode v2 (gcd) parameter`,
+  // 5. Secondary Warning: GA4 Consent Mode v2 not activated (missing gcd OR all four gcd signals unset `l`)
+  const ga4ByTid = new Map();
+  for (const e of deliveredGa4) {
+    const arr = ga4ByTid.get(e.tid) || [];
+    arr.push(e);
+    ga4ByTid.set(e.tid, arr);
+  }
+  for (const [tid, list] of ga4ByTid.entries()) {
+    const hasConfiguredConsent = list.some((e) => {
+      const dec = decodeConsentModeGcd(e.gcd);
+      return Boolean(dec && (dec.configured || dec.unknownEncoding)) || /^G1\d\d$/.test(e.gcs || "");
     });
+    if (!hasConfiguredConsent) {
+      const rawGcd = list.find((e) => e.gcd)?.gcd || "";
+      warnings.push({
+        code: "GA4_MISSING_CONSENT_MODE_V2",
+        stage,
+        url: pageUrl,
+        pixelId: tid,
+        severity: "warning",
+        detail: rawGcd
+          ? `GA4 (${tid}) sent gcd=${rawGcd} with all 4 Consent Mode v2 signals unset (not activated)`
+          : `GA4 (${tid}) sent hits without an active Consent Mode v2 (gcd) signal`,
+      });
+    }
   }
 
   return { criticalBugs, warnings };
 }
 
 /**
- * Decode Google Consent Mode v2 `gcd` parameter into individual storage states.
- * Spec format: `13<ad_storage>3<analytics_storage>3<ad_user_data>3<ad_personalization>...`
- * Letters: p/q/u/m = denied, r/t/n/v = granted, l = unset (no default).
+ * Decode Google Consent Mode v2 `gcd` parameter into all 4 individual signal states.
+ * Spec format: `1<ver><ad_storage><sep><analytics_storage><sep><ad_user_data><sep><ad_personalization>...`
+ * Tag Assistant / Simo Ahava letter mapping:
+ *   l = unset (Consent Mode not configured for this signal)
+ *   p/q/m/u = denied
+ *   r/t/n/v = granted
+ *   anything else = unknown (never misclassified)
  */
 export function decodeConsentModeGcd(gcd) {
-  if (!gcd || typeof gcd !== "string") return null;
-  const m = gcd.trim().match(/^1\d([a-z])\d([a-z])\d([a-z])\d([a-z])/i);
-  if (!m) return null;
+  if (!gcd || typeof gcd !== "string" || !gcd.trim()) return null;
+  const raw = gcd.trim();
+  const m = raw.match(/^1\d([a-z])\d([a-z])\d([a-z])\d([a-z])/i);
+  if (!m) {
+    return {
+      raw,
+      ad_storage: "unknown",
+      analytics_storage: "unknown",
+      ad_user_data: "unknown",
+      ad_personalization: "unknown",
+      configured: false,
+      unknownEncoding: true,
+    };
+  }
   const mapChar = (ch) => {
     const c = ch.toLowerCase();
     if (c === "p" || c === "q" || c === "u" || c === "m") return "denied";
@@ -708,19 +838,28 @@ export function decodeConsentModeGcd(gcd) {
     if (c === "l") return "unset";
     return "unknown";
   };
+  const ad_storage = mapChar(m[1]);
+  const analytics_storage = mapChar(m[2]);
+  const ad_user_data = mapChar(m[3]);
+  const ad_personalization = mapChar(m[4]);
+  const states = [ad_storage, analytics_storage, ad_user_data, ad_personalization];
+  const unknownEncoding = states.some((s) => s === "unknown");
+  const configured = states.some((s) => s === "denied" || s === "granted");
   return {
-    raw: gcd.trim(),
-    ad_storage: mapChar(m[1]),
-    analytics_storage: mapChar(m[2]),
-    ad_user_data: mapChar(m[3]),
-    ad_personalization: mapChar(m[4]),
+    raw,
+    ad_storage,
+    analytics_storage,
+    ad_user_data,
+    ad_personalization,
+    configured,
+    unknownEncoding,
   };
 }
 
 /**
- * Evaluate pre-consent vs. post-consent Consent Mode v2 & Meta Pixel compliance.
- * Only triggers when a real CMP cookie banner was actively detected and accepted on the page
- * (zero false positives on non-CMP / US stores).
+ * Evaluate pre-consent vs. post-consent Consent Mode v2 & Meta Pixel compliance PER PROPERTY.
+ * Evaluates all 4 Consent Mode v2 signals (ad_storage, analytics_storage, ad_user_data, ad_personalization),
+ * flags missing post-accept updates, flags partial-property failures, and preserves unknown encodings cleanly.
  */
 export function evaluateConsentCompliance({
   cmpAccepted = "",
@@ -731,73 +870,188 @@ export function evaluateConsentCompliance({
 }) {
   const criticalBugs = [];
   const warnings = [];
-  if (!cmpAccepted) return { criticalBugs, warnings };
+  const propertyConsentStates = [];
+  if (!cmpAccepted) return { criticalBugs, warnings, propertyConsentStates };
 
-  // 1. Pre-consent Meta Pixel firing while cookie banner is still unaccepted
-  if (preConsentMeta.length > 0) {
-    const first = preConsentMeta[0];
-    const evNames = [...new Set(preConsentMeta.map((e) => e.event))].slice(0, 3).join(", ");
+  const okPreGa4 = preConsentGa4.filter((e) => e && e.deliveryState !== "failed");
+  const okPostGa4 = postConsentGa4.filter((e) => e && e.deliveryState !== "failed");
+  const okPreMeta = preConsentMeta.filter((e) => e && e.deliveryState !== "failed");
+
+  // 1. Pre-consent Meta Pixel firing while cookie banner is still unaccepted (per Meta pixelId)
+  const preMetaById = new Map();
+  for (const e of okPreMeta) {
+    const arr = preMetaById.get(e.pixelId) || [];
+    arr.push(e);
+    preMetaById.set(e.pixelId, arr);
+  }
+  for (const [pixelId, arr] of preMetaById.entries()) {
+    const evNames = [...new Set(arr.map((e) => e.event))].slice(0, 3).join(", ");
     criticalBugs.push({
       code: "CONSENT_PRE_ACCEPT_META_FIRED",
       stage: "homepage",
       url: pageUrl,
-      pixelId: first.pixelId,
+      pixelId,
       severity: "critical",
-      detail: `Meta Pixel (${first.pixelId}) fired ${evNames} (${preConsentMeta.length}x) BEFORE cookie consent banner (${cmpAccepted}) was accepted`,
+      detail: `Meta Pixel (${pixelId}) fired ${evNames} (${arr.length}x) BEFORE cookie consent banner (${cmpAccepted}) was accepted`,
     });
   }
 
-  // 2. Pre-consent GA4 firing with ad_storage or analytics_storage already granted
-  const preGrantedGa4 = preConsentGa4.filter((e) => {
-    const dec = decodeConsentModeGcd(e.gcd);
-    if (dec) return dec.ad_storage === "granted" || dec.analytics_storage === "granted";
-    return /^G1(1\d|\d1)$/.test(e.gcs || "");
-  });
-  if (preGrantedGa4.length > 0) {
-    const first = preGrantedGa4[0];
-    const dec = decodeConsentModeGcd(first.gcd);
-    warnings.push({
-      code: "CONSENT_PRE_ACCEPT_GA4_GRANTED",
-      stage: "homepage",
-      url: pageUrl,
-      pixelId: first.tid,
-      severity: "warning",
-      detail: `GA4 (${first.tid}) sent pre-consent hits with granted storage (${
-        dec ? `gcd=${dec.raw}: ad_storage=${dec.ad_storage}, analytics_storage=${dec.analytics_storage}` : `gcs=${first.gcs}`
-      }) before cookie banner (${cmpAccepted}) was accepted`,
-    });
-  }
+  // 2. Per-property GA4 Consent Mode v2 audit across all 4 signals
+  const allTids = [
+    ...new Set([
+      ...okPreGa4.map((e) => e.tid).filter(Boolean),
+      ...okPostGa4.map((e) => e.tid).filter(Boolean),
+    ]),
+  ];
 
-  // 3. Post-consent GA4 stuck in denied state even after clicking Accept All
-  const postWithGcd = postConsentGa4
-    .map((e) => ({ e, dec: decodeConsentModeGcd(e.gcd) }))
-    .filter((x) => Boolean(x.dec));
-  if (postWithGcd.length > 0) {
-    const anyGranted = postWithGcd.some(
-      ({ dec }) => dec.ad_storage === "granted" || dec.analytics_storage === "granted"
-    );
-    const allDenied = postWithGcd.every(
-      ({ dec }) => dec.ad_storage === "denied" && dec.analytics_storage === "denied"
-    );
-    if (!anyGranted && allDenied) {
-      const sample = postWithGcd[postWithGcd.length - 1];
+  for (const tid of allTids) {
+    const preList = okPreGa4.filter((e) => e.tid === tid);
+    const postList = okPostGa4.filter((e) => e.tid === tid);
+
+    // 2a. Pre-consent granted warning (for this property)
+    const preGranted = preList.filter((e) => {
+      const dec = decodeConsentModeGcd(e.gcd);
+      if (dec && !dec.unknownEncoding) {
+        return dec.ad_storage === "granted" || dec.analytics_storage === "granted";
+      }
+      return /^G1(1\d|\d1)$/.test(e.gcs || "");
+    });
+    if (preGranted.length > 0) {
+      const first = preGranted[0];
+      const dec = decodeConsentModeGcd(first.gcd);
+      warnings.push({
+        code: "CONSENT_PRE_ACCEPT_GA4_GRANTED",
+        stage: "homepage",
+        url: pageUrl,
+        pixelId: tid,
+        severity: "warning",
+        detail: `GA4 (${tid}) sent pre-consent hits with granted storage (${
+          dec && !dec.unknownEncoding
+            ? `gcd=${dec.raw}: ad_storage=${dec.ad_storage}, analytics_storage=${dec.analytics_storage}`
+            : `gcs=${first.gcs}`
+        }) before cookie banner (${cmpAccepted}) was accepted`,
+      });
+    }
+
+    const preLatestDec =
+      preList.length > 0 ? decodeConsentModeGcd(preList[preList.length - 1].gcd) : null;
+    const preWasDenied = preList.some((e) => {
+      const d = decodeConsentModeGcd(e.gcd);
+      if (d && !d.unknownEncoding) {
+        return d.ad_storage === "denied" || d.analytics_storage === "denied";
+      }
+      return /^G1(?:00|01|10)$/.test(e.gcs || "");
+    });
+
+    // 2b. No post-accept hit arrived at all after pre-consent denied ping(s)
+    if (preWasDenied && postList.length === 0) {
+      criticalBugs.push({
+        code: "GA4_CONSENT_NO_POST_ACCEPT_UPDATE",
+        stage: "homepage",
+        url: pageUrl,
+        pixelId: tid,
+        severity: "critical",
+        detail: `GA4 (${tid}) sent pre-consent denied hit(s), but ZERO post-accept GA4 hits arrived after accepting cookie banner (${cmpAccepted})`,
+      });
+      propertyConsentStates.push({
+        pixelId: tid,
+        preState: preLatestDec || null,
+        postState: null,
+        status: "no_post_accept_update",
+      });
+      continue;
+    }
+
+    if (postList.length === 0) continue;
+
+    const latestPost = postList[postList.length - 1];
+    const postDec = decodeConsentModeGcd(latestPost.gcd);
+
+    if (postDec?.unknownEncoding) {
+      propertyConsentStates.push({
+        pixelId: tid,
+        preState: preLatestDec,
+        postState: postDec,
+        status: "unknown",
+      });
+      continue;
+    }
+
+    if (postDec && postDec.configured) {
+      const storageDenied =
+        postDec.ad_storage === "denied" || postDec.analytics_storage === "denied";
+      const adV2Denied =
+        postDec.ad_user_data === "denied" || postDec.ad_personalization === "denied";
+
+      if (storageDenied) {
+        criticalBugs.push({
+          code: "GA4_CONSENT_STUCK_DENIED",
+          stage: "homepage",
+          url: pageUrl,
+          pixelId: tid,
+          severity: "critical",
+          detail: `GA4 (${tid}) remained stuck in denied Consent Mode v2 storage state after accepting cookie banner (${cmpAccepted}): gcd=${postDec.raw} (ad_storage=${postDec.ad_storage}, analytics_storage=${postDec.analytics_storage}, ad_user_data=${postDec.ad_user_data}, ad_personalization=${postDec.ad_personalization})`,
+        });
+        propertyConsentStates.push({
+          pixelId: tid,
+          preState: preLatestDec,
+          postState: postDec,
+          status: "stuck_denied",
+        });
+      } else if (adV2Denied) {
+        criticalBugs.push({
+          code: "GA4_CONSENT_AD_SIGNALS_DENIED",
+          stage: "homepage",
+          url: pageUrl,
+          pixelId: tid,
+          severity: "critical",
+          detail: `GA4 (${tid}) granted storage but kept Consent Mode v2 advertising signals denied after accepting cookie banner (${cmpAccepted}): gcd=${postDec.raw} (ad_user_data=${postDec.ad_user_data}, ad_personalization=${postDec.ad_personalization})`,
+        });
+        propertyConsentStates.push({
+          pixelId: tid,
+          preState: preLatestDec,
+          postState: postDec,
+          status: "ad_signals_denied",
+        });
+      } else {
+        propertyConsentStates.push({
+          pixelId: tid,
+          preState: preLatestDec,
+          postState: postDec,
+          status: "granted",
+        });
+      }
+    } else if (latestPost.gcs && /^G1(?:00|01|10)$/.test(latestPost.gcs)) {
       criticalBugs.push({
         code: "GA4_CONSENT_STUCK_DENIED",
         stage: "homepage",
         url: pageUrl,
-        pixelId: sample.e.tid,
+        pixelId: tid,
         severity: "critical",
-        detail: `GA4 (${sample.e.tid}) remained stuck in denied Consent Mode v2 state (gcd=${sample.dec.raw}: ad_storage=denied, analytics_storage=denied) even after accepting cookie banner (${cmpAccepted})`,
+        detail: `GA4 (${tid}) remained in denied consent state (gcs=${latestPost.gcs}) after accepting cookie banner (${cmpAccepted})`,
+      });
+      propertyConsentStates.push({
+        pixelId: tid,
+        preState: preLatestDec,
+        postState: null,
+        status: "stuck_denied",
+      });
+    } else {
+      propertyConsentStates.push({
+        pixelId: tid,
+        preState: preLatestDec,
+        postState: postDec,
+        status: "not_configured",
       });
     }
   }
 
-  return { criticalBugs, warnings };
+  return { criticalBugs, warnings, propertyConsentStates };
 }
 
 /**
- * Full-Funnel Post-Flush Integrity Check (Eliminates 5s GA4 Batch-Flush False Positives!)
- * Evaluates dropped dataLayer events & silent Add-to-Cart across ALL events captured on the product page + ATC phase.
+ * Full-Funnel Post-Flush Integrity Check (Eliminates 5s GA4 Batch-Flush False Positives
+ * AND evaluates EVERY GA4 property and Meta pixel individually so Property B never masks Property A!)
  */
 export function evaluateFunnelIntegrity({
   productUrl,
@@ -813,16 +1067,37 @@ export function evaluateFunnelIntegrity({
   checkoutNavConfirmed = false,
   siteHasGA4 = false,
   siteHasMeta = false,
+  siteGa4Ids = [],
+  siteMetaIds = [],
   botSignalDetected = false,
+  observationWindowTruncated = false,
 }) {
   const findings = [];
-  const ga4EventNames = new Set(allProductGa4Events.map((e) => e.event));
-  const metaEventNames = new Set(allProductMetaEvents.map((e) => e.event));
+  const okProdGa4 = allProductGa4Events.filter((e) => e && e.deliveryState !== "failed");
+  const okProdMeta = allProductMetaEvents.filter((e) => e && e.deliveryState !== "failed");
+  const okCoGa4 = checkoutGa4Events.filter((e) => e && e.deliveryState !== "failed");
+  const okCoMeta = checkoutMetaEvents.filter((e) => e && e.deliveryState !== "failed");
+
+  const ga4EventNames = new Set(okProdGa4.map((e) => e.event));
   const prodDl = new Set(productDataLayerEvents.map((s) => String(s).toLowerCase()));
   const atcDl = new Set(atcDataLayerEvents.map((s) => String(s).toLowerCase()));
-  const checkoutGa4Names = new Set(checkoutGa4Events.map((e) => e.event));
-  const checkoutMetaNames = new Set(checkoutMetaEvents.map((e) => e.event));
+  const checkoutGa4Names = new Set(okCoGa4.map((e) => e.event));
   const checkoutDl = new Set(checkoutDataLayerEvents.map((s) => String(s).toLowerCase()));
+
+  const activeGa4Ids = [
+    ...new Set([
+      ...siteGa4Ids.filter(Boolean),
+      ...okProdGa4.map((e) => e.tid).filter(Boolean),
+      ...okCoGa4.map((e) => e.tid).filter(Boolean),
+    ]),
+  ];
+  const activeMetaIds = [
+    ...new Set([
+      ...siteMetaIds.filter(Boolean),
+      ...okProdMeta.map((e) => e.pixelId).filter(Boolean),
+      ...okCoMeta.map((e) => e.pixelId).filter(Boolean),
+    ]),
+  ];
 
   const BOT_EVENT_RE = /(bot_detect|bot_challenge|captcha|turnstile|perimeterx|datadome|px_captcha|akamai_bot)/i;
   const observedBotSignal =
@@ -831,14 +1106,27 @@ export function evaluateFunnelIntegrity({
       BOT_EVENT_RE.test(String(ev || ""))
     );
 
-  if (siteHasGA4 && prodDl.has("view_item") && !ga4EventNames.has("view_item")) {
-    findings.push({
-      code: "DATALAYER_VIEW_ITEM_DROPPED",
-      stage: "product_page",
-      severity: "critical",
-      url: productUrl,
-      detail: `window.dataLayer pushed "view_item", GA4 is active on this site, but ZERO GA4 view_item network request fired after full flush`,
-    });
+  const windowNote = observationWindowTruncated
+    ? " Observation window reached its bounded flush ceiling before all timers settled."
+    : "";
+
+  if ((siteHasGA4 || activeGa4Ids.length > 0) && prodDl.has("view_item")) {
+    const tidsToCheck = activeGa4Ids.length > 0 ? activeGa4Ids : [""];
+    for (const tid of tidsToCheck) {
+      const fired = tid
+        ? okProdGa4.some((e) => e.tid === tid && e.event === "view_item")
+        : ga4EventNames.has("view_item");
+      if (!fired) {
+        findings.push({
+          code: "DATALAYER_VIEW_ITEM_DROPPED",
+          stage: "product_page",
+          pixelId: tid || undefined,
+          severity: "critical",
+          url: productUrl,
+          detail: `window.dataLayer pushed "view_item", GA4${tid ? ` (${tid})` : ""} is active on this site, but ZERO accepted GA4 view_item network request fired after full flush`,
+        });
+      }
+    }
   }
 
   const stageTransitions = [
@@ -848,12 +1136,12 @@ export function evaluateFunnelIntegrity({
       targetUrl: productUrl,
       actionLabel: "verified cart mutation",
       ga4Event: "add_to_cart",
-      ga4Names: ga4EventNames,
+      ga4EventsPool: okProdGa4,
       dlNames: atcDl,
       dlDropCode: "DATALAYER_ADD_TO_CART_DROPPED",
       ga4MissingCode: "GA4_ADD_TO_CART_NOT_FIRING",
       metaEvent: "AddToCart",
-      metaNames: metaEventNames,
+      metaEventsPool: okProdMeta,
       metaMissingCode: "META_ADD_TO_CART_NOT_FIRING",
       ga4MissingHint: "Verify whether server-side GTM handles this event or if the browser cart trigger dropped.",
       metaMissingHint: "External browser checks cannot see server-side CAPI — confirm whether CAPI covers AddToCart or if the browser trigger dropped.",
@@ -864,12 +1152,12 @@ export function evaluateFunnelIntegrity({
       targetUrl: checkoutUrl || productUrl,
       actionLabel: "checkout initiation",
       ga4Event: "begin_checkout",
-      ga4Names: new Set([...ga4EventNames, ...checkoutGa4Names]),
+      ga4EventsPool: [...okProdGa4, ...okCoGa4],
       dlNames: checkoutDl,
       dlDropCode: "DATALAYER_BEGIN_CHECKOUT_DROPPED",
       ga4MissingCode: "GA4_BEGIN_CHECKOUT_NOT_FIRING",
       metaEvent: "InitiateCheckout",
-      metaNames: new Set([...metaEventNames, ...checkoutMetaNames]),
+      metaEventsPool: [...okProdMeta, ...okCoMeta],
       metaMissingCode: "META_INITIATECHECKOUT_NOT_FIRING",
       ga4MissingHint: "On Shopify Checkout Extensibility or server-side GTM, begin_checkout may fire from a sandboxed web pixel or server endpoint — confirm in GA4 DebugView.",
       metaMissingHint: "External browser checks cannot observe server-side CAPI — confirm InitiateCheckout fires via Customer Events or CAPI in Meta Test Events.",
@@ -879,42 +1167,289 @@ export function evaluateFunnelIntegrity({
   for (const t of stageTransitions) {
     if (!t.confirmed) continue;
 
-    if (siteHasGA4 && !t.ga4Names.has(t.ga4Event)) {
-      if (t.dlNames.has(t.ga4Event)) {
-        findings.push({
-          code: t.dlDropCode,
-          stage: t.stage,
-          severity: "critical",
-          url: t.targetUrl,
-          detail: `window.dataLayer pushed "${t.ga4Event}" after ${t.actionLabel}, GA4 is active, but ZERO GA4 ${t.ga4Event} network request fired`,
-        });
-      } else {
-        findings.push({
-          code: t.ga4MissingCode,
-          stage: t.stage,
-          severity: "warning",
-          url: t.targetUrl,
-          detail: observedBotSignal
-            ? `Browser GA4 ${t.ga4Event} was not observed after ${t.actionLabel}, and anti-bot telemetry (bot_detected) fired during this session. Verify on a repeat run or server-side GTM before treating as a fault.`
-            : `Browser-side GA4 ${t.ga4Event} was not observed after ${t.actionLabel} (GA4 is active on site). ${t.ga4MissingHint}`,
-        });
+    if (siteHasGA4 || activeGa4Ids.length > 0) {
+      const tidsToCheck = activeGa4Ids.length > 0 ? activeGa4Ids : [""];
+      for (const tid of tidsToCheck) {
+        const firedForTid = tid
+          ? t.ga4EventsPool.some((e) => e.tid === tid && e.event === t.ga4Event)
+          : t.ga4EventsPool.some((e) => e.event === t.ga4Event);
+        if (!firedForTid) {
+          if (t.dlNames.has(t.ga4Event)) {
+            findings.push({
+              code: t.dlDropCode,
+              stage: t.stage,
+              pixelId: tid || undefined,
+              severity: "critical",
+              url: t.targetUrl,
+              detail: `window.dataLayer pushed "${t.ga4Event}" after ${t.actionLabel}, GA4${tid ? ` (${tid})` : ""} is active, but ZERO accepted GA4 ${t.ga4Event} request fired.${windowNote}`,
+            });
+          } else {
+            findings.push({
+              code: t.ga4MissingCode,
+              stage: t.stage,
+              pixelId: tid || undefined,
+              severity: "warning",
+              url: t.targetUrl,
+              detail: observedBotSignal
+                ? `Browser GA4${tid ? ` (${tid})` : ""} ${t.ga4Event} was not observed after ${t.actionLabel}, and anti-bot telemetry (bot_detected) fired during this session. Verify on a repeat run or server-side GTM before treating as a fault.${windowNote}`
+                : `Browser-side GA4${tid ? ` (${tid})` : ""} ${t.ga4Event} was not observed after ${t.actionLabel}. ${t.ga4MissingHint}${windowNote}`,
+            });
+          }
+        }
       }
     }
 
-    if (siteHasMeta && !t.metaNames.has(t.metaEvent)) {
-      findings.push({
-        code: t.metaMissingCode,
-        stage: t.stage,
-        severity: "warning",
-        url: t.targetUrl,
-        detail: observedBotSignal
-          ? `Browser Meta ${t.metaEvent} was not observed after ${t.actionLabel}, and anti-bot telemetry (bot_detected) fired during this session. External checks cannot observe server-side CAPI — verify via Meta Events Manager or repeat run.`
-          : `Browser-side Meta ${t.metaEvent} was not observed after ${t.actionLabel} (Meta Pixel is active on site). ${t.metaMissingHint}`,
-      });
+    if (siteHasMeta || activeMetaIds.length > 0) {
+      const pixelsToCheck = activeMetaIds.length > 0 ? activeMetaIds : [""];
+      for (const pixelId of pixelsToCheck) {
+        const firedForPixel = pixelId
+          ? t.metaEventsPool.some((e) => e.pixelId === pixelId && e.event === t.metaEvent)
+          : t.metaEventsPool.some((e) => e.event === t.metaEvent);
+        if (!firedForPixel) {
+          findings.push({
+            code: t.metaMissingCode,
+            stage: t.stage,
+            pixelId: pixelId || undefined,
+            severity: "warning",
+            url: t.targetUrl,
+            detail: observedBotSignal
+              ? `Browser Meta${pixelId ? ` (${pixelId})` : ""} ${t.metaEvent} was not observed after ${t.actionLabel}, and anti-bot telemetry (bot_detected) fired during this session. External checks cannot observe server-side CAPI — verify via Meta Events Manager or repeat run.${windowNote}`
+              : `Browser-side Meta${pixelId ? ` (${pixelId})` : ""} ${t.metaEvent} was not observed after ${t.actionLabel}. ${t.metaMissingHint}${windowNote}`,
+          });
+        }
+      }
     }
   }
 
   return findings;
+}
+
+/**
+ * Build a crisp, evidence-backed per-stage, per-action, per-destination Verification Matrix.
+ * Gives every agency/developer exact clarity: what action ran, which property received it,
+ * HTTP acceptance status, consent state, and why any stage wasn't tested.
+ */
+export function buildEventVerificationMatrix({
+  siteType = "ecommerce",
+  ga4Events = [],
+  metaEvents = [],
+  ga4Ids = [],
+  metaIds = [],
+  productFound = false,
+  secondaryPageVerified = false,
+  secondaryPageUrl = "",
+  atcConfirmed = false,
+  atcMethod = "Not confirmed",
+  checkoutConfirmed = false,
+  checkoutGate = "",
+  checkoutMethod = "Not triggered",
+  consentAccepted = "",
+  propertyConsentStates = [],
+}) {
+  const rows = [];
+  const consentByTid = new Map(
+    (propertyConsentStates || []).map((c) => [c.pixelId, c.status])
+  );
+
+  const summarizeEvents = (list) => {
+    const accepted = list.filter((e) => e.deliveryState !== "failed");
+    const failed = list.filter((e) => e.deliveryState === "failed");
+    if (accepted.length > 0) {
+      const first = accepted[0];
+      return {
+        status: "verified",
+        httpStatus: first.httpStatus ?? null,
+        deliveryState: first.deliveryState || "endpoint_accepted",
+        evidence: `${accepted.length}x accepted${first.httpStatus ? ` (HTTP ${first.httpStatus})` : ""}${first.value ? ` · value=${first.value}${first.currency ? ` ${first.currency}` : ""}` : ""}${first.eventId ? " · browser event_id present" : ""}`,
+      };
+    }
+    if (failed.length > 0) {
+      const first = failed[0];
+      return {
+        status: "failed",
+        httpStatus: first.httpStatus ?? null,
+        deliveryState: "failed",
+        evidence: `Collector failed (${first.httpStatus ? `HTTP ${first.httpStatus}` : first.failureReason || "network error"}) at ${first.endpointHost || ""}${first.endpointPath || ""}`,
+      };
+    }
+    return {
+      status: "missing",
+      httpStatus: null,
+      deliveryState: "not_observed",
+      evidence: "Not observed in browser network capture",
+    };
+  };
+
+  // Stage 1: Homepage / Landing Load
+  for (const tid of ga4Ids) {
+    const matches = ga4Events.filter((e) => e.tid === tid && e.event === "page_view");
+    const res = summarizeEvents(matches);
+    rows.push({
+      stage: "homepage",
+      action: "Page load",
+      destination: "GA4",
+      pixelId: tid,
+      expectedEvent: "page_view",
+      consentState: consentByTid.get(tid) || (consentAccepted ? "evaluated" : "no_cmp"),
+      ...res,
+    });
+  }
+  for (const pid of metaIds) {
+    const matches = metaEvents.filter((e) => e.pixelId === pid && e.event === "PageView");
+    const res = summarizeEvents(matches);
+    rows.push({
+      stage: "homepage",
+      action: "Page load",
+      destination: "Meta Pixel",
+      pixelId: pid,
+      expectedEvent: "PageView",
+      ...res,
+    });
+  }
+
+  if (siteType === "website") {
+    rows.push({
+      stage: "secondary_page",
+      action: secondaryPageVerified ? `Navigated to ${secondaryPageUrl || "secondary page"}` : "Secondary page navigation",
+      destination: "Site Navigation",
+      pixelId: "",
+      expectedEvent: "page_view / PageView",
+      status: secondaryPageVerified ? "verified" : "not_tested",
+      httpStatus: null,
+      deliveryState: secondaryPageVerified ? "endpoint_accepted" : "not_observed",
+      evidence: secondaryPageVerified
+        ? "Secondary internal page loaded and audited"
+        : "No reachable secondary internal page verified",
+    });
+    return rows;
+  }
+
+  // Stage 2: Product Page
+  if (!productFound) {
+    rows.push({
+      stage: "product_page",
+      action: "Open product page",
+      destination: "Funnel Step",
+      pixelId: "",
+      expectedEvent: "view_item / ViewContent",
+      status: "not_tested",
+      httpStatus: null,
+      deliveryState: "not_observed",
+      evidence: "No product page was reached automatically; pin an in-stock product URL to verify.",
+    });
+  } else {
+    for (const tid of ga4Ids) {
+      const matches = ga4Events.filter((e) => e.tid === tid && e.event === "view_item");
+      const res = summarizeEvents(matches);
+      rows.push({
+        stage: "product_page",
+        action: "Product page view",
+        destination: "GA4",
+        pixelId: tid,
+        expectedEvent: "view_item",
+        ...res,
+      });
+    }
+    for (const pid of metaIds) {
+      const matches = metaEvents.filter((e) => e.pixelId === pid && e.event === "ViewContent");
+      const res = summarizeEvents(matches);
+      rows.push({
+        stage: "product_page",
+        action: "Product page view",
+        destination: "Meta Pixel",
+        pixelId: pid,
+        expectedEvent: "ViewContent",
+        ...res,
+      });
+    }
+  }
+
+  // Stage 3: Add to Cart
+  if (!atcConfirmed) {
+    rows.push({
+      stage: "add_to_cart",
+      action: "Add to cart",
+      destination: "Cart API / UI",
+      pixelId: "",
+      expectedEvent: "add_to_cart / AddToCart",
+      status: "not_tested",
+      httpStatus: null,
+      deliveryState: "not_observed",
+      evidence: `Cart mutation not confirmed (${atcMethod || "Not confirmed"}).`,
+    });
+  } else {
+    for (const tid of ga4Ids) {
+      const matches = ga4Events.filter((e) => e.tid === tid && e.event === "add_to_cart");
+      const res = summarizeEvents(matches);
+      rows.push({
+        stage: "add_to_cart",
+        action: `Cart confirmed (${atcMethod})`,
+        destination: "GA4",
+        pixelId: tid,
+        expectedEvent: "add_to_cart",
+        ...res,
+      });
+    }
+    for (const pid of metaIds) {
+      const matches = metaEvents.filter((e) => e.pixelId === pid && e.event === "AddToCart");
+      const res = summarizeEvents(matches);
+      rows.push({
+        stage: "add_to_cart",
+        action: `Cart confirmed (${atcMethod})`,
+        destination: "Meta Pixel",
+        pixelId: pid,
+        expectedEvent: "AddToCart",
+        ...res,
+      });
+    }
+  }
+
+  // Stage 4: Checkout Initiation
+  if (!checkoutConfirmed) {
+    rows.push({
+      stage: "checkout",
+      action: "Initiate checkout",
+      destination: "Checkout Step",
+      pixelId: "",
+      expectedEvent: "begin_checkout / InitiateCheckout",
+      status: "not_tested",
+      httpStatus: null,
+      deliveryState: "not_observed",
+      evidence:
+        checkoutGate === "otp_login_required"
+          ? "Stopped at storefront login/OTP gate (browser checkout not reached)."
+          : !atcConfirmed
+            ? "Skipped because cart mutation was not confirmed."
+            : `Checkout wasn't reached (${checkoutMethod || "Not triggered"}).`,
+    });
+  } else {
+    for (const tid of ga4Ids) {
+      const matches = ga4Events.filter((e) => e.tid === tid && e.event === "begin_checkout");
+      const res = summarizeEvents(matches);
+      rows.push({
+        stage: "checkout",
+        action: `Checkout reached (${checkoutMethod})`,
+        destination: "GA4",
+        pixelId: tid,
+        expectedEvent: "begin_checkout",
+        ...res,
+      });
+    }
+    for (const pid of metaIds) {
+      const matches = metaEvents.filter((e) => e.pixelId === pid && e.event === "InitiateCheckout");
+      const res = summarizeEvents(matches);
+      rows.push({
+        stage: "checkout",
+        action: `Checkout reached (${checkoutMethod})`,
+        destination: "Meta Pixel",
+        pixelId: pid,
+        expectedEvent: "InitiateCheckout",
+        ...res,
+      });
+    }
+  }
+
+  return rows;
 }
 
 /**

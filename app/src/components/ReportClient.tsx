@@ -24,7 +24,12 @@ import {
   getBugPresentation,
   type BugRiskCategory,
 } from "@/lib/bug-playbook";
-import type { ScanRecord, TelemetryBug, UserProfile } from "@/lib/types";
+import {
+  CHROME_WEB_STORE_URL,
+  type ScanRecord,
+  type TelemetryBug,
+  type UserProfile,
+} from "@/lib/types";
 
 function getRiskPillClasses(category: BugRiskCategory): string {
   switch (category) {
@@ -87,6 +92,7 @@ export function ReportClient({
     initialBaselineScan
   );
   const [copied, setCopied] = useState(false);
+  const [copiedSlack, setCopiedSlack] = useState(false);
   const [copiedBugKey, setCopiedBugKey] = useState<string | null>(null);
   const [retesting, setRetesting] = useState(false);
   const [retestError, setRetestError] = useState<string | null>(null);
@@ -118,6 +124,43 @@ export function ReportClient({
     navigator.clipboard?.writeText(window.location.href).catch(() => {});
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
+  }
+
+  function handleCopySlackSummary() {
+    if (typeof window === "undefined") return;
+    const cov = evaluateScanCoverage(scan);
+    const crit = (scan.bugs || []).filter((b) => b.severity !== "warning");
+    const lines = [
+      `PixelWarden Release QA — ${scan.domain}`,
+      `Verdict: ${cov.headline}`,
+      ...(scan.summary?.targetUrl && scan.summary.isPreviewUrl
+        ? [`Preview Link Audited: ${scan.summary.targetUrl}`]
+        : []),
+      `GA4: ${scan.summary?.ga4Ids?.join(", ") || "None"} (${scan.summary?.ga4HitCount || 0} accepted) | Meta: ${scan.summary?.metaIds?.join(", ") || "None"} (${scan.summary?.metaHitCount || 0} accepted)`,
+      ...(cov.siteType === "ecommerce"
+        ? [
+            `Funnel: Product=${cov.productPageVerified ? "Yes" : "No"} | Cart=${cov.cartMutationVerified ? "Confirmed" : "Not confirmed"} | Checkout=${cov.checkoutInitiated ? "Reached" : "Not tested"}`,
+          ]
+        : [`Coverage: Landing=${cov.homepageLoaded ? "Yes" : "No"} | Secondary Page=${cov.secondaryPageVerified ? "Yes" : "No"}`]),
+      ...(crit.length > 0
+        ? [
+            "",
+            `Critical regressions (${crit.length}):`,
+            ...crit.map(
+              (b, idx) =>
+                `${idx + 1}. [${b.stage}] ${b.code}${b.pixelId ? ` (${b.pixelId})` : ""} — ${b.detail}`
+            ),
+          ]
+        : ["", "Critical regressions: 0"]),
+      ...(cov.missingSteps.length > 0
+        ? ["", `Coverage notes: ${cov.missingSteps.join("; ")}`]
+        : []),
+      "",
+      `Full report & evidence: ${window.location.href}`,
+    ];
+    navigator.clipboard?.writeText(lines.join("\n")).catch(() => {});
+    setCopiedSlack(true);
+    setTimeout(() => setCopiedSlack(false), 2200);
   }
 
   function handleCopyDevTicket(bug: TelemetryBug, key: string) {
@@ -535,11 +578,21 @@ export function ReportClient({
                               .join(", ")}
                           </div>
                         )}
+                        {retestComparison.unverifiedBugs &&
+                          retestComparison.unverifiedBugs.length > 0 && (
+                            <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-3.5 py-2 font-mono text-[11.5px] text-[#92400E]">
+                              Open (stage not re-exercised):{" "}
+                              {retestComparison.unverifiedBugs
+                                .map(
+                                  (b) =>
+                                    `${b.code}${b.pixelId ? ` (${b.pixelId})` : ""} [${formatStageLabel(b.stage)}]`
+                                )
+                                .join(", ")}
+                            </div>
+                          )}
                         {retestComparison.status === "inconclusive" && (
                           <p className="text-[13px] text-[#92400E]">
-                            Pin an in-stock product URL on this store and re-run
-                            to confirm full 4/4 funnel coverage before sending a
-                            client fix receipt.
+                            The retest did not reach the exact stage where the prior defect occurred (for example, checkout or cart was skipped). PixelWarden keeps that finding open until the same stage succeeds on retest.
                           </p>
                         )}
                       </div>
@@ -711,10 +764,10 @@ export function ReportClient({
                       : "None detected"}
                   </div>
                   <div className="mt-1 text-[12px] text-[#737373]">
-                    {scan.summary.metaHitCount} pixel hits captured
+                    {scan.summary.metaHitCount} pixel hits accepted
                     {typeof scan.summary.metaConversionEventCount === "number" &&
                     scan.summary.metaConversionEventCount > 0
-                      ? ` · ${scan.summary.metaEventIdCount || 0}/${scan.summary.metaConversionEventCount} with CAPI eid`
+                      ? ` · ${scan.summary.metaEventIdCount || 0}/${scan.summary.metaConversionEventCount} browser event_id present`
                       : ""}
                   </div>
                 </div>
@@ -752,6 +805,120 @@ export function ReportClient({
                   <div className="mt-1 text-[12px] text-[#737373]">
                     Post-consent telemetry evaluated
                   </div>
+                </div>
+              </div>
+            )}
+
+            {/* Shopify Draft Theme Preview Scope Notice */}
+            {scan.summary?.isPreviewUrl && (
+              <div className="mt-4 rounded-[22px] border border-[#FDE68A] bg-[#FFFBEB] px-5 py-3.5 text-[13px] text-[#92400E]">
+                <span className="font-semibold">Draft Theme Preview Audited:</span>{" "}
+                <span className="font-mono text-[12px] break-all">
+                  {scan.summary.targetUrl}
+                </span>
+                .{" "}
+                {scan.summary.previewCoverageNote ||
+                  "Shopify visitor preview links expire after 2 days and checkout testing requires an authenticated merchant preview."}
+              </div>
+            )}
+
+            {/* Per-Stage, Per-Action & Per-Destination Verification Matrix */}
+            {scan.summary?.eventMatrix && scan.summary.eventMatrix.length > 0 && (
+              <div className="mt-8 overflow-hidden rounded-[26px] border border-[#E4E4E7] bg-white">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E4E4E7] bg-[#F7F7F5] px-6 py-4">
+                  <div>
+                    <div className="font-mono text-[10px] uppercase tracking-[0.1em] text-[#737373]">
+                      Granular Event Verification Matrix
+                    </div>
+                    <h2 className="mt-0.5 text-[16px] font-semibold text-[#0A0A0A]">
+                      Expected events by stage, action &amp; destination
+                    </h2>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCopySlackSummary}
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-[12px] font-medium transition-colors print:hidden ${
+                      copiedSlack
+                        ? "border-[#A7F3D0] bg-[#ECFDF5] text-[#065F46]"
+                        : "border-[#D4D4D8] bg-white text-[#0A0A0A] hover:border-[#0A0A0A]"
+                    }`}
+                  >
+                    {copiedSlack ? (
+                      <>
+                        <Check className="h-3.5 w-3.5" />
+                        Slack summary copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        Copy Slack release summary
+                      </>
+                    )}
+                  </button>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[680px] text-left text-[12.5px]">
+                    <thead>
+                      <tr className="border-b border-[#E4E4E7] font-mono text-[10px] uppercase tracking-[0.08em] text-[#737373]">
+                        <th className="px-6 py-3 font-medium">Stage &amp; Action</th>
+                        <th className="px-4 py-3 font-medium">Destination</th>
+                        <th className="px-4 py-3 font-medium">Expected Event</th>
+                        <th className="px-4 py-3 font-medium">Status</th>
+                        <th className="px-6 py-3 font-medium">Evidence</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#F0F0EE]">
+                      {scan.summary.eventMatrix.map((row, rIdx) => {
+                        const pillCls =
+                          row.status === "verified"
+                            ? "border-[#A7F3D0] bg-[#ECFDF5] text-[#065F46]"
+                            : row.status === "failed"
+                              ? "border-[#FECACA] bg-[#FEF2F2] text-[#991B1B]"
+                              : row.status === "missing"
+                                ? "border-[#FDE68A] bg-[#FFFBEB] text-[#92400E]"
+                                : "border-[#E4E4E7] bg-[#F4F4F5] text-[#52525B]";
+                        const label =
+                          row.status === "verified"
+                            ? "VERIFIED"
+                            : row.status === "failed"
+                              ? `FAILED${row.httpStatus ? ` (${row.httpStatus})` : ""}`
+                              : row.status === "missing"
+                                ? "NOT OBSERVED"
+                                : "NOT TESTED";
+                        return (
+                          <tr key={`${row.stage}-${row.pixelId}-${row.expectedEvent}-${rIdx}`}>
+                            <td className="px-6 py-3">
+                              <div className="font-medium text-[#0A0A0A]">
+                                {formatStageLabel(row.stage)}
+                              </div>
+                              <div className="truncate font-mono text-[11px] text-[#737373]">
+                                {row.action}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3 font-mono text-[12px] text-[#0A0A0A]">
+                              <div>{row.destination}</div>
+                              {row.pixelId && (
+                                <div className="text-[11px] text-[#737373]">{row.pixelId}</div>
+                              )}
+                            </td>
+                            <td className="px-4 py-3 font-mono text-[12px] text-[#0A0A0A]">
+                              {row.expectedEvent}
+                            </td>
+                            <td className="px-4 py-3">
+                              <span
+                                className={`inline-flex rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${pillCls}`}
+                              >
+                                {label}
+                              </span>
+                            </td>
+                            <td className="px-6 py-3 font-mono text-[11.5px] text-[#52525B]">
+                              {row.evidence}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
               </div>
             )}
@@ -1143,32 +1310,83 @@ export function ReportClient({
               </div>
             )}
 
-            {/* Conversion Bar */}
+            {/* Contextual Release QA Next Action Bar (Tailored to Verdict) */}
             <div className="mt-14 flex flex-col items-start justify-between gap-6 rounded-[28px] bg-[#0A0A0A] p-8 text-white sm:flex-row sm:items-center print:hidden">
-              <div>
+              <div className="max-w-[640px]">
                 <p className="text-[12.5px] font-medium text-[#10B981]">
-                  Find it · Explain it · Prove the fix
+                  {coverage.verdict === "fail"
+                    ? "Action required · Hand to developer & prove the fix"
+                    : coverage.verdict === "pass"
+                      ? "Release QA ready · Save repeatable check"
+                      : "Finish coverage in your own browser session"}
                 </p>
                 <h3 className="mt-2 font-display text-[24px] font-medium leading-snug tracking-[-0.02em] text-white">
-                  Monitor {scan.domain} automatically before the next deploy breaks tracking.
+                  {coverage.verdict === "fail"
+                    ? `Send these traces for ${scan.domain} to your developer, then click Retest.`
+                    : coverage.verdict === "pass"
+                      ? `Save this check for ${scan.domain} so you can rerun it on every theme or app release.`
+                      : `Complete Cart & Checkout verification for ${scan.domain} with the free Chrome Extension.`}
                 </h3>
                 <p className="mt-2 text-[14px] text-[#A3A3A3]">
-                  Starter is $49/mo (3 stores · 24h), Agency is $99/mo founding
-                  rate (15 stores · 12h + Client Fix Receipts &amp; Weekly
-                  Summaries), and Scale is $299/mo (50 stores · 6h).
+                  {coverage.verdict === "fail"
+                    ? "Copy the Slack release summary or individual developer tickets above. After deploying the fix, rerun the audit to generate a stage-verified Before/After fix receipt."
+                    : coverage.verdict === "pass"
+                      ? "Lock your expected GA4 & Meta IDs plus an in-stock product URL so every future theme publish or scheduled sweep catches drift immediately."
+                      : "When cloud crawlers hit custom drawers, login gates, or bot challenges, the PixelWarden Chrome Extension Side Panel verifies your real clicks directly in Chrome with zero data leaving your browser."}
                 </p>
               </div>
-              <Link
-                href={
-                  user
-                    ? "/dashboard?tab=billing"
-                    : `/signup?scan=${encodeURIComponent(scan.id)}&domain=${encodeURIComponent(scan.domain)}`
-                }
-                className="inline-flex h-11 shrink-0 items-center gap-2 rounded-full border border-white bg-white px-6 text-[13px] font-semibold text-[#0A0A0A] transition-colors hover:bg-[#E5E5E5]"
-              >
-                <span>Start automated monitoring</span>
-                <ArrowRight className="h-4 w-4" strokeWidth={1.75} />
-              </Link>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={handleCopySlackSummary}
+                  className="inline-flex h-11 shrink-0 cursor-pointer items-center gap-2 rounded-full border border-[#333333] bg-[#141414] px-5 text-[13px] font-medium text-white transition-colors hover:border-white"
+                >
+                  {copiedSlack ? (
+                    <>
+                      <Check className="h-4 w-4 text-[#10B981]" />
+                      <span>Slack summary copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-4 w-4" />
+                      <span>Copy Slack summary</span>
+                    </>
+                  )}
+                </button>
+                {coverage.verdict === "partial" || coverage.verdict === "unverified" ? (
+                  <a
+                    href={CHROME_WEB_STORE_URL}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex h-11 shrink-0 items-center gap-2 rounded-full border border-white bg-white px-6 text-[13px] font-semibold text-[#0A0A0A] transition-colors hover:bg-[#E5E5E5]"
+                  >
+                    <span>Guided Chrome check</span>
+                    <ArrowRight className="h-4 w-4" strokeWidth={1.75} />
+                  </a>
+                ) : coverage.verdict === "fail" ? (
+                  <button
+                    type="button"
+                    onClick={handleRetest}
+                    disabled={retesting}
+                    className="inline-flex h-11 shrink-0 cursor-pointer items-center gap-2 rounded-full border border-white bg-white px-6 text-[13px] font-semibold text-[#0A0A0A] transition-colors hover:bg-[#E5E5E5] disabled:opacity-60"
+                  >
+                    <RefreshCw className={`h-4 w-4 ${retesting ? "animate-spin" : ""}`} />
+                    <span>{retesting ? "Launching retest..." : "Retest & Verify Fix"}</span>
+                  </button>
+                ) : (
+                  <Link
+                    href={
+                      user
+                        ? `/dashboard?addDomain=${encodeURIComponent(scan.domain)}`
+                        : `/signup?scan=${encodeURIComponent(scan.id)}&domain=${encodeURIComponent(scan.domain)}`
+                    }
+                    className="inline-flex h-11 shrink-0 items-center gap-2 rounded-full border border-white bg-white px-6 text-[13px] font-semibold text-[#0A0A0A] transition-colors hover:bg-[#E5E5E5]"
+                  >
+                    <span>Save for next release</span>
+                    <ArrowRight className="h-4 w-4" strokeWidth={1.75} />
+                  </Link>
+                )}
+              </div>
             </div>
           </>
         )}
