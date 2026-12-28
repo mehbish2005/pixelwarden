@@ -59,6 +59,26 @@ export async function POST(req: Request) {
   const existing = await getScanRecord(scanId);
   const domain = String(payload.domain || existing?.domain || "");
   const storeId = payload.storeId ? String(payload.storeId) : existing?.store_id || null;
+
+  // Phase 2 Async Proof PNG attachment (off the user's verdict critical path)
+  if (payload.proofOnly === true) {
+    let attachedUrl = payload.proofPngUrl ? String(payload.proofPngUrl) : null;
+    if (
+      !attachedUrl &&
+      typeof payload.proofPngBase64 === "string" &&
+      payload.proofPngBase64.length > 0
+    ) {
+      attachedUrl = await persistProofPngFromBase64(scanId, payload.proofPngBase64);
+    }
+    if (attachedUrl && existing) {
+      await updateScanRecord(scanId, {
+        status: existing.status,
+        proofPngUrl: attachedUrl,
+      });
+    }
+    return NextResponse.json({ ok: true, proofOnly: true, proofPngUrl: attachedUrl });
+  }
+
   const incomingStatus = String(payload.status || "completed") as
     | "completed"
     | "failed";

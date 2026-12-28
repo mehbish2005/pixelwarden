@@ -575,21 +575,32 @@ test("Custom first-party GA4 collector paths, HTTP 502 collector errors, and per
   assert.ok(funnel.some((f) => f.code === "GA4_ADD_TO_CART_NOT_FIRING" && f.pixelId === "G-PROPA11111"));
   assert.ok(!funnel.some((f) => f.pixelId === "G-PROPB99999"));
 
-  // 4. Event verification matrix accurately distinguishes verified vs failed vs missing vs not_tested
+  // 4. Event verification matrix accurately distinguishes collector-responded (verified) vs attempted (no HTTP response) vs failed vs missing vs not_tested
+  propBAtc[0].httpStatus = 204;
+  propBAtc[0].deliveryState = "endpoint_accepted";
+  const attemptedNoResp = parseGA4Request(
+    "https://www.google-analytics.com/g/collect?v=2&tid=G-UNRESP1111&en=add_to_cart&epn.value=49&cu=USD"
+  );
+  // Leave attemptedNoResp[0] with default deliveryState="attempted" and httpStatus=null!
   const matrix = buildEventVerificationMatrix({
     siteType: "ecommerce",
-    ga4Events: [...failed502, ...propBAtc],
+    ga4Events: [...failed502, ...propBAtc, ...attemptedNoResp],
     metaEvents: [],
-    ga4Ids: ["G-FAIL502000", "G-PROPB99999"],
+    ga4Ids: ["G-FAIL502000", "G-PROPB99999", "G-UNRESP1111"],
     metaIds: [],
     productFound: true,
     atcConfirmed: true,
     atcMethod: "network:/cart/add.js",
     checkoutConfirmed: false,
+    checkoutBeaconObserved: true,
   });
   assert.ok(matrix.some((r) => r.stage === "add_to_cart" && r.pixelId === "G-FAIL502000" && r.status === "failed" && r.httpStatus === 502));
-  assert.ok(matrix.some((r) => r.stage === "add_to_cart" && r.pixelId === "G-PROPB99999" && r.status === "verified"));
-  assert.ok(matrix.some((r) => r.stage === "checkout" && r.status === "not_tested"));
+  assert.ok(matrix.some((r) => r.stage === "add_to_cart" && r.pixelId === "G-PROPB99999" && r.status === "verified" && r.httpStatus === 204));
+  assert.ok(
+    matrix.some((r) => r.stage === "add_to_cart" && r.pixelId === "G-UNRESP1111" && r.status === "attempted" && /no HTTP response/i.test(r.evidence)),
+    "Unresponded request MUST stay 'attempted' and NEVER be labelled 'accepted'/'verified'"
+  );
+  assert.ok(matrix.some((r) => r.stage === "checkout" && r.status === "not_tested" && /without navigating to checkout/i.test(r.evidence)));
 });
 
 test("validateCartApiResponse confirms Shopify /cart/add.js 200 and rejects GraphQL userErrors out-of-stock", () => {

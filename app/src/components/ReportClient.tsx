@@ -100,24 +100,53 @@ export function ReportClient({
   const isRunning = scan.status === "queued" || scan.status === "running";
 
   useEffect(() => {
-    if (!isRunning) return;
-    const interval = setInterval(async () => {
-      try {
-        const res = await fetch(`/api/scans/${scan.id}`, { cache: "no-store" });
-        if (!res.ok) return;
-        const data = await res.json();
-        if (data.scan) {
-          setScan(data.scan);
+    // Poll compact status every 1.2s while running, then fetch full report ONCE when finished
+    if (isRunning) {
+      const interval = setInterval(async () => {
+        try {
+          const compactRes = await fetch(`/api/scans/${scan.id}?compact=1`, {
+            cache: "no-store",
+          });
+          if (!compactRes.ok) return;
+          const compact = await compactRes.json();
+          if (compact.status === "completed" || compact.status === "failed") {
+            const fullRes = await fetch(`/api/scans/${scan.id}`, { cache: "no-store" });
+            if (!fullRes.ok) return;
+            const data = await fullRes.json();
+            if (data.scan) setScan(data.scan);
+            if (data.baselineScan) setBaselineScan(data.baselineScan);
+          }
+        } catch {
+          // Retry on next tick
         }
-        if (data.baselineScan) {
-          setBaselineScan(data.baselineScan);
+      }, 1200);
+      return () => clearInterval(interval);
+    }
+
+    // Phase 2 async Proof PNG pickup (lightweight compact poll for up to 14s after verdict is live)
+    if (scan.status === "completed" && !scan.proof_png_url) {
+      let checks = 0;
+      const pngTimer = setInterval(async () => {
+        checks += 1;
+        if (checks > 7) {
+          clearInterval(pngTimer);
+          return;
         }
-      } catch {
-        // Retry on next tick
-      }
-    }, 2500);
-    return () => clearInterval(interval);
-  }, [isRunning, scan.id]);
+        try {
+          const compactRes = await fetch(`/api/scans/${scan.id}?compact=1`, {
+            cache: "no-store",
+          });
+          if (!compactRes.ok) return;
+          const compact = await compactRes.json();
+          if (compact.hasProof && compact.proofPngUrl) {
+            setScan((prev) => ({ ...prev, proof_png_url: String(compact.proofPngUrl) }));
+            clearInterval(pngTimer);
+          }
+        } catch {}
+      }, 2000);
+      return () => clearInterval(pngTimer);
+    }
+  }, [isRunning, scan.id, scan.status, scan.proof_png_url]);
 
   function handleCopyLink() {
     if (typeof window === "undefined") return;
@@ -872,19 +901,23 @@ export function ReportClient({
                         const pillCls =
                           row.status === "verified"
                             ? "border-[#A7F3D0] bg-[#ECFDF5] text-[#065F46]"
-                            : row.status === "failed"
-                              ? "border-[#FECACA] bg-[#FEF2F2] text-[#991B1B]"
-                              : row.status === "missing"
-                                ? "border-[#FDE68A] bg-[#FFFBEB] text-[#92400E]"
-                                : "border-[#E4E4E7] bg-[#F4F4F5] text-[#52525B]";
+                            : row.status === "attempted"
+                              ? "border-[#CBD5E1] bg-[#F8FAFC] text-[#334155]"
+                              : row.status === "failed"
+                                ? "border-[#FECACA] bg-[#FEF2F2] text-[#991B1B]"
+                                : row.status === "missing"
+                                  ? "border-[#FDE68A] bg-[#FFFBEB] text-[#92400E]"
+                                  : "border-[#E4E4E7] bg-[#F4F4F5] text-[#52525B]";
                         const label =
                           row.status === "verified"
-                            ? "VERIFIED"
-                            : row.status === "failed"
-                              ? `FAILED${row.httpStatus ? ` (${row.httpStatus})` : ""}`
-                              : row.status === "missing"
-                                ? "NOT OBSERVED"
-                                : "NOT TESTED";
+                            ? `COLLECTOR ${row.httpStatus || "2XX"}`
+                            : row.status === "attempted"
+                              ? "ATTEMPTED"
+                              : row.status === "failed"
+                                ? `FAILED${row.httpStatus ? ` (${row.httpStatus})` : ""}`
+                                : row.status === "missing"
+                                  ? "NOT OBSERVED"
+                                  : "NOT TESTED";
                         return (
                           <tr key={`${row.stage}-${row.pixelId}-${row.expectedEvent}-${rIdx}`}>
                             <td className="px-6 py-3">

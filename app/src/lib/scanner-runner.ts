@@ -33,7 +33,41 @@ export async function dispatchLiveScan(params: {
   storeId?: string | null;
   pinnedProductUrl?: string | null;
   alertEmail?: string | null;
-}): Promise<{ mode: "github-actions" | "local-chromium" | "unavailable"; error?: string }> {
+}): Promise<{ mode: "warm-worker" | "github-actions" | "local-chromium" | "unavailable"; error?: string }> {
+  // 0. Optional Warm Browser Worker fast-path (0s queue, 0s install, persistent Chromium!)
+  const warmWorkerUrl = process.env.SCANNER_WORKER_URL?.trim().replace(/\/+$/, "");
+  const webhookSecret = process.env.SCANNER_WEBHOOK_SECRET?.trim();
+  if (warmWorkerUrl && webhookSecret) {
+    await updateScanRecord(params.scanId, { status: "running", storeId: params.storeId });
+    try {
+      const payload = JSON.stringify({
+        scanId: params.scanId,
+        domain: params.domain,
+        targetUrl: params.targetUrl || "",
+        storeId: params.storeId || "",
+        pinnedProductUrl: params.pinnedProductUrl || "",
+        alertEmail: params.alertEmail || "",
+      });
+      const sig = (await import("node:crypto"))
+        .createHmac("sha256", webhookSecret)
+        .update(payload)
+        .digest("hex");
+      const wRes = await fetch(`${warmWorkerUrl}/scan`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-pixelwarden-signature": sig,
+        },
+        body: payload,
+      });
+      if (wRes.ok) {
+        return { mode: "warm-worker" };
+      }
+    } catch {
+      // Gracefully fall back to GitHub Actions if warm worker is unreachable
+    }
+  }
+
   const ghToken = process.env.GITHUB_ACTIONS_TOKEN;
   const ghRepo = process.env.GITHUB_REPO;
 
@@ -251,9 +285,11 @@ export async function dispatchLiveScan(params: {
         atcConfirmed: Boolean(rec.atcConfirmed),
         atcMethod: rec.atcMethod || "Not confirmed",
         checkoutConfirmed: Boolean(rec.checkoutConfirmed),
+        checkoutBeaconObserved: Boolean(rec.checkoutBeaconObserved),
         checkoutGate: rec.checkoutGate || "",
         checkoutMethod: rec.checkoutMethod || "Not triggered",
         checkoutUrl: rec.checkoutUrl || "",
+        timingMs: rec.timingMs || null,
         metaEventIdCount: Number(rec.metaEventIdCount || 0),
         metaConversionEventCount: Number(rec.metaConversionEventCount || 0),
         consentAccepted: rec.consentAccepted || "No blocking CMP banner",

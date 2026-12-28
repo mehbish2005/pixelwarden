@@ -26,8 +26,37 @@ const args = process.argv.slice(2);
 const targetArg = args.find((a) => !a.startsWith("--"));
 const concArg = args.find((a) => a.startsWith("--concurrency="));
 const outArg = args.find((a) => a.startsWith("--out="));
+const SKIP_PROOF_CLI = args.includes("--skip-proof");
 const CONCURRENCY = Math.max(1, Math.min(6, parseInt(concArg?.split("=")[1] || "1", 10) || 1));
 const OUT_PREFIX = outArg ? outArg.split("=")[1] : "scan_results";
+
+/**
+ * Event-driven settle waiter: replaces blind fixed sleeps with immediate evidence wakeup
+ * while guaranteeing a minimum quiet window so fast bursts and duplicates aren't truncated.
+ */
+async function waitUntilSettled(
+  page,
+  {
+    isReady = () => false,
+    minMs = 600,
+    maxMs = 3000,
+    quietMs = 600,
+    getLastEventAt = () => 0,
+    pollMs = 120,
+  }
+) {
+  const start = Date.now();
+  while (Date.now() - start < maxMs) {
+    const elapsed = Date.now() - start;
+    const lastEv = getLastEventAt();
+    const quiet = lastEv > 0 ? Date.now() - lastEv : elapsed;
+    if (elapsed >= minMs && isReady() && quiet >= quietMs) {
+      return { settledEarly: true, elapsedMs: elapsed };
+    }
+    await page.waitForTimeout(pollMs);
+  }
+  return { settledEarly: false, elapsedMs: Date.now() - start };
+}
 
 const TARGETS_CSV = targetArg
   ? path.resolve(process.cwd(), targetArg)
@@ -282,9 +311,8 @@ async function tryAcceptConsent(page) {
   for (const sel of selectors) {
     try {
       const btn = page.locator(sel).first();
-      if (await btn.isVisible({ timeout: 550 })) {
+      if (await btn.isVisible({ timeout: 220 })) {
         await btn.click({ timeout: 2000 });
-        await page.waitForTimeout(2500);
         return sel;
       }
     } catch {
@@ -705,15 +733,17 @@ async function tryAddToCart(page, onCartApiHitRef) {
   const beforeCartCount = await readShopifyCartItemCount(page);
 
   let clickedSelector = null;
+  let clickStartedAt = 0;
   for (const sel of atcSelectors) {
     try {
       const btn = page.locator(sel).first();
-      if (await btn.isVisible({ timeout: 750 })) {
+      if (await btn.isVisible({ timeout: 300 })) {
         const text = ((await btn.textContent()) || "").trim();
         if (/sold out|out of stock|notify me|unavailable|select|ausverkauft|nicht verfügbar/i.test(text)) {
           continue;
         }
         await btn.scrollIntoViewIfNeeded().catch(() => {});
+        clickStartedAt = Date.now();
         await btn.click({ timeout: 4000 });
         clickedSelector = sel;
         break;
@@ -728,10 +758,11 @@ async function tryAddToCart(page, onCartApiHitRef) {
     for (const exactLabel of ["ADD", "Add", "+ ADD", "+ Add"]) {
       try {
         const el = page.locator(`button:text-is("${exactLabel}"), [role="button"]:text-is("${exactLabel}"), div:text-is("${exactLabel}")`).first();
-        if (await el.isVisible({ timeout: 500 })) {
+        if (await el.isVisible({ timeout: 250 })) {
           const box = await el.boundingBox().catch(() => null);
           if (box && box.width >= 36 && box.height >= 20) {
             await el.scrollIntoViewIfNeeded().catch(() => {});
+            clickStartedAt = Date.now();
             await el.click({ timeout: 4000 });
             clickedSelector = `exact:${exactLabel}`;
             break;
@@ -744,21 +775,30 @@ async function tryAddToCart(page, onCartApiHitRef) {
   }
 
   if (!clickedSelector) {
-    return { attempted: false, confirmed: false, method: "No Add-to-Cart button found" };
+    return { attempted: false, confirmed: false, clickStartedAt: 0, method: "No Add-to-Cart button found" };
   }
 
-  // Wait up to 3.5s for cart API mutation & UI update, then settle any pending response body checks
-  await page.waitForTimeout(3500);
+  // Event-driven wakeup: wake immediately once cart API response confirms/rejects OR URL redirects to /cart (no blind 3.5s sleep!)
+  const waitStart = Date.now();
+  while (Date.now() - waitStart < 3200) {
+    if (Array.isArray(onCartApiHitRef.pendingChecks) && onCartApiHitRef.pendingChecks.length > 0) {
+      await Promise.allSettled(onCartApiHitRef.pendingChecks.splice(0));
+    }
+    if (onCartApiHitRef.hit || onCartApiHitRef.rejectedReason) break;
+    if (/\/cart(\b|\/|\?)|\/warenkorb(\b|\/|\?)/i.test(page.url())) break;
+    await page.waitForTimeout(100);
+  }
   if (Array.isArray(onCartApiHitRef.pendingChecks) && onCartApiHitRef.pendingChecks.length > 0) {
-    await Promise.allSettled(onCartApiHitRef.pendingChecks);
+    await Promise.allSettled(onCartApiHitRef.pendingChecks.splice(0));
   }
 
-  // Authoritative before/after Shopify /cart.js delta verification when response alone is absent or ambiguous
-  const afterCartCount = await readShopifyCartItemCount(page);
-  const cartDeltaConfirmed =
-    beforeCartCount !== null &&
-    afterCartCount !== null &&
-    afterCartCount > beforeCartCount;
+  // Authoritative before/after Shopify /cart.js delta verification ONLY when response alone didn't confirm or reject
+  let cartDeltaConfirmed = false;
+  let afterCartCount = null;
+  if (!onCartApiHitRef.hit && !onCartApiHitRef.rejectedReason && beforeCartCount !== null) {
+    afterCartCount = await readShopifyCartItemCount(page);
+    cartDeltaConfirmed = afterCartCount !== null && afterCartCount > beforeCartCount;
+  }
 
   // Confirm cart mutation via validated network response OR cart.js item_count delta OR cart redirect OR drawer checkout (unless explicitly rejected by GraphQL/API error!)
   const urlNow = page.url();
@@ -769,7 +809,7 @@ async function tryAddToCart(page, onCartApiHitRef) {
       const drawerCheckout = page.locator(
         'cart-drawer button[name="checkout"], [id*="CartDrawer" i] button[name="checkout"], [class*="cart-drawer" i] button[name="checkout"], [class*="cart-drawer" i] a[href*="/checkout"], [id*="cart-drawer" i] a[href*="/checkout"]'
       ).first();
-      drawerOpened = await drawerCheckout.isVisible({ timeout: 450 }).catch(() => false);
+      drawerOpened = await drawerCheckout.isVisible({ timeout: 300 }).catch(() => false);
     } catch {}
   }
 
@@ -782,6 +822,7 @@ async function tryAddToCart(page, onCartApiHitRef) {
   return {
     attempted: true,
     confirmed,
+    clickStartedAt,
     rejectedReason: onCartApiHitRef.rejectedReason || "",
     method: onCartApiHitRef.hit
       ? `network:${onCartApiHitRef.url}`
@@ -939,24 +980,57 @@ async function tryCheckoutInitiation(page) {
     };
   }
 
-  await page.waitForTimeout(3500);
+  // Event-driven checkout navigation check: wake immediately once checkout URL loads or checkout component renders (max 3.2s)
+  const preCheckoutUrl = page.url();
+  const coWaitStart = Date.now();
+  let reachedCheckoutUrl = false;
+  let reachedCheckoutComponent = false;
+  while (Date.now() - coWaitStart < 3200) {
+    const cur = page.url();
+    if (/\/checkouts?(\b|\/|\?)|\/order-summary(\b|\/|\?)|\/kasse(\b|\/|\?)/i.test(cur)) {
+      reachedCheckoutUrl = true;
+      break;
+    }
+    if (cur !== preCheckoutUrl && /\/(?:login|signin|sign-in|account\/login|auth)\b/i.test(cur)) {
+      break;
+    }
+    await page.waitForTimeout(120);
+  }
+  if (reachedCheckoutUrl) {
+    // Allow checkout page beacons to dispatch briefly (settled in caller's checkout observation window)
+    await page.waitForLoadState("domcontentloaded", { timeout: 3000 }).catch(() => {});
+  } else {
+    // Check if an unmistakable embedded checkout shell opened (never confuse a product page for checkout!)
+    try {
+      reachedCheckoutComponent = await page.evaluate(() => {
+        const hasProductForm = Boolean(document.querySelector('form[action*="/cart/add"], button[name="add"]'));
+        if (hasProductForm) return false;
+        return Boolean(
+          document.querySelector('#checkout-main, [data-testid*="checkout-form" i], input[autocomplete="shipping street-address"], input[name*="checkout[email]"]')
+        );
+      });
+    } catch {}
+  }
+
   const currentUrl = page.url();
-  const reachedCheckoutUrl = /\/checkouts?(\b|\/|\?)|\/order-summary(\b|\/|\?)/i.test(currentUrl);
-  const gate = reachedCheckoutUrl ? "" : await detectOtpOrLoginGate();
+  const confirmed = Boolean(reachedCheckoutUrl || reachedCheckoutComponent);
+  const gate = confirmed ? "" : await detectOtpOrLoginGate();
   return {
     attempted: true,
-    confirmed: reachedCheckoutUrl,
+    confirmed,
     gate,
-    url: reachedCheckoutUrl ? currentUrl : "",
+    url: confirmed ? currentUrl : "",
     method: reachedCheckoutUrl
       ? "route:/checkout"
-      : gate
-        ? "OTP / Login gate reached"
-        : "clicked_button",
+      : reachedCheckoutComponent
+        ? "dom:checkout_component"
+        : gate
+          ? "OTP / Login gate reached"
+          : "Not reached (stayed on prior page)",
   };
 }
 
-async function renderProofCard(browser, result, outPath) {
+export async function renderProofCard(browser, result, outPath) {
   const page = await browser.newPage({ viewport: { width: 1100, height: 740 } });
   const esc = (s) =>
     String(s ?? "")
@@ -1155,7 +1229,14 @@ export async function scanDomain(browser, target, opts = {}) {
   const page = await context.newPage();
   const dnsSafeCache = new Map();
   await context.route("**/*", async (route) => {
-    const reqUrl = route.request().url();
+    const req = route.request();
+    const rType = req.resourceType();
+    // Skip heavy non-tracking font/video streams to speed up storefront render without ever touching pixels or DOM layout
+    if (rType === "font" || rType === "media") {
+      await route.abort().catch(() => {});
+      return;
+    }
+    const reqUrl = req.url();
     if (allowLocalhost) {
       try {
         const u = new URL(reqUrl);
@@ -1173,6 +1254,19 @@ export async function scanDomain(browser, target, opts = {}) {
     await route.continue().catch(() => {});
   });
 
+  const scanStartedAt = Date.now();
+  let firstEvidenceMs = null;
+  const timingMs = {
+    firstEvidenceMs: null,
+    homepageMs: 0,
+    consentMs: 0,
+    productMs: 0,
+    cartMs: 0,
+    checkoutMs: 0,
+    pngMs: 0,
+    totalBrowserMs: 0,
+  };
+
   let stageGA4 = [];
   let stageMeta = [];
   let stageTikTok = [];
@@ -1184,6 +1278,10 @@ export async function scanDomain(browser, target, opts = {}) {
   let stageGtmErrors = [];
   let stageCollectorErrors = [];
   let currentStageName = "homepage";
+  let currentActionId = "nav_home_1";
+  let atcActionId = "";
+  let checkoutActionId = "";
+  let checkoutBeaconObserved = false;
   let lastAnalyticsEventAt = 0;
   const reqToEvents = new WeakMap();
   const cartApiHitRef = { hit: false, url: "", rejectedReason: "", pendingChecks: [] };
@@ -1236,7 +1334,16 @@ export async function scanDomain(browser, target, opts = {}) {
     }
 
     if (parsedForReq.length > 0) {
-      lastAnalyticsEventAt = Date.now();
+      const now = Date.now();
+      if (firstEvidenceMs === null) {
+        firstEvidenceMs = now - scanStartedAt;
+        timingMs.firstEvidenceMs = firstEvidenceMs;
+      }
+      for (const ev of parsedForReq) {
+        ev.stage = currentStageName;
+        ev.actionId = currentActionId;
+      }
+      lastAnalyticsEventAt = now;
       reqToEvents.set(req, parsedForReq);
     }
   });
@@ -1402,8 +1509,9 @@ export async function scanDomain(browser, target, opts = {}) {
     allKlaviyo.push(...stageKlaviyo);
     allLinkedIn.push(...stageLinkedIn);
   };
-  const resetStageBuffers = (nextStage = "homepage") => {
+  const resetStageBuffers = (nextStage = "homepage", nextActionId = "") => {
     currentStageName = nextStage;
+    currentActionId = nextActionId || `${nextStage}_${Date.now()}`;
     stageGA4 = [];
     stageMeta = [];
     stageTikTok = [];
@@ -1418,9 +1526,18 @@ export async function scanDomain(browser, target, opts = {}) {
 
   try {
     // === STAGE 1: HOMEPAGE / EXACT TARGET LANDING ===
+    const tHome0 = Date.now();
     currentStageName = "homepage";
+    currentActionId = "nav_home_1";
     const homeRes = await page.goto(homeUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
-    await page.waitForTimeout(3500);
+    await waitUntilSettled(page, {
+      isReady: () => stageGA4.length > 0 || stageMeta.length > 0 || stageGoogleAds.length > 0,
+      minMs: 900,
+      maxMs: 2600,
+      quietMs: 650,
+      getLastEventAt: () => lastAnalyticsEventAt,
+    });
+    timingMs.homepageMs = Date.now() - tHome0;
 
     const botCheck = await detectBotChallenge(page, homeRes ? homeRes.status() : 200);
     if (botCheck.blocked) {
@@ -1437,10 +1554,17 @@ export async function scanDomain(browser, target, opts = {}) {
 
     // Handle cookie consent banner if present so post-consent tags actually fire
     if (!botBlocked) {
+      const tCmp0 = Date.now();
       const accepted = await tryAcceptConsent(page);
       if (accepted) {
         consentAccepted = accepted;
-        await page.waitForTimeout(2200);
+        await waitUntilSettled(page, {
+          isReady: () => stageGA4.length > preConsentGa4Count || stageMeta.length > preConsentMeta.length,
+          minMs: 700,
+          maxMs: 2200,
+          quietMs: 650,
+          getLastEventAt: () => lastAnalyticsEventAt,
+        });
         const postConsentGa4 = stageGA4.slice(preConsentGa4Count);
         for (const e of postConsentGa4) e.consentPhase = "post_accept";
         const consentEval = evaluateConsentCompliance({
@@ -1454,6 +1578,7 @@ export async function scanDomain(browser, target, opts = {}) {
         allWarnings.push(...consentEval.warnings);
         propertyConsentStates = consentEval.propertyConsentStates || [];
       }
+      timingMs.consentMs = Date.now() - tCmp0;
     }
 
     const dlHome = await readDataLayerEvents(page, 0);
@@ -1535,11 +1660,17 @@ export async function scanDomain(browser, target, opts = {}) {
     // === GENERAL / SAAS / LEAD-GEN WEBSITE PATH: MULTI-PAGE AUDIT ===
     if (!botBlocked && siteType === "website" && siteCtx.secondaryPageUrl) {
       secondaryPageUrl = appendPreviewParamIfNeeded(siteCtx.secondaryPageUrl, previewThemeId, domain);
-      resetStageBuffers("secondary_page");
+      resetStageBuffers("secondary_page", "nav_secondary_1");
       try {
         const secRes = await page.goto(secondaryPageUrl, { waitUntil: "domcontentloaded", timeout: 20000 });
         if (!secRes || secRes.status() < 400) {
-          await page.waitForTimeout(3500);
+          await waitUntilSettled(page, {
+            isReady: () => stageGA4.length > 0 || stageMeta.length > 0 || stageGoogleAds.length > 0,
+            minMs: 700,
+            maxMs: 2400,
+            quietMs: 600,
+            getLastEventAt: () => lastAnalyticsEventAt,
+          });
           const dlSec = await readDataLayerEvents(page, 0);
           allGa4.push(...stageGA4);
           allMeta.push(...stageMeta);
@@ -1568,6 +1699,7 @@ export async function scanDomain(browser, target, opts = {}) {
 
     // === STAGE 2: ECOMMERCE PRODUCT PAGE ===
     if (!botBlocked && productUrl) {
+      const tProd0 = Date.now();
       const alreadyOnProduct =
         targetUrlIsProduct &&
         page.url().replace(/#.*$/, "") === productUrl.replace(/#.*$/, "");
@@ -1596,7 +1728,7 @@ export async function scanDomain(browser, target, opts = {}) {
         allCritical.push(...prodAnalysis.criticalBugs);
         allWarnings.push(...prodAnalysis.warnings);
       } else {
-        resetStageBuffers("product_page");
+        resetStageBuffers("product_page", "nav_prod_1");
 
         const prodRes = await page.goto(productUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
         if (target.pinnedProductUrl && prodRes && prodRes.status() >= 400) {
@@ -1609,11 +1741,21 @@ export async function scanDomain(browser, target, opts = {}) {
           );
           if (fallbackUrl) {
             productUrl = fallbackUrl;
-            resetStageBuffers("product_page");
+            resetStageBuffers("product_page", "nav_prod_fallback");
             await page.goto(productUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
           }
         }
-        await page.waitForTimeout(5500);
+        await waitUntilSettled(page, {
+          isReady: () =>
+            stageGA4.some((e) => e.event === "view_item") ||
+            stageMeta.some((e) => e.event === "ViewContent") ||
+            stageGA4.length > 0 ||
+            stageMeta.length > 0,
+          minMs: 900,
+          maxMs: 4200,
+          quietMs: 750,
+          getLastEventAt: () => lastAnalyticsEventAt,
+        });
 
         dlProd = await readDataLayerEvents(page, 0);
         prodPageUrl = page.url();
@@ -1638,9 +1780,12 @@ export async function scanDomain(browser, target, opts = {}) {
         allCritical.push(...prodAnalysis.criticalBugs);
         allWarnings.push(...prodAnalysis.warnings);
       }
+      timingMs.productMs = Date.now() - tProd0;
 
-      // === STAGE 3: VERIFIED ADD-TO-CART ===
-      resetStageBuffers("add_to_cart");
+      // === STAGE 3: VERIFIED ADD-TO-CART (Action-Scoped + Event-Driven Wakeup!) ===
+      const tCart0 = Date.now();
+      atcActionId = "act_cart_1";
+      resetStageBuffers("add_to_cart", atcActionId);
       cartApiHitRef.hit = false;
       cartApiHitRef.url = "";
       cartApiHitRef.rejectedReason = "";
@@ -1667,9 +1812,15 @@ export async function scanDomain(browser, target, opts = {}) {
         }
         if (altProductUrl && altProductUrl !== productUrl) {
           productUrl = altProductUrl;
-          resetStageBuffers("product_page");
+          resetStageBuffers("product_page", "nav_prod_2");
           await page.goto(productUrl, { waitUntil: "domcontentloaded", timeout: 25000 }).catch(() => {});
-          await page.waitForTimeout(4500);
+          await waitUntilSettled(page, {
+            isReady: () => stageGA4.length > 0 || stageMeta.length > 0,
+            minMs: 800,
+            maxMs: 3200,
+            quietMs: 700,
+            getLastEventAt: () => lastAnalyticsEventAt,
+          });
           dlProd = await readDataLayerEvents(page, 0);
           prodPageUrl = page.url();
           prodSessionGa4.push(...stageGA4);
@@ -1679,7 +1830,8 @@ export async function scanDomain(browser, target, opts = {}) {
           allTikTok.push(...stageTikTok);
           flushStageExtra();
 
-          resetStageBuffers("add_to_cart");
+          atcActionId = "act_cart_2";
+          resetStageBuffers("add_to_cart", atcActionId);
           cartApiHitRef.hit = false;
           cartApiHitRef.url = "";
           cartApiHitRef.rejectedReason = "";
@@ -1693,30 +1845,56 @@ export async function scanDomain(browser, target, opts = {}) {
 
       let dlAtcEvents = [];
       if (atc.attempted) {
-        // Bounded smart flush wait (up to +5,000ms on top of 3,500ms = 8,500ms total post-click!)
-        // Captures delayed 6.8s GA4 batch timers while exiting quickly once all expected tags settle.
+        // Dual-Rule Evidence Observation Window anchored to `clickStartedAt`:
+        // - Captures delayed GA4 batch hits up to 7,500ms after click (e.g. 6.8s delayed batch)
+        // - Once all active destinations fire, holds open 2,800ms after the first cart hit to catch delayed duplicates (e.g. +2.5s duplicate!)
+        // - Never sleeps blindly for 8.5s when a store is clean and fast (~3s total!)
         const expectedGa4Ids = [...new Set(allGa4.filter((e) => e.deliveryState !== "failed").map((e) => e.tid).filter(Boolean))];
         const expectedMetaIds = [...new Set(allMeta.filter((e) => e.deliveryState !== "failed").map((e) => e.pixelId).filter(Boolean))];
-        const flushStart = Date.now();
-        const MAX_EXTRA_FLUSH_MS = 5000;
+        const clickAnchor = atc.clickStartedAt || Date.now();
+        const MAX_CART_OBSERVATION_MS = 7500;
+        const DUPLICATE_HOLD_AFTER_FIRST_HIT_MS = 2800;
+        let firstCartBeaconAt = 0;
         let settledEarly = false;
-        while (Date.now() - flushStart < MAX_EXTRA_FLUSH_MS) {
+
+        // If cart was explicitly rejected (e.g. GraphQL out of stock), don't waste 7.5s waiting for add_to_cart beacons!
+        const effectiveMaxMs = atc.confirmed ? MAX_CART_OBSERVATION_MS : 1800;
+
+        while (Date.now() - clickAnchor < effectiveMaxMs) {
+          const cartGa4Hits = stageGA4.filter(
+            (e) => e.event === "add_to_cart" && e.deliveryState !== "failed"
+          );
+          const cartMetaHits = stageMeta.filter(
+            (e) => e.event === "AddToCart" && e.deliveryState !== "failed"
+          );
+          if (!firstCartBeaconAt && (cartGa4Hits.length > 0 || cartMetaHits.length > 0)) {
+            const firstTs = Math.min(
+              ...cartGa4Hits.map((e) => e.timestamp || Date.now()),
+              ...cartMetaHits.map((e) => e.timestamp || Date.now())
+            );
+            firstCartBeaconAt = Number.isFinite(firstTs) ? firstTs : Date.now();
+          }
+
           const allGa4AtcSeen =
             expectedGa4Ids.length === 0 ||
-            expectedGa4Ids.every((tid) =>
-              stageGA4.some((e) => e.tid === tid && e.event === "add_to_cart" && e.deliveryState !== "failed")
-            );
+            expectedGa4Ids.every((tid) => cartGa4Hits.some((e) => e.tid === tid));
           const allMetaAtcSeen =
             expectedMetaIds.length === 0 ||
-            expectedMetaIds.every((pid) =>
-              stageMeta.some((e) => e.pixelId === pid && e.event === "AddToCart" && e.deliveryState !== "failed")
-            );
+            expectedMetaIds.every((pid) => cartMetaHits.some((e) => e.pixelId === pid));
           const quietMs = Date.now() - lastAnalyticsEventAt;
-          if (allGa4AtcSeen && allMetaAtcSeen && Date.now() - flushStart >= 1200 && quietMs >= 1000) {
+
+          if (
+            atc.confirmed &&
+            allGa4AtcSeen &&
+            allMetaAtcSeen &&
+            firstCartBeaconAt > 0 &&
+            Date.now() - firstCartBeaconAt >= DUPLICATE_HOLD_AFTER_FIRST_HIT_MS &&
+            quietMs >= 500
+          ) {
             settledEarly = true;
             break;
           }
-          await page.waitForTimeout(350);
+          await page.waitForTimeout(150);
         }
         if (atc.confirmed && !settledEarly) {
           const stillMissingGa4 = expectedGa4Ids.some(
@@ -1754,15 +1932,18 @@ export async function scanDomain(browser, target, opts = {}) {
         allCritical.push(...atcAnalysis.criticalBugs);
         allWarnings.push(...atcAnalysis.warnings);
       }
+      timingMs.cartMs = Date.now() - tCart0;
 
-      // === STAGE 4: CHECKOUT INITIATION (Stops cleanly before payment inputs) ===
+      // === STAGE 4: CHECKOUT INITIATION (Strictly Requires Actual Checkout Load — NEVER Beacon Alone!) ===
+      const tCo0 = Date.now();
       let checkoutGa4Events = [];
       let checkoutMetaEvents = [];
       let dlCheckoutEvents = [];
       let checkoutNavConfirmed = false;
 
       if (atc.confirmed) {
-        resetStageBuffers("checkout");
+        checkoutActionId = "act_checkout_1";
+        resetStageBuffers("checkout", checkoutActionId);
         const prevDlLen = await readDataLayerEvents(page, 0)
           .then((r) => r.len)
           .catch(() => 0);
@@ -1770,6 +1951,16 @@ export async function scanDomain(browser, target, opts = {}) {
         const checkout = await tryCheckoutInitiation(page);
         checkoutGate = checkout.gate || "";
         if (checkout.attempted) {
+          // Wait briefly for checkout beacons to flush & settle (event-driven, max 2.4s)
+          await waitUntilSettled(page, {
+            isReady: () =>
+              stageGA4.some((e) => e.event === "begin_checkout") ||
+              stageMeta.some((e) => e.event === "InitiateCheckout"),
+            minMs: 500,
+            maxMs: checkout.confirmed ? 2400 : 1000,
+            quietMs: 700,
+            getLastEventAt: () => lastAnalyticsEventAt,
+          });
           const dlCo = await readDataLayerEvents(page, prevDlLen);
           dlCheckoutEvents = dlCo.events;
           checkoutGa4Events = [...stageGA4];
@@ -1779,22 +1970,26 @@ export async function scanDomain(browser, target, opts = {}) {
           allTikTok.push(...stageTikTok);
           flushStageExtra();
 
-          const hasCheckoutBeacon =
+          checkoutBeaconObserved =
             checkoutGa4Events.some((e) => e.event === "begin_checkout" && e.deliveryState !== "failed") ||
             checkoutMetaEvents.some((e) => e.event === "InitiateCheckout" && e.deliveryState !== "failed");
-          checkoutNavConfirmed = Boolean(checkout.confirmed || hasCheckoutBeacon);
+
+          // CRITICAL ACCURACY FIX: Require real checkout route or verified checkout component;
+          // a `begin_checkout` beacon fired while stuck on the product page MUST NOT mark checkout as reached!
+          checkoutNavConfirmed = Boolean(checkout.confirmed);
           checkoutConfirmed = checkoutNavConfirmed;
-          checkoutUrl = checkout.url || page.url();
+          checkoutUrl = checkout.confirmed ? checkout.url || page.url() : "";
           checkoutMethod = checkout.confirmed
             ? checkout.method
-            : hasCheckoutBeacon
-              ? "beacon:checkout_event"
+            : checkoutBeaconObserved
+              ? "Not reached (beacon fired without checkout navigation)"
               : checkout.method;
 
-          if (checkoutNavConfirmed) {
+          // Still validate any checkout tags that fired (e.g. duplicate or invalid revenue on click)
+          if (checkoutNavConfirmed || checkoutBeaconObserved) {
             const checkoutAnalysis = analyzeStage({
               stage: "checkout",
-              pageUrl: checkoutUrl,
+              pageUrl: checkoutUrl || page.url(),
               ga4Events: checkoutGa4Events,
               metaEvents: checkoutMetaEvents,
               gtmErrors: stageGtmErrors,
@@ -1808,6 +2003,7 @@ export async function scanDomain(browser, target, opts = {}) {
           }
         }
       }
+      timingMs.checkoutMs = Date.now() - tCo0;
 
       // Full-funnel post-flush integrity check (per GA4 property + per Meta pixel!)
       const activeSiteGa4Ids = [
@@ -1885,9 +2081,12 @@ export async function scanDomain(browser, target, opts = {}) {
     secondaryPageUrl,
     atcConfirmed,
     atcMethod,
+    atcActionId,
     checkoutConfirmed,
+    checkoutBeaconObserved,
     checkoutGate,
     checkoutMethod,
+    checkoutActionId,
     consentAccepted,
     propertyConsentStates,
   });
@@ -1936,9 +2135,11 @@ export async function scanDomain(browser, target, opts = {}) {
     atcConfirmed,
     atcMethod,
     checkoutConfirmed,
+    checkoutBeaconObserved,
     checkoutGate,
     checkoutMethod,
     checkoutUrl,
+    timingMs,
     metaEventIdCount: capiStats.metaEventIdCount,
     metaConversionEventCount: capiStats.metaConversionEventCount,
     ga4Ids,
@@ -1968,16 +2169,39 @@ export async function scanDomain(browser, target, opts = {}) {
     proofImage: "",
   };
 
-  if (status === "OK" && !skipProof) {
+  timingMs.totalBrowserMs = Date.now() - scanStartedAt;
+
+  if (status === "OK" && !skipProof && !SKIP_PROOF_CLI) {
+    const tPng0 = Date.now();
     const imgPath = path.join(
       SCREENSHOTS_DIR,
       `${domain.replace(/[^a-z0-9.-]/gi, "_")}_proof.png`
     );
     await renderProofCard(browser, result, imgPath);
+    timingMs.pngMs = Date.now() - tPng0;
     result.proofImage = imgPath;
   }
 
   return result;
+}
+
+export async function launchScannerBrowser() {
+  const preferSystemChrome = process.env.PW_USE_SYSTEM_CHROME === "1";
+  const baseArgs = [
+    "--disable-blink-features=AutomationControlled",
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+  ];
+  if (preferSystemChrome) {
+    try {
+      return await chromium.launch({ channel: "chrome", headless: true, args: baseArgs });
+    } catch {}
+  }
+  try {
+    return await chromium.launch({ headless: true, args: baseArgs });
+  } catch {
+    return await chromium.launch({ channel: "chrome", headless: true, args: baseArgs });
+  }
 }
 
 function csvEscape(val) {
@@ -1996,19 +2220,7 @@ async function main() {
     `\n[PixelWarden Scanner v2.1] Scanning ${targets.length} sites from ${TARGETS_CSV} (concurrency=${CONCURRENCY})...\n`
   );
 
-  let browser;
-  try {
-    browser = await chromium.launch({
-      headless: true,
-      args: ["--disable-blink-features=AutomationControlled", "--no-sandbox"],
-    });
-  } catch {
-    browser = await chromium.launch({
-      channel: "chrome",
-      headless: true,
-      args: ["--disable-blink-features=AutomationControlled", "--no-sandbox"],
-    });
-  }
+  const browser = await launchScannerBrowser();
 
   const results = new Array(targets.length);
   let cursor = 0;

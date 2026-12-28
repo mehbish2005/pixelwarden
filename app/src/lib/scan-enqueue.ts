@@ -29,7 +29,7 @@ export interface EnqueueScanResult {
   code?: string;
   retryAfterSeconds?: number;
   scan?: ScanRecord;
-  runnerMode?: "github-actions" | "local-chromium" | "unavailable";
+  runnerMode?: "warm-worker" | "github-actions" | "local-chromium" | "unavailable";
   quota?: { used24h: number; dailyLimit: number };
 }
 

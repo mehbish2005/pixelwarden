@@ -465,6 +465,131 @@ test("Enterprise Real-Chromium E2E Audit: 7 production & planted-fault storefron
         server.close();
       }
     });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 8: False Checkout Confirmation Fault (begin_checkout fires on product page, browser NEVER navigates to checkout!)
+    // -------------------------------------------------------------------------
+    await t.test("8. Seeded fault: begin_checkout fired on product page WITHOUT checkout load MUST NOT confirm checkout", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 88, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/products/stalled-checkout") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'stall.myshopify.com' };</script>
+            <main>
+              <form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form>
+              <button id="co-btn" name="checkout" style="display:none;">Checkout</button>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-STALL1234&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-STALL1234&en=add_to_cart&epn.value=55&cu=USD&gcd=13r3r3r3r5');
+                document.getElementById('co-btn').style.display = 'inline-block';
+              });
+              document.getElementById('co-btn').addEventListener('click', () => {
+                // Fires begin_checkout tag on click, but checkout NEVER opens (stays on product page!)
+                fetch('/g/collect?v=2&tid=G-STALL1234&en=begin_checkout&epn.value=55&cu=USD&gcd=13r3r3r3r5');
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'stall.myshopify.com' };</script>
+          <main><a href="/products/stalled-checkout">Stalled Product $55.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-STALL1234&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture8", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.atcConfirmed, true);
+        assert.equal(res.checkoutConfirmed, false, "Checkout MUST stay false when browser remained on product page!");
+        assert.equal(res.checkoutBeaconObserved, true);
+        assert.ok(res.eventMatrix.some((r) => r.stage === "checkout" && r.status === "not_tested"));
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 9: Delayed Duplicate Catch (+2.5s second add_to_cart hit) + Fast Clean Timing Benchmark
+    // -------------------------------------------------------------------------
+    await t.test("9. Seeded fault: fast cart wakeup STILL catches a +2.5s delayed duplicate add_to_cart hit", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 91, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/products/delayed-dup") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'dup.myshopify.com' };</script>
+            <main><form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form></main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-DUP250000&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-DUP250000&en=add_to_cart&epn.value=42&cu=USD&gcd=13r3r3r3r5');
+                // Second duplicate fires 2,500ms after the first hit!
+                setTimeout(() => {
+                  fetch('/g/collect?v=2&tid=G-DUP250000&en=add_to_cart&epn.value=42&cu=USD&gcd=13r3r3r3r5');
+                }, 2500);
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'dup.myshopify.com' };</script>
+          <main><a href="/products/delayed-dup">Delayed Dup $42.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-DUP250000&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture9", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.atcConfirmed, true);
+        assert.ok(
+          res.criticalBugs.some((b) => b.code === "GA4_DUPLICATE_ADD_TO_CART" && b.pixelId === "G-DUP250000"),
+          "Fast wakeup MUST still catch a duplicate add_to_cart firing +2.5s after the first hit!"
+        );
+        assert.ok(res.timingMs && typeof res.timingMs.totalBrowserMs === "number");
+        assert.ok(res.timingMs.firstEvidenceMs !== null);
+      } finally {
+        server.close();
+      }
+    });
   } finally {
     await browser.close();
   }

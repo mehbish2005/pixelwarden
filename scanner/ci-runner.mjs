@@ -16,6 +16,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { launchScannerBrowser, renderProofCard, scanDomain } from "./scan.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -187,9 +188,11 @@ async function deliverRecordForJob(job, rec) {
       atcConfirmed: Boolean(rec.atcConfirmed),
       atcMethod: rec.atcMethod || "Not confirmed",
       checkoutConfirmed: Boolean(rec.checkoutConfirmed),
+      checkoutBeaconObserved: Boolean(rec.checkoutBeaconObserved),
       checkoutGate: rec.checkoutGate || "",
       checkoutMethod: rec.checkoutMethod || "Not triggered",
       checkoutUrl: rec.checkoutUrl || "",
+      timingMs: rec.timingMs || null,
       metaEventIdCount: Number(rec.metaEventIdCount || 0),
       metaConversionEventCount: Number(rec.metaConversionEventCount || 0),
       consentAccepted: rec.consentAccepted || "No blocking CMP banner",
@@ -211,37 +214,50 @@ async function deliverRecordForJob(job, rec) {
 
 async function executeSingleJob(job) {
   const safeId = String(job.scanId).replace(/[^a-zA-Z0-9_-]/g, "");
-  const csvPath = path.join(__dirname, `ci_target_${safeId}.csv`);
-  const outPrefix = `gh_${safeId}`;
-  const jsonOut = path.join(REPORTS_DIR, `${outPrefix}.json`);
-  const csvOut = path.join(REPORTS_DIR, `${outPrefix}.csv`);
+  const pngOut = path.join(REPORTS_DIR, "screenshots", `${safeId}_proof.png`);
+  fs.mkdirSync(path.dirname(pngOut), { recursive: true });
 
-  fs.writeFileSync(
-    csvPath,
-    `domain,notes,product_url,target_url\n${csvSafeCell(job.domain)},${csvSafeCell(job.scanId)},${csvSafeCell(job.pinnedProductUrl || "")},${csvSafeCell(job.targetUrl || "")}\n`,
-    "utf8"
-  );
-
+  let browser = null;
   try {
-    console.log(`[ci-runner] Scanning ${job.domain} (scanId=${job.scanId})`);
-    const run = await runScanSubprocess(csvPath, outPrefix, 1, 150_000);
-    if (run.code !== 0 || !fs.existsSync(jsonOut)) {
-      const msg =
-        run.error ||
-        `Headless Chromium runner exited with code ${run.code} without telemetry JSON.`;
-      await signedPostJson("/api/webhooks/scan-result", {
-        scanId: job.scanId,
-        storeId: job.storeId || null,
-        domain: job.domain,
-        status: "failed",
-        errorMessage: msg,
-      });
-      return { ok: false, domain: job.domain, error: msg };
-    }
+    console.log(`[ci-runner] Fast single-process scan for ${job.domain} (scanId=${job.scanId})`);
+    browser = await launchScannerBrowser();
 
-    const raw = JSON.parse(fs.readFileSync(jsonOut, "utf8"));
-    const rec = Array.isArray(raw) ? raw[0] : raw;
-    return await deliverRecordForJob(job, rec);
+    // Phase 1: Run browser audit with skipProof=true and deliver completed verdict + eventMatrix IMMEDIATELY
+    const rec = await scanDomain(
+      browser,
+      {
+        domain: job.domain,
+        notes: job.scanId,
+        pinnedProductUrl: job.pinnedProductUrl || "",
+        targetUrl: job.targetUrl || "",
+      },
+      { skipProof: true }
+    );
+    const outcome = await deliverRecordForJob(job, rec);
+
+    // Phase 2: Render & upload Proof Card PNG AFTER user already sees the live report (off the critical path!)
+    if (outcome.ok && rec && rec.status === "OK") {
+      try {
+        const tPng0 = Date.now();
+        await renderProofCard(browser, rec, pngOut);
+        if (fs.existsSync(pngOut)) {
+          const buf = fs.readFileSync(pngOut);
+          if (buf.length >= 32 && buf.length <= 2_500_000) {
+            await signedPostJson("/api/webhooks/scan-result", {
+              scanId: job.scanId,
+              storeId: job.storeId || null,
+              domain: job.domain,
+              proofOnly: true,
+              proofPngBase64: buf.toString("base64"),
+            });
+            console.log(`[ci-runner] Attached async Proof PNG in ${Date.now() - tPng0}ms`);
+          }
+        }
+      } catch (pngErr) {
+        console.warn("[ci-runner] Non-fatal async Proof PNG error:", pngErr?.message || pngErr);
+      }
+    }
+    return outcome;
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
     try {
@@ -255,11 +271,10 @@ async function executeSingleJob(job) {
     } catch {}
     return { ok: false, domain: job.domain, error: errMsg };
   } finally {
-    for (const f of [csvPath, jsonOut, csvOut]) {
-      try {
-        if (fs.existsSync(f)) fs.unlinkSync(f);
-      } catch {}
-    }
+    if (browser) await browser.close().catch(() => {});
+    try {
+      if (fs.existsSync(pngOut)) fs.unlinkSync(pngOut);
+    } catch {}
   }
 }
 

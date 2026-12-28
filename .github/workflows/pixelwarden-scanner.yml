@@ -47,11 +47,25 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install scanner dependencies & Chromium
+      - name: Cache scanner node_modules
+        id: cache-scanner-deps
+        uses: actions/cache@v4
+        with:
+          path: scanner/node_modules
+          key: scanner-deps-${{ runner.os }}-${{ hashFiles('scanner/package-lock.json') }}
+
+      - name: Install scanner dependencies & reuse pre-installed Chrome
         working-directory: scanner
         run: |
-          npm ci
-          npx playwright-core install chromium --with-deps
+          if [ "${{ steps.cache-scanner-deps.outputs.cache-hit }}" != "true" ]; then
+            npm ci --omit=dev --no-audit --no-fund
+          fi
+          if [ -x /usr/bin/google-chrome ] || command -v google-chrome >/dev/null 2>&1; then
+            echo "PW_USE_SYSTEM_CHROME=1" >> "$GITHUB_ENV"
+            echo "Reusing pre-installed system Google Chrome (0s install)"
+          else
+            npx playwright-core install chromium --with-deps
+          fi
 
       - name: Run on-demand live telemetry audit (workflow_dispatch)
         if: github.event_name == 'workflow_dispatch'

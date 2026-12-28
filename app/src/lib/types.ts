@@ -92,11 +92,22 @@ export interface EventMatrixEntry {
   destination: string;
   pixelId: string;
   expectedEvent: string;
-  status: "verified" | "missing" | "failed" | "not_tested";
+  status: "verified" | "attempted" | "missing" | "failed" | "not_tested";
   httpStatus: number | null;
   deliveryState: "endpoint_accepted" | "failed" | "attempted" | "not_observed";
   consentState?: string;
   evidence: string;
+}
+
+export interface ScanTimingMs {
+  firstEvidenceMs: number | null;
+  homepageMs: number;
+  consentMs: number;
+  productMs: number;
+  cartMs: number;
+  checkoutMs: number;
+  pngMs: number;
+  totalBrowserMs: number;
 }
 
 export interface ScanSummary {
@@ -133,9 +144,11 @@ export interface ScanSummary {
   atcConfirmed: boolean;
   atcMethod: string;
   checkoutConfirmed?: boolean;
+  checkoutBeaconObserved?: boolean;
   checkoutGate?: string;
   checkoutMethod?: string;
   checkoutUrl?: string;
+  timingMs?: ScanTimingMs | null;
   metaEventIdCount?: number;
   metaConversionEventCount?: number;
   consentAccepted: string;

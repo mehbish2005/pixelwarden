@@ -1240,9 +1240,12 @@ export function buildEventVerificationMatrix({
   secondaryPageUrl = "",
   atcConfirmed = false,
   atcMethod = "Not confirmed",
+  atcActionId = "",
   checkoutConfirmed = false,
+  checkoutBeaconObserved = false,
   checkoutGate = "",
   checkoutMethod = "Not triggered",
+  checkoutActionId = "",
   consentAccepted = "",
   propertyConsentStates = [],
 }) {
@@ -1251,16 +1254,38 @@ export function buildEventVerificationMatrix({
     (propertyConsentStates || []).map((c) => [c.pixelId, c.status])
   );
 
+  // Strictly separate collector HTTP 2xx/3xx responses ("verified") from unresponded requests ("attempted")
+  // and failed responses ("failed"). Never label an unresponded request as "accepted"!
   const summarizeEvents = (list) => {
-    const accepted = list.filter((e) => e.deliveryState !== "failed");
+    const responded = list.filter(
+      (e) =>
+        e.deliveryState === "endpoint_accepted" ||
+        (typeof e.httpStatus === "number" && e.httpStatus >= 200 && e.httpStatus < 400)
+    );
+    const attempted = list.filter(
+      (e) =>
+        e.deliveryState !== "failed" &&
+        e.deliveryState !== "endpoint_accepted" &&
+        !(typeof e.httpStatus === "number" && e.httpStatus >= 200 && e.httpStatus < 400)
+    );
     const failed = list.filter((e) => e.deliveryState === "failed");
-    if (accepted.length > 0) {
-      const first = accepted[0];
+
+    if (responded.length > 0) {
+      const first = responded[0];
       return {
         status: "verified",
         httpStatus: first.httpStatus ?? null,
-        deliveryState: first.deliveryState || "endpoint_accepted",
-        evidence: `${accepted.length}x accepted${first.httpStatus ? ` (HTTP ${first.httpStatus})` : ""}${first.value ? ` · value=${first.value}${first.currency ? ` ${first.currency}` : ""}` : ""}${first.eventId ? " · browser event_id present" : ""}`,
+        deliveryState: "endpoint_accepted",
+        evidence: `${responded.length}x collector responded${first.httpStatus ? ` (HTTP ${first.httpStatus})` : ""}${first.value ? ` · value=${first.value}${first.currency ? ` ${first.currency}` : ""}` : ""}${first.eventId ? " · browser event_id present" : ""}`,
+      };
+    }
+    if (attempted.length > 0) {
+      const first = attempted[0];
+      return {
+        status: "attempted",
+        httpStatus: null,
+        deliveryState: "attempted",
+        evidence: `${attempted.length}x request sent (no HTTP response confirmed)${first.value ? ` · value=${first.value}${first.currency ? ` ${first.currency}` : ""}` : ""}${first.eventId ? " · browser event_id present" : ""}`,
       };
     }
     if (failed.length > 0) {
@@ -1278,6 +1303,11 @@ export function buildEventVerificationMatrix({
       deliveryState: "not_observed",
       evidence: "Not observed in browser network capture",
     };
+  };
+
+  const matchesActionScope = (ev, requiredActionId) => {
+    if (!requiredActionId || !ev.actionId) return true;
+    return ev.actionId === requiredActionId;
   };
 
   // Stage 1: Homepage / Landing Load
@@ -1379,7 +1409,9 @@ export function buildEventVerificationMatrix({
     });
   } else {
     for (const tid of ga4Ids) {
-      const matches = ga4Events.filter((e) => e.tid === tid && e.event === "add_to_cart");
+      const matches = ga4Events.filter(
+        (e) => e.tid === tid && e.event === "add_to_cart" && matchesActionScope(e, atcActionId)
+      );
       const res = summarizeEvents(matches);
       rows.push({
         stage: "add_to_cart",
@@ -1391,7 +1423,9 @@ export function buildEventVerificationMatrix({
       });
     }
     for (const pid of metaIds) {
-      const matches = metaEvents.filter((e) => e.pixelId === pid && e.event === "AddToCart");
+      const matches = metaEvents.filter(
+        (e) => e.pixelId === pid && e.event === "AddToCart" && matchesActionScope(e, atcActionId)
+      );
       const res = summarizeEvents(matches);
       rows.push({
         stage: "add_to_cart",
@@ -1420,11 +1454,15 @@ export function buildEventVerificationMatrix({
           ? "Stopped at storefront login/OTP gate (browser checkout not reached)."
           : !atcConfirmed
             ? "Skipped because cart mutation was not confirmed."
-            : `Checkout wasn't reached (${checkoutMethod || "Not triggered"}).`,
+            : checkoutBeaconObserved
+              ? "Checkout page did not load (a checkout tag fired on the prior page without navigating to checkout)."
+              : `Checkout wasn't reached (${checkoutMethod || "Not triggered"}).`,
     });
   } else {
     for (const tid of ga4Ids) {
-      const matches = ga4Events.filter((e) => e.tid === tid && e.event === "begin_checkout");
+      const matches = ga4Events.filter(
+        (e) => e.tid === tid && e.event === "begin_checkout" && matchesActionScope(e, checkoutActionId)
+      );
       const res = summarizeEvents(matches);
       rows.push({
         stage: "checkout",
@@ -1436,7 +1474,9 @@ export function buildEventVerificationMatrix({
       });
     }
     for (const pid of metaIds) {
-      const matches = metaEvents.filter((e) => e.pixelId === pid && e.event === "InitiateCheckout");
+      const matches = metaEvents.filter(
+        (e) => e.pixelId === pid && e.event === "InitiateCheckout" && matchesActionScope(e, checkoutActionId)
+      );
       const res = summarizeEvents(matches);
       rows.push({
         stage: "checkout",
