@@ -625,14 +625,7 @@ export function ReportClient({
                         ]
                       : []),
                   ];
-              const coreVerifiedCount = isWebsite
-                ? stages.filter((s) => s.ok).length
-                : [
-                    coverage.homepageLoaded,
-                    coverage.pixelsDetected,
-                    coverage.productPageVerified,
-                    coverage.cartMutationVerified,
-                  ].filter(Boolean).length;
+              const verifiedStageCount = stages.filter((s) => s.ok).length;
 
               return (
                 <div className="mb-6 rounded-[26px] border border-[#E4E4E7] bg-[#F5F5F4] p-5 sm:p-6">
@@ -650,7 +643,7 @@ export function ReportClient({
                       )}
                     </div>
                     <span className="font-mono text-[11.5px] text-[#52525B]">
-                      {coreVerifiedCount}/4 stages verified
+                      {verifiedStageCount}/{stages.length} stages verified
                     </span>
                   </div>
                   <div
@@ -804,8 +797,8 @@ export function ReportClient({
                   ? `${criticalBugs.length} critical ${criticalBugs.length === 1 ? "issue" : "issues"} requiring action`
                   : coverage.verdict === "pass"
                     ? coverage.siteType === "website"
-                      ? "Verified clean across multi-page website audit"
-                      : "Verified clean across full funnel"
+                      ? "0 critical issues detected across multi-page audit"
+                      : "0 critical issues detected across verified funnel"
                     : coverage.botBlocked
                       ? "External scan blocked by bot/WAF protection"
                       : coverage.siteType === "website"
@@ -818,8 +811,8 @@ export function ReportClient({
                 <div className="mt-5 rounded-[24px] border border-[#A7F3D0] bg-[#ECFDF5] p-6">
                   <div className="font-mono text-[11px] font-semibold uppercase tracking-[0.1em] text-[#065F46]">
                     {coverage.siteType === "website"
-                      ? "VERIFIED CLEAN WEBSITE AUDIT PASS"
-                      : "VERIFIED CLEAN FUNNEL PASS"}
+                      ? "0 CRITICAL ISSUES · VERIFIED BROWSER SCOPE"
+                      : "0 CRITICAL ISSUES · VERIFIED FUNNEL SCOPE"}
                   </div>
                   <p className="mt-2 text-[14.5px] leading-relaxed text-[#064E3B]">
                     {coverage.explanation}

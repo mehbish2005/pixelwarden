@@ -12,6 +12,7 @@ import {
   parseKlaviyoRequest,
   parseLinkedInRequest,
   analyzeStage,
+  evaluateConsentCompliance,
   evaluateFunnelIntegrity,
   deduplicateFindings,
   summarizeMetaEventIdCoverage,
@@ -52,12 +53,20 @@ function parseCsvTargets(filePath) {
 }
 
 /**
- * Click common CMP cookie-consent Accept buttons (OneTrust, Cookiebot, Termly, Pandectes, Shopify, generic)
+ * Click common CMP cookie-consent Accept buttons across English, German, and EU banners
+ * (OneTrust, Cookiebot, Usercentrics, Didomi, CookieYes, Borlabs, Complianz, Pandectes, Shopify, generic)
  */
 async function tryAcceptConsent(page) {
   const selectors = [
     "#onetrust-accept-btn-handler",
     "#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll",
+    'button[data-testid="uc-accept-all-button"]',
+    "#uc-btn-accept-banner",
+    "#didomi-notice-agree-button",
+    "button.cky-btn-accept",
+    "button.cmplz-accept",
+    'a[data-cookie-accept-all]',
+    'a[data-testid="accept-all"]',
     'button[data-tid="banner-accept"]',
     ".cc-btn.cc-allow",
     "#shopify-pc__banner__btn-accept",
@@ -65,12 +74,23 @@ async function tryAcceptConsent(page) {
     'button:has-text("Accept all")',
     'button:has-text("Allow all")',
     'button:has-text("Accept Cookies")',
+    // German & EU CMP labels
+    'button:has-text("Alle akzeptieren")',
+    'button:has-text("Alle Cookies akzeptieren")',
+    'button:has-text("Alle zulassen")',
+    'button:has-text("Akzeptieren")',
+    'button:has-text("Zustimmen")',
+    'button:has-text("Einverstanden")',
+    'button:has-text("Tout accepter")',
+    'button:has-text("Alles accepteren")',
+    'button:has-text("Aceptar todo")',
+    'button:has-text("Accetta tutto")',
   ];
 
   for (const sel of selectors) {
     try {
       const btn = page.locator(sel).first();
-      if (await btn.isVisible({ timeout: 600 })) {
+      if (await btn.isVisible({ timeout: 550 })) {
         await btn.click({ timeout: 2000 });
         await page.waitForTimeout(2500);
         return sel;
@@ -411,9 +431,9 @@ async function tryAddToCart(page, onCartApiHitRef) {
     if (await firstSelect.isVisible({ timeout: 350 }).catch(() => false)) {
       await firstSelect.evaluate((sel) => {
         const cur = sel.options[sel.selectedIndex];
-        if (!cur || cur.disabled || !cur.value || /select|choose/i.test(cur.textContent || "")) {
+        if (!cur || cur.disabled || !cur.value || /select|choose|wählen|auswählen/i.test(cur.textContent || "")) {
           const valid = Array.from(sel.options).find(
-            (o) => !o.disabled && o.value && !/select|choose|sold out|out of stock/i.test(o.textContent || "")
+            (o) => !o.disabled && o.value && !/select|choose|sold out|out of stock|ausverkauft|wählen/i.test(o.textContent || "")
           );
           if (valid) {
             sel.value = valid.value;
@@ -421,6 +441,17 @@ async function tryAddToCart(page, onCartApiHitRef) {
           }
         }
       }).catch(() => {});
+    }
+    // Also check if ATC button is currently disabled due to unselected size/variant swatch radio
+    const disabledAtc = page.locator('form[action*="/cart/add"] button[type="submit"][disabled], button[name="add"][disabled]').first();
+    if (await disabledAtc.isVisible({ timeout: 250 }).catch(() => false)) {
+      const swatch = page.locator(
+        'fieldset label:not(.disabled):not(.soldout), .swatch-element:not(.soldout) label, [data-option-value]:not([disabled]):not(.disabled)'
+      ).first();
+      if (await swatch.isVisible({ timeout: 350 }).catch(() => false)) {
+        await swatch.click({ timeout: 1500 }).catch(() => {});
+        await page.waitForTimeout(400);
+      }
     }
   } catch {
     // ignore
@@ -449,6 +480,14 @@ async function tryAddToCart(page, onCartApiHitRef) {
     'button:has-text("ADD TO CART"):not([disabled])',
     'button:has-text("ADD TO BAG"):not([disabled])',
     'button:has-text("ADD TO BASKET"):not([disabled])',
+    // German & EU storefront ATC buttons
+    'button:has-text("In den Warenkorb"):not([disabled])',
+    'button:has-text("In die Einkaufstasche"):not([disabled])',
+    'button:has-text("Zum Warenkorb"):not([disabled])',
+    'button:has-text("Ajouter au panier"):not([disabled])',
+    'button:has-text("Toevoegen aan winkelwagen"):not([disabled])',
+    'button:has-text("Añadir al carrito"):not([disabled])',
+    'button:has-text("Aggiungi al carrello"):not([disabled])',
     '.add-to-cart:not([disabled])',
     '[class*="add-to-cart" i]:not([disabled])',
     '[class*="addToCart" i]:not([disabled])',
@@ -458,9 +497,9 @@ async function tryAddToCart(page, onCartApiHitRef) {
   for (const sel of atcSelectors) {
     try {
       const btn = page.locator(sel).first();
-      if (await btn.isVisible({ timeout: 900 })) {
+      if (await btn.isVisible({ timeout: 750 })) {
         const text = ((await btn.textContent()) || "").trim();
-        if (/sold out|out of stock|notify me|unavailable|select/i.test(text)) {
+        if (/sold out|out of stock|notify me|unavailable|select|ausverkauft|nicht verfügbar/i.test(text)) {
           continue;
         }
         await btn.scrollIntoViewIfNeeded().catch(() => {});
@@ -499,10 +538,19 @@ async function tryAddToCart(page, onCartApiHitRef) {
 
   await page.waitForTimeout(4000);
 
-  // Confirm cart mutation via network hit (/cart/add 200 or wc-ajax=add_to_cart) OR cart drawer/redirect
+  // Confirm cart mutation via network hit (/cart/add 200, GraphQL cartLinesAdd, wc-ajax) OR cart redirect OR visible checkout button in opened cart drawer
   const urlNow = page.url();
-  const redirectedToCart = /\/cart(\b|\/|\?)/i.test(urlNow);
-  const confirmed = Boolean(onCartApiHitRef.hit || redirectedToCart);
+  const redirectedToCart = /\/cart(\b|\/|\?)|\/warenkorb(\b|\/|\?)/i.test(urlNow);
+  let drawerOpened = false;
+  if (!onCartApiHitRef.hit && !redirectedToCart) {
+    try {
+      const drawerCheckout = page.locator(
+        'cart-drawer button[name="checkout"], [id*="CartDrawer" i] button[name="checkout"], [class*="cart-drawer" i] button[name="checkout"], [class*="cart-drawer" i] a[href*="/checkout"], [id*="cart-drawer" i] a[href*="/checkout"]'
+      ).first();
+      drawerOpened = await drawerCheckout.isVisible({ timeout: 450 }).catch(() => false);
+    } catch {}
+  }
+  const confirmed = Boolean(onCartApiHitRef.hit || redirectedToCart || drawerOpened);
 
   return {
     attempted: true,
@@ -511,6 +559,8 @@ async function tryAddToCart(page, onCartApiHitRef) {
       ? `network:${onCartApiHitRef.url}`
       : redirectedToCart
       ? "redirect:/cart"
+      : drawerOpened
+      ? "drawer:cart-opened"
       : "unconfirmed",
   };
 }
@@ -529,6 +579,14 @@ async function tryCheckoutInitiation(page) {
     'button:has-text("Checkout"):not([disabled])',
     'a:has-text("Proceed to Checkout")',
     'a:has-text("Checkout")',
+    // German & EU checkout buttons
+    'button:has-text("Zur Kasse"):not([disabled])',
+    'button:has-text("Weiter zur Kasse"):not([disabled])',
+    'button:has-text("Jetzt bezahlen"):not([disabled])',
+    'a:has-text("Zur Kasse")',
+    'button:has-text("Commander"):not([disabled])',
+    'button:has-text("Afrekenen"):not([disabled])',
+    'button:has-text("Finalizar compra"):not([disabled])',
     '.cart__checkout-button:not([disabled])',
     '.checkout-button:not([disabled])',
   ];
@@ -965,12 +1023,27 @@ async function scanDomain(browser, target) {
       botBlockReason = botCheck.reason;
     }
 
+    // Snapshot pre-consent hits BEFORE clicking cookie consent banner
+    const preConsentGa4 = [...stageGA4];
+    const preConsentMeta = [...stageMeta];
+    const preConsentGa4Count = stageGA4.length;
+
     // Handle cookie consent banner if present so post-consent tags actually fire
     if (!botBlocked) {
       const accepted = await tryAcceptConsent(page);
       if (accepted) {
         consentAccepted = accepted;
         await page.waitForTimeout(2000);
+        const postConsentGa4 = stageGA4.slice(preConsentGa4Count);
+        const consentEval = evaluateConsentCompliance({
+          cmpAccepted: consentAccepted,
+          preConsentGa4,
+          preConsentMeta,
+          postConsentGa4,
+          pageUrl: page.url(),
+        });
+        allCritical.push(...consentEval.criticalBugs);
+        allWarnings.push(...consentEval.warnings);
       }
     }
 

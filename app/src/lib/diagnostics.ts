@@ -524,9 +524,9 @@ export function evaluateScanCoverage(
         criticalCount: 0,
         advisoryCount,
         missingSteps: [],
-        headline: "VERIFIED PASS · 0 CRITICAL ISSUES",
+        headline: "0 CRITICAL ISSUES · VERIFIED SCOPE",
         explanation:
-          "PixelWarden verified your homepage, cookie consent state, and multi-page navigation across observed ad and analytics tags with zero critical defects.",
+          "PixelWarden verified your homepage, cookie consent transitions, and multi-page navigation across observed browser tags with 0 critical issues detected. Note: private server-side CAPI payloads and authenticated/paid checkouts require live Chrome Extension inspection or Purchase Reconciliation.",
       };
     }
     if (pixelsDetected) {
@@ -587,9 +587,9 @@ export function evaluateScanCoverage(
       criticalCount: 0,
       advisoryCount,
       missingSteps: [],
-      headline: "VERIFIED PASS · 0 CRITICAL ISSUES",
+      headline: "0 CRITICAL ISSUES · VERIFIED FUNNEL",
       explanation:
-        "PixelWarden verified your homepage, product page, cookie consent state, and live Add-to-Cart mutation with zero critical GA4 or Meta Pixel defects.",
+        "PixelWarden verified your homepage, cookie consent transitions, live product page, and confirmed Add-to-Cart mutation with 0 critical browser-telemetry issues detected. Note: server-side CAPI responses and paid Thank-You orders cannot be observed by an external crawler — use the Chrome Extension Side Panel or Purchase Reconciliation to verify checkout completion.",
     };
   }
 
@@ -611,7 +611,7 @@ export function evaluateScanCoverage(
       missingSteps,
       headline: "PARTIAL CHECK · NOT FULLY TESTED",
       explanation:
-        "Tracking tags were observed on the loaded pages with zero critical issues so far, but the full product and Add-to-Cart funnel could not be verified automatically. PixelWarden does not issue a green Pass without confirmed cart coverage.",
+        "Tracking tags were observed on loaded pages with 0 critical issues so far, but the automated crawler could not confirm Add-to-Cart (common on custom cart drawers, mandatory variant pickers, or login-gated stores). PixelWarden never issues a green Pass without verified cart coverage — use the free PixelWarden Chrome Extension Side Panel to click through Cart & Checkout directly in your browser for 100% coverage.",
     };
   }
 

@@ -11,6 +11,8 @@ import {
   parseLinkedInRequest,
   validatePriceValue,
   analyzeStage,
+  decodeConsentModeGcd,
+  evaluateConsentCompliance,
   evaluateFunnelIntegrity,
   summarizeMetaEventIdCoverage,
 } from "./parsers.mjs";
@@ -403,4 +405,56 @@ test("Multi-platform parsers extract Google Ads (standard & gateway), Pinterest,
   assert.equal(li.pixelId, "7654321");
   assert.equal(li.event, "Conversion (9988)");
   assert.equal(parseLinkedInRequest("https://px.ads.linkedin.com/collect"), null);
+});
+
+test("decodeConsentModeGcd & evaluateConsentCompliance detect pre-consent violations and stuck-denied states with zero false positives", () => {
+  const denied = decodeConsentModeGcd("13p3p3p3p5");
+  assert.equal(denied.ad_storage, "denied");
+  assert.equal(denied.analytics_storage, "denied");
+
+  const granted = decodeConsentModeGcd("13r3r3r3r5");
+  assert.equal(granted.ad_storage, "granted");
+  assert.equal(granted.analytics_storage, "granted");
+
+  const unset = decodeConsentModeGcd("13l3l3l3l1");
+  assert.equal(unset.ad_storage, "unset");
+
+  // 1. Pre-consent Meta fire + post-consent GA4 stuck denied -> both critical bugs caught
+  const preMeta = [parseMetaRequest("https://www.facebook.com/tr/?id=1122334455&ev=PageView")];
+  const preGa4Granted = parseGA4Request("https://www.google-analytics.com/g/collect?v=2&tid=G-TEST123456&en=page_view&gcd=13t3t3t3t5");
+  const postGa4Stuck = parseGA4Request("https://www.google-analytics.com/g/collect?v=2&tid=G-TEST123456&en=page_view&gcd=13p3p3p3p5");
+  const bad = evaluateConsentCompliance({
+    cmpAccepted: 'button:has-text("Alle akzeptieren")',
+    preConsentGa4: preGa4Granted,
+    preConsentMeta: preMeta,
+    postConsentGa4: postGa4Stuck,
+    pageUrl: "https://shop.example.de/",
+  });
+  assert.ok(bad.criticalBugs.some((b) => b.code === "CONSENT_PRE_ACCEPT_META_FIRED"));
+  assert.ok(bad.criticalBugs.some((b) => b.code === "GA4_CONSENT_STUCK_DENIED"));
+  assert.ok(bad.warnings.some((w) => w.code === "CONSENT_PRE_ACCEPT_GA4_GRANTED"));
+
+  // 2. Properly compliant EU store (no pre-consent Meta, pre-consent GA4 denied, post-consent GA4 granted) -> 0 faults
+  const preGa4Denied = parseGA4Request("https://www.google-analytics.com/g/collect?v=2&tid=G-TEST123456&en=page_view&gcd=13p3p3p3p5");
+  const postGa4Granted = parseGA4Request("https://www.google-analytics.com/g/collect?v=2&tid=G-TEST123456&en=page_view&gcd=13r3r3r3r5");
+  const clean = evaluateConsentCompliance({
+    cmpAccepted: "#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll",
+    preConsentGa4: preGa4Denied,
+    preConsentMeta: [],
+    postConsentGa4: postGa4Granted,
+    pageUrl: "https://clean.example.de/",
+  });
+  assert.equal(clean.criticalBugs.length, 0);
+  assert.equal(clean.warnings.length, 0);
+
+  // 3. Store with no CMP banner -> 0 false positives
+  const noCmp = evaluateConsentCompliance({
+    cmpAccepted: "",
+    preConsentGa4: preGa4Granted,
+    preConsentMeta: preMeta,
+    postConsentGa4: postGa4Stuck,
+    pageUrl: "https://us-store.example.com/",
+  });
+  assert.equal(noCmp.criticalBugs.length, 0);
+  assert.equal(noCmp.warnings.length, 0);
 });

@@ -378,6 +378,44 @@ export function enrichBugWithPlaybook(bug: TelemetryBug): TelemetryBug {
       ],
     };
   }
+  if (bug.code === "CONSENT_PRE_ACCEPT_META_FIRED") {
+    return {
+      ...bug,
+      severity: bug.severity || "critical",
+      plainEnglishImpact:
+        "Meta Pixel dispatched tracking requests before the shopper accepted the cookie consent banner. In EEA/UK jurisdictions, pre-consent ad pixel firing creates GDPR compliance risk and signals broken CMP tag gating.",
+      fixSteps: [
+        "Block fbevents.js and Meta Pixel triggers in GTM or Shopify Customer Privacy until marketing consent is explicitly granted.",
+        "If using Shopify Customer Events, verify the Meta Sales Channel respects Customer Privacy marketing consent rules for EEA/UK regions.",
+        "Re-run a live audit and confirm zero facebook.com/tr requests fire prior to clicking Accept.",
+      ],
+    };
+  }
+  if (bug.code === "CONSENT_PRE_ACCEPT_GA4_GRANTED") {
+    return {
+      ...bug,
+      severity: bug.severity || "warning",
+      plainEnglishImpact:
+        "GA4 sent pre-consent hits with ad_storage or analytics_storage already set to granted before the cookie banner was accepted, indicating Consent Mode v2 defaults are not set to denied prior to consent.",
+      fixSteps: [
+        "Set Consent Mode v2 default state to denied (ad_storage, analytics_storage, ad_user_data, ad_personalization) before gtag/GTM loads.",
+        "Ensure your CMP fires gtag('consent', 'update', ...) only after explicit user acceptance.",
+      ],
+    };
+  }
+  if (bug.code === "GA4_CONSENT_STUCK_DENIED") {
+    return {
+      ...bug,
+      severity: bug.severity || "critical",
+      plainEnglishImpact:
+        "Even after clicking Accept on the cookie consent banner, outbound GA4 hits stayed stuck in denied Consent Mode v2 state (ad_storage & analytics_storage remained denied). Google Analytics and Google Ads lose attributed conversions and remarketing audiences.",
+      fixSteps: [
+        "Verify your CMP (Cookiebot, Usercentrics, OneTrust, Pandectes, Shopify Privacy) actually triggers gtag('consent', 'update', { ad_storage: 'granted', analytics_storage: 'granted', ad_user_data: 'granted', ad_personalization: 'granted' }) upon Accept.",
+        "Inspect the gcd parameter on /g/collect after accepting cookies: storage tokens should flip from denied (p/q/m) to granted (r/t/v).",
+        "Click Retest & Verify Fix after updating your CMP/GTM consent trigger.",
+      ],
+    };
+  }
   if (bug.code === "GA4_MISSING_CONSENT_MODE_V2") {
     return {
       ...bug,
@@ -596,6 +634,21 @@ export function getBugPresentation(bug: TelemetryBug): BugPresentation {
     riskCategory = "Advisory";
     expectedBehavior =
       "Meta ViewContent / AddToCart hits include cd[content_ids] matching your Meta Commerce catalog SKUs.";
+  } else if (code === "CONSENT_PRE_ACCEPT_META_FIRED") {
+    title = "Meta Pixel fired before cookie consent banner was accepted";
+    riskCategory = "Tag Failure";
+    expectedBehavior =
+      "Zero facebook.com/tr requests fire while an unaccepted CMP cookie banner is displayed.";
+  } else if (code === "CONSENT_PRE_ACCEPT_GA4_GRANTED") {
+    title = "GA4 fired with granted storage state before cookie consent was accepted";
+    riskCategory = "Advisory";
+    expectedBehavior =
+      "Consent Mode v2 defaults start in denied state (gcd tokens p/q/m) until the visitor accepts cookies.";
+  } else if (code === "GA4_CONSENT_STUCK_DENIED") {
+    title = "GA4 Consent Mode v2 stayed stuck in denied state after accepting cookies";
+    riskCategory = "Revenue-Breaking";
+    expectedBehavior =
+      "Accepting the cookie banner updates Consent Mode v2 so outbound GA4 gcd tokens flip to granted (r/t/v).";
   } else if (code === "GA4_MISSING_CONSENT_MODE_V2") {
     title = "GA4 requests are missing Google Consent Mode v2 (gcd) signals";
     riskCategory = "Advisory";

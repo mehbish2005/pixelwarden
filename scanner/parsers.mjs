@@ -693,6 +693,109 @@ export function analyzeStage({
 }
 
 /**
+ * Decode Google Consent Mode v2 `gcd` parameter into individual storage states.
+ * Spec format: `13<ad_storage>3<analytics_storage>3<ad_user_data>3<ad_personalization>...`
+ * Letters: p/q/u/m = denied, r/t/n/v = granted, l = unset (no default).
+ */
+export function decodeConsentModeGcd(gcd) {
+  if (!gcd || typeof gcd !== "string") return null;
+  const m = gcd.trim().match(/^1\d([a-z])\d([a-z])\d([a-z])\d([a-z])/i);
+  if (!m) return null;
+  const mapChar = (ch) => {
+    const c = ch.toLowerCase();
+    if (c === "p" || c === "q" || c === "u" || c === "m") return "denied";
+    if (c === "r" || c === "t" || c === "n" || c === "v") return "granted";
+    if (c === "l") return "unset";
+    return "unknown";
+  };
+  return {
+    raw: gcd.trim(),
+    ad_storage: mapChar(m[1]),
+    analytics_storage: mapChar(m[2]),
+    ad_user_data: mapChar(m[3]),
+    ad_personalization: mapChar(m[4]),
+  };
+}
+
+/**
+ * Evaluate pre-consent vs. post-consent Consent Mode v2 & Meta Pixel compliance.
+ * Only triggers when a real CMP cookie banner was actively detected and accepted on the page
+ * (zero false positives on non-CMP / US stores).
+ */
+export function evaluateConsentCompliance({
+  cmpAccepted = "",
+  preConsentGa4 = [],
+  preConsentMeta = [],
+  postConsentGa4 = [],
+  pageUrl = "",
+}) {
+  const criticalBugs = [];
+  const warnings = [];
+  if (!cmpAccepted) return { criticalBugs, warnings };
+
+  // 1. Pre-consent Meta Pixel firing while cookie banner is still unaccepted
+  if (preConsentMeta.length > 0) {
+    const first = preConsentMeta[0];
+    const evNames = [...new Set(preConsentMeta.map((e) => e.event))].slice(0, 3).join(", ");
+    criticalBugs.push({
+      code: "CONSENT_PRE_ACCEPT_META_FIRED",
+      stage: "homepage",
+      url: pageUrl,
+      pixelId: first.pixelId,
+      severity: "critical",
+      detail: `Meta Pixel (${first.pixelId}) fired ${evNames} (${preConsentMeta.length}x) BEFORE cookie consent banner (${cmpAccepted}) was accepted`,
+    });
+  }
+
+  // 2. Pre-consent GA4 firing with ad_storage or analytics_storage already granted
+  const preGrantedGa4 = preConsentGa4.filter((e) => {
+    const dec = decodeConsentModeGcd(e.gcd);
+    if (dec) return dec.ad_storage === "granted" || dec.analytics_storage === "granted";
+    return /^G1(1\d|\d1)$/.test(e.gcs || "");
+  });
+  if (preGrantedGa4.length > 0) {
+    const first = preGrantedGa4[0];
+    const dec = decodeConsentModeGcd(first.gcd);
+    warnings.push({
+      code: "CONSENT_PRE_ACCEPT_GA4_GRANTED",
+      stage: "homepage",
+      url: pageUrl,
+      pixelId: first.tid,
+      severity: "warning",
+      detail: `GA4 (${first.tid}) sent pre-consent hits with granted storage (${
+        dec ? `gcd=${dec.raw}: ad_storage=${dec.ad_storage}, analytics_storage=${dec.analytics_storage}` : `gcs=${first.gcs}`
+      }) before cookie banner (${cmpAccepted}) was accepted`,
+    });
+  }
+
+  // 3. Post-consent GA4 stuck in denied state even after clicking Accept All
+  const postWithGcd = postConsentGa4
+    .map((e) => ({ e, dec: decodeConsentModeGcd(e.gcd) }))
+    .filter((x) => Boolean(x.dec));
+  if (postWithGcd.length > 0) {
+    const anyGranted = postWithGcd.some(
+      ({ dec }) => dec.ad_storage === "granted" || dec.analytics_storage === "granted"
+    );
+    const allDenied = postWithGcd.every(
+      ({ dec }) => dec.ad_storage === "denied" && dec.analytics_storage === "denied"
+    );
+    if (!anyGranted && allDenied) {
+      const sample = postWithGcd[postWithGcd.length - 1];
+      criticalBugs.push({
+        code: "GA4_CONSENT_STUCK_DENIED",
+        stage: "homepage",
+        url: pageUrl,
+        pixelId: sample.e.tid,
+        severity: "critical",
+        detail: `GA4 (${sample.e.tid}) remained stuck in denied Consent Mode v2 state (gcd=${sample.dec.raw}: ad_storage=denied, analytics_storage=denied) even after accepting cookie banner (${cmpAccepted})`,
+      });
+    }
+  }
+
+  return { criticalBugs, warnings };
+}
+
+/**
  * Full-Funnel Post-Flush Integrity Check (Eliminates 5s GA4 Batch-Flush False Positives!)
  * Evaluates dropped dataLayer events & silent Add-to-Cart across ALL events captured on the product page + ATC phase.
  */
