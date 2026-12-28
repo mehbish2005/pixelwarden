@@ -14,14 +14,18 @@ import {
 } from "../src/lib/diagnostics";
 import {
   applyPlanUpgrade,
+  attachScanProofPng,
   claimBillingWebhookEvent,
   createBillingCheckout,
+  createScanRecord,
   extractExactTargetUrl,
   getPartnerPortalData,
+  getScanRecord,
   grantCreatorAccessByUserId,
   lookupUserIdByPaymentId,
   releaseBillingWebhookClaim,
   updateBillingEntitlementStatus,
+  updateScanRecord,
 } from "../src/lib/data";
 import { getLocalSqlite } from "../src/lib/local-sqlite";
 import type { ScanRecord } from "../src/lib/types";
@@ -138,7 +142,162 @@ async function main() {
   const receiptOk = compareRetestAgainstBaseline(baselineCheckoutBug, retestWithCheckout);
   assert.equal(receiptOk.status, "resolved", "Checkout defect resolves ONLY when checkout is actually re-verified");
   assert.equal(receiptOk.resolvedBugs.length, 1);
-  console.log("✔ 3. Stage-verified Fix Receipts keep checkout defects open when checkout is skipped");
+
+  // 3b. P0 Regression Gate: Checkout reached with UNRESPONDED (`attempted`) checkout event MUST NOT pass or resolve Fix Receipt!
+  const retestAttemptedCheckout: ScanRecord = {
+    ...retestWithCheckout,
+    id: "rpt_retest_attempted",
+    summary: {
+      ...missingMetaAtcScan.summary!,
+      checkoutConfirmed: true,
+      eventMatrix: [
+        {
+          stage: "homepage",
+          action: "Page load",
+          destination: "GA4",
+          pixelId: "G-TEST1234",
+          expectedEvent: "page_view",
+          status: "verified",
+          httpStatus: 204,
+          deliveryState: "endpoint_accepted",
+          evidence: "1x collector responded (HTTP 204)",
+        },
+        {
+          stage: "add_to_cart",
+          action: "Cart confirmed (network:/cart/add.js)",
+          destination: "GA4",
+          pixelId: "G-TEST1234",
+          expectedEvent: "add_to_cart",
+          status: "verified",
+          httpStatus: 204,
+          deliveryState: "endpoint_accepted",
+          evidence: "1x collector responded (HTTP 204)",
+        },
+        {
+          stage: "checkout",
+          action: "Checkout reached (route:/checkout)",
+          destination: "Meta Pixel",
+          pixelId: "123456789",
+          expectedEvent: "InitiateCheckout",
+          status: "attempted",
+          httpStatus: null,
+          deliveryState: "attempted",
+          evidence: "1x request sent (no HTTP response confirmed)",
+        },
+      ],
+    },
+  };
+  const covAttemptedCo = evaluateScanCoverage(retestAttemptedCheckout);
+  assert.equal(covAttemptedCo.verdict, "partial", "Unresponded checkout hit MUST NOT produce pass/Full funnel verified");
+  assert.ok(!/FULL FUNNEL VERIFIED/i.test(covAttemptedCo.headline));
+  const receiptAttemptedCo = compareRetestAgainstBaseline(baselineCheckoutBug, retestAttemptedCheckout);
+  assert.equal(receiptAttemptedCo.status, "inconclusive", "Unresponded checkout hit MUST keep prior checkout defect open");
+  assert.equal(receiptAttemptedCo.unverifiedBugs.length, 1);
+  assert.equal(receiptAttemptedCo.resolvedBugs.length, 0);
+
+  // 3c. P0 Regression Gate: /checkout returning HTTP 404 MUST NOT produce Full funnel verified or close checkout defect!
+  const retest404Checkout: ScanRecord = {
+    ...retestSkippedCheckout,
+    id: "rpt_retest_404",
+    summary: {
+      ...missingMetaAtcScan.summary!,
+      checkoutConfirmed: false,
+      checkoutHttpStatus: 404,
+      checkoutMethod: "Checkout route returned HTTP 404",
+      eventMatrix: [
+        {
+          stage: "homepage",
+          action: "Page load",
+          destination: "GA4",
+          pixelId: "G-TEST1234",
+          expectedEvent: "page_view",
+          status: "verified",
+          httpStatus: 204,
+          deliveryState: "endpoint_accepted",
+          evidence: "1x collector responded (HTTP 204)",
+        },
+        {
+          stage: "add_to_cart",
+          action: "Cart confirmed (network:/cart/add.js)",
+          destination: "GA4",
+          pixelId: "G-TEST1234",
+          expectedEvent: "add_to_cart",
+          status: "verified",
+          httpStatus: 204,
+          deliveryState: "endpoint_accepted",
+          evidence: "1x collector responded (HTTP 204)",
+        },
+        {
+          stage: "checkout",
+          action: "Initiate checkout",
+          destination: "Checkout Step",
+          pixelId: "",
+          expectedEvent: "begin_checkout / InitiateCheckout",
+          status: "not_tested",
+          httpStatus: 404,
+          deliveryState: "failed",
+          evidence: "Checkout route failed with HTTP 404 (checkout page did not load).",
+        },
+      ],
+    },
+  };
+  const cov404Co = evaluateScanCoverage(retest404Checkout);
+  assert.equal(cov404Co.verdict, "partial", "/checkout HTTP 404 MUST downgrade verdict to partial");
+  assert.match(cov404Co.headline, /CHECKOUT FAILED TO LOAD/i);
+  const receipt404Co = compareRetestAgainstBaseline(baselineCheckoutBug, retest404Checkout);
+  assert.equal(receipt404Co.status, "inconclusive");
+  assert.equal(receipt404Co.unverifiedBugs.length, 1);
+
+  // 3d. P0 Regression Gate: Missing homepage page_view or 302-only redirect MUST NOT produce pass!
+  const missingHomeMatrixScan: ScanRecord = {
+    ...retestWithCheckout,
+    id: "rpt_home_missing",
+    summary: {
+      ...missingMetaAtcScan.summary!,
+      checkoutConfirmed: true,
+      eventMatrix: [
+        {
+          stage: "homepage",
+          action: "Page load",
+          destination: "GA4",
+          pixelId: "G-TEST1234",
+          expectedEvent: "page_view",
+          status: "missing",
+          httpStatus: null,
+          deliveryState: "not_observed",
+          evidence: "Not observed in browser network capture",
+        },
+        {
+          stage: "add_to_cart",
+          action: "Cart confirmed",
+          destination: "GA4",
+          pixelId: "G-TEST1234",
+          expectedEvent: "add_to_cart",
+          status: "verified",
+          httpStatus: 204,
+          deliveryState: "endpoint_accepted",
+          evidence: "1x collector responded (HTTP 204)",
+        },
+        {
+          stage: "checkout",
+          action: "Checkout reached",
+          destination: "GA4",
+          pixelId: "G-TEST1234",
+          expectedEvent: "begin_checkout",
+          status: "verified",
+          httpStatus: 204,
+          deliveryState: "endpoint_accepted",
+          evidence: "1x collector responded (HTTP 204)",
+        },
+      ],
+    },
+  };
+  assert.equal(
+    evaluateScanCoverage(missingHomeMatrixScan).verdict,
+    "partial",
+    "Missing homepage page_view row MUST prevent Full funnel verified"
+  );
+  console.log("✔ 3. Stage-verified Fix Receipts & Coverage gate block 404 checkout, unresponded hits & missing homepage signals");
 
   // 4. Exact Target URL / Shopify Draft Theme Preview preservation
   assert.equal(extractExactTargetUrl("allbirds.com"), null);
@@ -268,7 +427,99 @@ async function main() {
     assert.equal(creator?.creator_grant, true);
     assert.equal(creator?.current_period_end, null);
 
-    console.log("✔ 5. Billing hardening, payment-only refund, Partner Ledger separation & Creator Grant all verified!");
+    // 5f. P0 Regression Gate: Async Phase-2 Proof PNG upload MUST preserve summary, eventMatrix, bugs & completed_at across repeat calls!
+    const createdScan = await createScanRecord({
+      domain: "proof-preserve.example.com",
+      userId: uid,
+      storeId: null,
+    });
+    const fullSummary = {
+      ...missingMetaAtcScan.summary!,
+      checkoutConfirmed: true,
+      eventMatrix: [
+        {
+          stage: "homepage",
+          action: "Page load",
+          destination: "GA4",
+          pixelId: "G-PROOF1234",
+          expectedEvent: "page_view",
+          status: "verified" as const,
+          httpStatus: 204,
+          deliveryState: "endpoint_accepted" as const,
+          evidence: "1x collector responded (HTTP 204)",
+        },
+        {
+          stage: "product_page",
+          action: "Product page view",
+          destination: "GA4",
+          pixelId: "G-PROOF1234",
+          expectedEvent: "view_item",
+          status: "verified" as const,
+          httpStatus: 204,
+          deliveryState: "endpoint_accepted" as const,
+          evidence: "1x collector responded (HTTP 204)",
+        },
+        {
+          stage: "add_to_cart",
+          action: "Cart confirmed",
+          destination: "GA4",
+          pixelId: "G-PROOF1234",
+          expectedEvent: "add_to_cart",
+          status: "verified" as const,
+          httpStatus: 204,
+          deliveryState: "endpoint_accepted" as const,
+          evidence: "2x collector responded (HTTP 204)",
+        },
+        {
+          stage: "checkout",
+          action: "Checkout reached",
+          destination: "GA4",
+          pixelId: "G-PROOF1234",
+          expectedEvent: "begin_checkout",
+          status: "verified" as const,
+          httpStatus: 204,
+          deliveryState: "endpoint_accepted" as const,
+          evidence: "1x collector responded (HTTP 204)",
+        },
+      ],
+    };
+    const criticalBug = {
+      code: "GA4_DUPLICATE_ADD_TO_CART",
+      stage: "add_to_cart",
+      url: "https://proof-preserve.example.com/products/mug",
+      pixelId: "G-PROOF1234",
+      severity: "critical" as const,
+      detail: "GA4 fired add_to_cart 2x on a single cart click",
+    };
+    await updateScanRecord(createdScan.id, {
+      status: "completed",
+      bugCount: 1,
+      summary: fullSummary,
+      bugs: [criticalBug],
+      proofPngUrl: null,
+      domain: "proof-preserve.example.com",
+    });
+    const beforeProof = await getScanRecord(createdScan.id);
+    assert.ok(beforeProof && beforeProof.completed_at);
+    const originalCompletedAt = beforeProof.completed_at;
+
+    // Attach Proof PNG TWICE (simulating webhook retry / repeat upload)
+    await attachScanProofPng(createdScan.id, `/api/proof/${createdScan.id}?v=1`);
+    await attachScanProofPng(createdScan.id, `/api/proof/${createdScan.id}?v=2`);
+
+    const afterProof = await getScanRecord(createdScan.id);
+    assert.ok(afterProof);
+    assert.equal(afterProof.proof_png_url, `/api/proof/${createdScan.id}?v=2`);
+    assert.equal(afterProof.status, "completed");
+    assert.equal(afterProof.bug_count, 1, "Repeat proof PNG upload MUST NOT zero out bug_count");
+    assert.equal(afterProof.bugs.length, 1, "Repeat proof PNG upload MUST NOT erase findings");
+    assert.equal(afterProof.bugs[0].code, "GA4_DUPLICATE_ADD_TO_CART");
+    assert.equal(afterProof.summary?.eventMatrix?.length, 4, "Repeat proof PNG upload MUST preserve all 4 eventMatrix rows");
+    assert.equal(afterProof.completed_at, originalCompletedAt, "Repeat proof PNG upload MUST preserve completed_at timestamp");
+
+    db.prepare("DELETE FROM scans WHERE id = ?").run(createdScan.id);
+
+    console.log("✔ 5. Billing hardening, payment-only refund, Partner Ledger, Creator Grant & Proof PNG preservation all verified!");
   } finally {
     // Clean up temporary QA test rows cleanly
     db.prepare("DELETE FROM partner_referrals WHERE partner_code = ?").run(partnerCode);

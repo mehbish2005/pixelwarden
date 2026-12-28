@@ -646,3 +646,54 @@ test("validateCartApiResponse confirms Shopify /cart/add.js 200 and rejects Grap
   assert.equal(gqlOk.confirmed, true);
   assert.equal(gqlOk.rejected, false);
 });
+
+test("buildEventVerificationMatrix enforces stage/action scoping, rejects 302 redirect without terminal 2xx, and records checkout HTTP 404", () => {
+  // 1. Product-page page_view MUST NOT verify homepage row!
+  const prodPv = parseGA4Request(
+    "https://www.google-analytics.com/g/collect?v=2&tid=G-SCOPED1111&en=page_view&dl=https%3A%2F%2Fshop.example%2Fproducts%2Fshirt"
+  );
+  prodPv[0].stage = "product_page";
+  prodPv[0].actionId = "nav_prod_1";
+  prodPv[0].httpStatus = 204;
+  prodPv[0].deliveryState = "endpoint_accepted";
+
+  // 2. Collector HTTP 302 redirect WITHOUT terminal 2xx MUST stay `attempted` (NEVER `verified`)!
+  const redir302 = parseGA4Request(
+    "https://collect.example.com/g/collect?v=2&tid=G-SCOPED1111&en=add_to_cart&epn.value=45&cu=USD"
+  );
+  redir302[0].stage = "add_to_cart";
+  redir302[0].actionId = "act_cart_1";
+  redir302[0].httpStatus = 302;
+  redir302[0].redirectStatus = 302;
+  redir302[0].deliveryState = "attempted";
+
+  const matrix = buildEventVerificationMatrix({
+    siteType: "ecommerce",
+    ga4Events: [...prodPv, ...redir302],
+    metaEvents: [],
+    ga4Ids: ["G-SCOPED1111"],
+    metaIds: [],
+    homeActionId: "nav_home_1",
+    productFound: true,
+    productActionId: "nav_prod_1",
+    atcConfirmed: true,
+    atcMethod: "network:/cart/add.js",
+    atcActionId: "act_cart_1",
+    checkoutConfirmed: false,
+    checkoutHttpStatus: 404,
+    checkoutMethod: "Checkout route returned HTTP 404",
+  });
+
+  const homeRow = matrix.find((r) => r.stage === "homepage" && r.pixelId === "G-SCOPED1111");
+  assert.equal(homeRow?.status, "missing", "Product-page page_view MUST NEVER verify homepage row");
+
+  const cartRow = matrix.find((r) => r.stage === "add_to_cart" && r.pixelId === "G-SCOPED1111");
+  assert.equal(cartRow?.status, "attempted", "HTTP 302 without terminal 2xx MUST stay attempted");
+  assert.equal(cartRow?.httpStatus, 302);
+  assert.match(cartRow?.evidence || "", /redirected.*HTTP 302/i);
+
+  const coRow = matrix.find((r) => r.stage === "checkout");
+  assert.equal(coRow?.status, "not_tested");
+  assert.equal(coRow?.httpStatus, 404);
+  assert.match(coRow?.evidence || "", /HTTP 404/i);
+});

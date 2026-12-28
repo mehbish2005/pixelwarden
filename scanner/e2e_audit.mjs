@@ -590,6 +590,370 @@ test("Enterprise Real-Chromium E2E Audit: 7 production & planted-fault storefron
         server.close();
       }
     });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 10 (P0): /checkout returns HTTP 404 -> MUST NOT confirm checkout!
+    // -------------------------------------------------------------------------
+    await t.test("10. Seeded P0 fault: /checkout returning HTTP 404 MUST keep checkoutConfirmed=false and record checkoutHttpStatus=404", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 101, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/checkout") {
+          res.writeHead(404, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><head><title>404 Not Found</title></head><body><h1>404 Page Not Found</h1></body></html>`);
+          return;
+        }
+        if (u.pathname === "/products/broken-checkout") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'co404.myshopify.com' };</script>
+            <main>
+              <form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form>
+              <a id="co-link" href="/checkout" style="display:none;">Proceed to Checkout</a>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-CO4040000&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-CO4040000&en=add_to_cart&epn.value=75&cu=USD&gcd=13r3r3r3r5');
+                document.getElementById('co-link').style.display = 'inline-block';
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'co404.myshopify.com' };</script>
+          <main><a href="/products/broken-checkout">Broken Checkout $75.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-CO4040000&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture10", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.atcConfirmed, true);
+        assert.equal(res.checkoutConfirmed, false, "/checkout HTTP 404 MUST NEVER confirm checkout");
+        assert.equal(res.checkoutHttpStatus, 404);
+        assert.match(res.checkoutMethod, /HTTP 404/i);
+        assert.ok(res.eventMatrix.some((r) => r.stage === "checkout" && r.status === "not_tested" && r.httpStatus === 404));
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 11 (P0): Collector HTTP 302 redirect (without terminal 2xx vs with terminal 204)
+    // -------------------------------------------------------------------------
+    await t.test("11. Seeded P0 fault: Collector HTTP 302 stays attempted without terminal 2xx, and becomes verified on 302->204 without double counting", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          const tid = u.searchParams.get("tid");
+          if (tid === "G-REDIR302A") {
+            // Bare HTTP 302 with NO Location (browser cannot reach a terminal 2xx)
+            res.writeHead(302);
+            res.end();
+            return;
+          }
+          if (tid === "G-REDIR204B") {
+            // HTTP 302 redirecting to terminal HTTP 204
+            res.writeHead(302, { Location: "/collect-terminal-ok" });
+            res.end();
+            return;
+          }
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/collect-terminal-ok") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/about") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body><h1>About</h1></body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <nav><a href="/about">About</a></nav>
+          <script>
+            fetch('/g/collect?v=2&tid=G-REDIR302A&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+            fetch('/g/collect?v=2&tid=G-REDIR204B&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+          </script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture11", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        const row302 = res.eventMatrix.find((r) => r.stage === "homepage" && r.pixelId === "G-REDIR302A");
+        const row204 = res.eventMatrix.find((r) => r.stage === "homepage" && r.pixelId === "G-REDIR204B");
+        assert.equal(row302?.status, "attempted", "Bare 302 redirect MUST stay attempted (never verified)");
+        assert.equal(row302?.httpStatus, 302);
+        assert.equal(row204?.status, "verified", "302->204 redirect MUST resolve to verified");
+        assert.equal(row204?.httpStatus, 204);
+        assert.equal(res.ga4HitCount, 1, "Only the terminal 204 hit should count as accepted (and never double-counted)");
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 12 (P0): Product-page page_view MUST NOT verify missing Homepage page_view
+    // -------------------------------------------------------------------------
+    await t.test("12. Seeded P0 fault: Product-page page_view MUST NOT satisfy Homepage page_view row when homepage fired 0 hits", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/products/scoped-sku") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'scope.myshopify.com' };</script>
+            <main><h1>Scoped SKU $50</h1></main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-HOME00000&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              fetch('/g/collect?v=2&tid=G-HOME00000&en=view_item&epn.value=50&cu=USD&gcd=13r3r3r3r5');
+            </script>
+          </body></html>`);
+          return;
+        }
+        // Homepage fires ZERO page_view beacons!
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'scope.myshopify.com' };</script>
+          <main><a href="/products/scoped-sku">Scoped SKU $50.00</a></main>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture12", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        const homeRow = res.eventMatrix.find((r) => r.stage === "homepage" && r.pixelId === "G-HOME00000");
+        const prodRow = res.eventMatrix.find((r) => r.stage === "product_page" && r.pixelId === "G-HOME00000");
+        assert.equal(homeRow?.status, "missing", "Homepage row MUST stay missing when page_view only fired on product page");
+        assert.equal(prodRow?.status, "verified");
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 13 (P1): +4.0s delayed duplicate add_to_cart hit MUST be caught
+    // -------------------------------------------------------------------------
+    await t.test("13. Seeded P1 fault: Cart duplicate hold catches a +4.0s delayed duplicate add_to_cart hit", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 131, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/products/dup-4s") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'dup4s.myshopify.com' };</script>
+            <main><form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form></main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-DUP400000&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-DUP400000&en=add_to_cart&epn.value=42&cu=USD&gcd=13r3r3r3r5');
+                setTimeout(() => {
+                  fetch('/g/collect?v=2&tid=G-DUP400000&en=add_to_cart&epn.value=42&cu=USD&gcd=13r3r3r3r5');
+                }, 4000);
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'dup4s.myshopify.com' };</script>
+          <main><a href="/products/dup-4s">Dup 4s $42.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-DUP400000&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture13", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.atcConfirmed, true);
+        assert.ok(
+          res.criticalBugs.some((b) => b.code === "GA4_DUPLICATE_ADD_TO_CART" && b.pixelId === "G-DUP400000"),
+          "Scanner MUST catch +4.0s delayed duplicate add_to_cart hit"
+        );
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 14 (P1): +3.0s delayed checkout begin_checkout hit MUST be caught
+    // -------------------------------------------------------------------------
+    await t.test("14. Seeded P1 timing: Checkout observation window catches a +3.0s delayed begin_checkout hit cleanly", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 141, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/checkouts/c/delayed-3s") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <h1>Checkout</h1>
+            <script>
+              setTimeout(() => {
+                fetch('/g/collect?v=2&tid=G-CO3000000&en=begin_checkout&epn.value=120&cu=USD&gcd=13r3r3r3r5');
+              }, 3000);
+            </script>
+          </body></html>`);
+          return;
+        }
+        if (u.pathname === "/products/co-3s") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'co3s.myshopify.com' };</script>
+            <main>
+              <form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form>
+              <a id="co-link" href="/checkouts/c/delayed-3s" style="display:none;">Proceed to Checkout</a>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-CO3000000&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-CO3000000&en=add_to_cart&epn.value=120&cu=USD&gcd=13r3r3r3r5');
+                document.getElementById('co-link').style.display = 'inline-block';
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'co3s.myshopify.com' };</script>
+          <main><a href="/products/co-3s">Delayed Checkout $120.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-CO3000000&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture14", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.checkoutConfirmed, true);
+        const coRow = res.eventMatrix.find((r) => r.stage === "checkout" && r.pixelId === "G-CO3000000");
+        assert.equal(coRow?.status, "verified", "+3.0s delayed begin_checkout hit MUST be captured and verified");
+        assert.equal(res.warnings.some((w) => w.code === "GA4_BEGIN_CHECKOUT_NOT_FIRING"), false);
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 15 (P1): 1.4s delayed post-accept consent update on 2nd GA4 property
+    // -------------------------------------------------------------------------
+    await t.test("15. Seeded P1 timing: Post-CMP wait captures 1.4s delayed consent update on second GA4 property with 0 false positives", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/about") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body><h1>About</h1>
+            <script>
+              fetch('/g/collect?v=2&tid=G-CMPFAST111&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              fetch('/g/collect?v=2&tid=G-CMPSLOW222&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <nav><a href="/about">About</a></nav>
+          <div id="cmp"><button id="accept-all">Accept All</button></div>
+          <script>
+            fetch('/g/collect?v=2&tid=G-CMPFAST111&en=page_view&gcd=13p3p3p3p5&dl=' + encodeURIComponent(location.href));
+            fetch('/g/collect?v=2&tid=G-CMPSLOW222&en=page_view&gcd=13p3p3p3p5&dl=' + encodeURIComponent(location.href));
+            document.getElementById('accept-all').addEventListener('click', () => {
+              document.getElementById('cmp').style.display = 'none';
+              // Prop 1 updates immediately (80ms)
+              setTimeout(() => {
+                fetch('/g/collect?v=2&tid=G-CMPFAST111&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              }, 80);
+              // Prop 2 updates 1,400ms after accept!
+              setTimeout(() => {
+                fetch('/g/collect?v=2&tid=G-CMPSLOW222&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              }, 1400);
+            });
+          </script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture15", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.ok(res.consentAccepted.includes("Accept All"));
+        assert.equal(
+          res.criticalBugs.some((b) => b.code === "GA4_CONSENT_NO_POST_ACCEPT_UPDATE"),
+          false,
+          `1.4s delayed post-accept update on Prop 2 MUST NOT trigger GA4_CONSENT_NO_POST_ACCEPT_UPDATE; got: ${JSON.stringify(res.criticalBugs)}`
+        );
+        assert.equal(res.criticalBugCount, 0);
+      } finally {
+        server.close();
+      }
+    });
   } finally {
     await browser.close();
   }

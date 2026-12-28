@@ -290,11 +290,40 @@ export interface RetestReceiptComparison {
   durationLabel: string;
 }
 
+function getMatchingMatrixRows(
+  summary: ScanSummary,
+  stageName: string,
+  code: string,
+  pixelId?: string
+) {
+  const matrix = Array.isArray(summary.eventMatrix) ? summary.eventMatrix : [];
+  if (matrix.length === 0) return null;
+
+  const stageRows = matrix.filter(
+    (r) =>
+      r.stage === stageName &&
+      (r.destination === "GA4" || r.destination === "Meta Pixel")
+  );
+
+  if (pixelId) {
+    const upper = pixelId.toUpperCase();
+    return stageRows.filter((r) => (r.pixelId || "").toUpperCase() === upper);
+  }
+  if (code.startsWith("META_")) {
+    return stageRows.filter((r) => r.destination === "Meta Pixel");
+  }
+  if (code.startsWith("GA4_") || code.startsWith("DATALAYER_")) {
+    return stageRows.filter((r) => r.destination === "GA4");
+  }
+  return stageRows;
+}
+
 /**
- * Strict Stage-Specific Evidence Gate for Retest Fix Receipts:
+ * Strict Stage-Specific Evidence Gate for Retest Fix Receipts & Recovery Alerts:
  * A prior defect may ONLY be marked resolved when the retest actually reached and exercised
- * the exact funnel stage, destination, and consent context where the defect occurred.
- * Example: a prior checkout defect stays open (`unverifiedBugs`) if the retest never reached checkout.
+ * the exact funnel stage, destination, and consent context where the defect occurred AND
+ * received a confirmed terminal HTTP 2xx collector response (never closing on `attempted`,
+ * redirect-only 302, HTTP 404 checkout, missing, or skipped stages!).
  */
 export function didRetestVerifyBugStage(
   retest: Pick<ScanRecord, "domain" | "status" | "summary" | "bugs" | "bug_count">,
@@ -307,9 +336,19 @@ export function didRetestVerifyBugStage(
   const cov = evaluateScanCoverage(retest);
   const code = String(bug.code || "").toUpperCase();
   const stage = String(bug.stage || "").toLowerCase();
+  const matrix = Array.isArray(summary.eventMatrix) ? summary.eventMatrix : [];
+  const hasMatrix = matrix.length > 0;
 
-  // Baseline pixel missing -> must observe THAT exact pixel ID accepting hits again
+  // Baseline pixel missing -> must observe THAT exact pixel ID accepting terminal 2xx hits again
   if (code === "EXPECTED_GA4_PIXEL_MISSING") {
+    if (hasMatrix) {
+      const rows = matrix.filter(
+        (r) =>
+          r.destination === "GA4" &&
+          (!bug.pixelId || r.pixelId.toUpperCase() === bug.pixelId.toUpperCase())
+      );
+      return rows.some((r) => r.status === "verified");
+    }
     if (!bug.pixelId) return summary.ga4HitCount > 0;
     return (
       summary.ga4HitCount > 0 &&
@@ -317,13 +356,34 @@ export function didRetestVerifyBugStage(
     );
   }
   if (code === "EXPECTED_META_PIXEL_MISSING") {
+    if (hasMatrix) {
+      const rows = matrix.filter(
+        (r) =>
+          r.destination === "Meta Pixel" &&
+          (!bug.pixelId || r.pixelId === bug.pixelId)
+      );
+      return rows.some((r) => r.status === "verified");
+    }
     if (!bug.pixelId) return summary.metaHitCount > 0;
     return summary.metaHitCount > 0 && summary.metaIds.includes(bug.pixelId);
   }
 
-  // Collector HTTP errors -> must have 0 failed collector hits and live accepted hits
+  // Collector HTTP errors -> must have 0 failed collector hits and verified terminal 2xx hits
   if (code === "COLLECTOR_HTTP_ERROR") {
-    return (summary.failedCollectorHitCount || 0) === 0 && cov.primaryPixelsDetected;
+    if ((summary.failedCollectorHitCount || 0) !== 0) return false;
+    if (hasMatrix) {
+      const relevant = matrix.filter(
+        (r) =>
+          (r.destination === "GA4" || r.destination === "Meta Pixel") &&
+          (!bug.pixelId || r.pixelId.toUpperCase() === bug.pixelId.toUpperCase())
+      );
+      if (relevant.length === 0) return false;
+      return (
+        relevant.every((r) => r.status !== "failed") &&
+        relevant.some((r) => r.status === "verified")
+      );
+    }
+    return cov.primaryPixelsDetected;
   }
 
   // Consent Mode v2 / pre-consent bugs -> must actually detect & evaluate a CMP banner
@@ -332,7 +392,7 @@ export function didRetestVerifyBugStage(
     return Boolean(cmp && !/no blocking cmp/i.test(cmp));
   }
 
-  // Checkout bugs -> MUST have actually confirmed checkout initiation on the retest!
+  // Checkout bugs -> MUST have actually confirmed checkout load (HTTP 2xx) AND verified checkout event!
   if (
     stage.includes("checkout") ||
     code.includes("CHECKOUT") ||
@@ -340,36 +400,57 @@ export function didRetestVerifyBugStage(
     code.includes("INITIATECHECKOUT")
   ) {
     if (!summary.checkoutConfirmed) return false;
+    if (typeof summary.checkoutHttpStatus === "number" && summary.checkoutHttpStatus >= 400) {
+      return false;
+    }
+    const matching = getMatchingMatrixRows(summary, "checkout", code, bug.pixelId);
+    if (matching !== null) {
+      return matching.length > 0 && matching.every((r) => r.status === "verified");
+    }
     if (code.startsWith("META_")) return summary.metaHitCount > 0;
     if (code.startsWith("GA4_") || code.startsWith("DATALAYER_")) return summary.ga4HitCount > 0;
     return cov.primaryPixelsDetected;
   }
 
-  // Cart / AddToCart bugs -> MUST confirm product page + cart mutation + relevant pixel family
+  // Cart / AddToCart bugs -> MUST confirm product page + cart mutation + verified add_to_cart/AddToCart row
   if (
     stage.includes("add_to_cart") ||
     code.includes("ADDTOCART") ||
     code.includes("ADD_TO_CART")
   ) {
     if (!cov.productPageVerified || !cov.cartMutationVerified) return false;
+    const matching = getMatchingMatrixRows(summary, "add_to_cart", code, bug.pixelId);
+    if (matching !== null) {
+      return matching.length > 0 && matching.every((r) => r.status === "verified");
+    }
     if (code.startsWith("META_")) return summary.metaHitCount > 0;
     if (code.startsWith("GA4_") || code.startsWith("DATALAYER_")) return summary.ga4HitCount > 0;
     return cov.primaryPixelsDetected;
   }
 
-  // Product page / ViewContent / view_item bugs -> MUST verify product page + relevant tag
+  // Product page / ViewContent / view_item bugs -> MUST verify product page + verified view_item/ViewContent row
   if (
     stage.includes("product") ||
     code.includes("VIEWCONTENT") ||
     code.includes("VIEW_ITEM")
   ) {
     if (!cov.productPageVerified) return false;
+    const matching = getMatchingMatrixRows(summary, "product_page", code, bug.pixelId);
+    if (matching !== null) {
+      return matching.length > 0 && matching.every((r) => r.status === "verified");
+    }
     if (code.startsWith("META_")) return summary.metaHitCount > 0;
     if (code.startsWith("GA4_") || code.startsWith("DATALAYER_")) return summary.ga4HitCount > 0;
     return cov.primaryPixelsDetected;
   }
 
-  // Homepage / PageView / GTM bugs -> require loaded page + relevant tag active
+  // Homepage / PageView / GTM bugs -> require loaded page + verified homepage event row
+  if (hasMatrix) {
+    const matching = getMatchingMatrixRows(summary, "homepage", code, bug.pixelId);
+    if (matching && matching.length > 0) {
+      return cov.homepageLoaded && matching.every((r) => r.status === "verified");
+    }
+  }
   if (code.startsWith("META_")) return cov.homepageLoaded && summary.metaHitCount > 0;
   if (code.startsWith("GA4_")) return cov.homepageLoaded && summary.ga4HitCount > 0;
   return cov.homepageLoaded && cov.pixelsDetected;
@@ -529,7 +610,31 @@ export function evaluateScanCoverage(
       (summary.linkedinHitCount || 0)
     : 0;
 
-  const primaryPixelsDetected = primaryTagHitCount > 0;
+  const matrix = Array.isArray(summary?.eventMatrix) ? summary.eventMatrix : [];
+  const hasMatrix = matrix.length > 0;
+  const primaryMatrixRows = matrix.filter(
+    (r) => r.destination === "GA4" || r.destination === "Meta Pixel"
+  );
+  const homepageMatrixRows = primaryMatrixRows.filter((r) => r.stage === "homepage");
+  const productMatrixRows = primaryMatrixRows.filter((r) => r.stage === "product_page");
+  const cartMatrixRows = primaryMatrixRows.filter((r) => r.stage === "add_to_cart");
+  const checkoutMatrixRows = primaryMatrixRows.filter((r) => r.stage === "checkout");
+
+  const unconfirmedHomepageRows = homepageMatrixRows.filter((r) => r.status !== "verified");
+  const unconfirmedProductRows = productMatrixRows.filter(
+    (r) => r.status === "attempted" || r.status === "failed"
+  );
+  const unconfirmedCartRows = cartMatrixRows.filter((r) => r.status !== "verified");
+  const unconfirmedCheckoutRows = checkoutMatrixRows.filter((r) => r.status !== "verified");
+
+  const matrixHasVerifiedPrimary = primaryMatrixRows.some((r) => r.status === "verified");
+  const primaryPixelsDetected = Boolean(
+    primaryTagHitCount > 0 &&
+      (!hasMatrix ||
+        primaryMatrixRows.length === 0 ||
+        matrixHasVerifiedPrimary ||
+        (summary?.tiktokHitCount || 0) > 0)
+  );
   const pixelsDetected = Boolean(
     summary &&
       (totalTagHitCount > 0 ||
@@ -550,14 +655,31 @@ export function evaluateScanCoverage(
   );
   const secondaryPageVerified = Boolean(summary?.secondaryPageVerified);
   const cartMutationVerified = Boolean(summary?.atcConfirmed);
-  const checkoutInitiated = Boolean(summary?.checkoutConfirmed);
+  const checkoutHttpFailed = Boolean(
+    (typeof summary?.checkoutHttpStatus === "number" && summary.checkoutHttpStatus >= 400) ||
+      /returned HTTP [45]\d\d/i.test(String(summary?.checkoutMethod || ""))
+  );
+  const checkoutInitiated = Boolean(summary?.checkoutConfirmed) && !checkoutHttpFailed;
 
   const missingCartSignals = advisoryBugs.filter(
     (b) =>
       b.code === "GA4_ADD_TO_CART_NOT_FIRING" ||
       b.code === "META_ADD_TO_CART_NOT_FIRING"
   );
-  const hasMissingCartSignal = missingCartSignals.length > 0;
+  const missingCheckoutSignals = advisoryBugs.filter(
+    (b) =>
+      b.code === "GA4_BEGIN_CHECKOUT_NOT_FIRING" ||
+      b.code === "META_INITIATECHECKOUT_NOT_FIRING"
+  );
+  const hasMissingCartSignal = missingCartSignals.length > 0 || unconfirmedCartRows.length > 0;
+  const hasUnconfirmedHomepageSignal = unconfirmedHomepageRows.length > 0;
+  const hasUnconfirmedProductSignal = unconfirmedProductRows.length > 0;
+  const hasUnconfirmedCheckoutSignal =
+    checkoutInitiated &&
+    (missingCheckoutSignals.length > 0 ||
+      unconfirmedCheckoutRows.length > 0 ||
+      (checkoutMatrixRows.length > 0 && !checkoutMatrixRows.some((r) => r.status === "verified")));
+  const checkoutEventsVerified = checkoutInitiated && !hasUnconfirmedCheckoutSignal;
 
   if (botBlocked) {
     return {
@@ -595,14 +717,43 @@ export function evaluateScanCoverage(
       "Only secondary ad/retention beacons fired (0 accepted GA4, Meta Pixel, or TikTok hits)"
     );
   }
+  const formatUnconfirmedRow = (r: {
+    destination: string;
+    expectedEvent: string;
+    pixelId: string;
+    status: string;
+    evidence: string;
+  }) =>
+    `${r.destination} ${r.expectedEvent}${r.pixelId ? ` (${r.pixelId})` : ""}: ${
+      r.status === "attempted"
+        ? r.evidence || "request sent without confirmed terminal 2xx response"
+        : r.status === "failed"
+          ? r.evidence || "collector returned an error"
+          : "not observed"
+    }`;
+
+  if (hasUnconfirmedHomepageSignal) {
+    missingSteps.push(
+      `Homepage signal unconfirmed — ${unconfirmedHomepageRows.map(formatUnconfirmedRow).join("; ")}`
+    );
+  }
   if (siteType === "website") {
     if (!secondaryPageVerified) {
       missingSteps.push("Secondary internal page navigation was not verified");
     }
   } else {
     if (!productPageVerified) missingSteps.push("No ecommerce product page URL discovered");
+    if (hasUnconfirmedProductSignal) {
+      missingSteps.push(
+        `Product page signal unconfirmed — ${unconfirmedProductRows.map(formatUnconfirmedRow).join("; ")}`
+      );
+    }
     if (!cartMutationVerified) missingSteps.push("Add-to-Cart mutation was not confirmed");
-    if (hasMissingCartSignal) {
+    if (unconfirmedCartRows.length > 0) {
+      missingSteps.push(
+        `Cart signal unconfirmed — ${unconfirmedCartRows.map(formatUnconfirmedRow).join("; ")}`
+      );
+    } else if (missingCartSignals.length > 0) {
       missingSteps.push(
         missingCartSignals
           .map((m) =>
@@ -613,8 +764,29 @@ export function evaluateScanCoverage(
           .join("; ")
       );
     }
-    if (!checkoutInitiated) {
+    if (checkoutHttpFailed) {
+      missingSteps.push(
+        summary?.checkoutMethod ||
+          `Checkout route failed to load (HTTP ${summary?.checkoutHttpStatus || "error"})`
+      );
+    } else if (!checkoutInitiated) {
       missingSteps.push("Checkout initiation was not tested automatically");
+    } else if (hasUnconfirmedCheckoutSignal) {
+      if (unconfirmedCheckoutRows.length > 0) {
+        missingSteps.push(
+          `Checkout signal unconfirmed — ${unconfirmedCheckoutRows.map(formatUnconfirmedRow).join("; ")}`
+        );
+      } else {
+        missingSteps.push(
+          missingCheckoutSignals
+            .map((m) =>
+              m.code === "META_INITIATECHECKOUT_NOT_FIRING"
+                ? `Meta InitiateCheckout${m.pixelId ? ` (${m.pixelId})` : ""} was not observed`
+                : `GA4 begin_checkout${m.pixelId ? ` (${m.pixelId})` : ""} was not observed`
+            )
+            .join("; ")
+        );
+      }
     }
   }
 
@@ -642,7 +814,7 @@ export function evaluateScanCoverage(
   }
 
   if (siteType === "website") {
-    if (primaryPixelsDetected && secondaryPageVerified) {
+    if (primaryPixelsDetected && secondaryPageVerified && !hasUnconfirmedHomepageSignal) {
       return {
         verdict: "pass",
         storeHealthStatus: "pass",
@@ -682,11 +854,15 @@ export function evaluateScanCoverage(
         advisoryCount,
         missingSteps,
         headline: !primaryPixelsDetected
-          ? "PARTIAL CHECK · SECONDARY TAGS ONLY"
-          : "PARTIAL CHECK · SINGLE PAGE VERIFIED",
+          ? "PARTIAL CHECK · UNCONFIRMED COLLECTOR OR SECONDARY TAGS"
+          : hasUnconfirmedHomepageSignal
+            ? "PARTIAL CHECK · HOMEPAGE SIGNAL UNCONFIRMED"
+            : "PARTIAL CHECK · SINGLE PAGE VERIFIED",
         explanation: !primaryPixelsDetected
-          ? "Secondary ad or retention beacons fired (e.g. Google Ads or LinkedIn), but no accepted primary GA4 or Meta Pixel hits were observed."
-          : "Tracking tags fired cleanly on the landing page with zero critical issues, but a secondary internal page could not be verified automatically.",
+          ? "Requests were observed without a confirmed terminal HTTP 2xx primary GA4 or Meta Pixel response (or only secondary ad beacons fired)."
+          : hasUnconfirmedHomepageSignal
+            ? "One or more homepage page_view/PageView signals were missing or lacked a confirmed HTTP 2xx collector response."
+            : "Tracking tags fired cleanly on the landing page with zero critical issues, but a secondary internal page could not be verified automatically.",
       };
     }
     return {
@@ -713,9 +889,13 @@ export function evaluateScanCoverage(
 
   if (
     primaryPixelsDetected &&
+    !hasUnconfirmedHomepageSignal &&
+    !hasUnconfirmedProductSignal &&
     productPageVerified &&
     cartMutationVerified &&
-    !hasMissingCartSignal
+    !hasMissingCartSignal &&
+    !checkoutHttpFailed &&
+    !hasUnconfirmedCheckoutSignal
   ) {
     return {
       verdict: "pass",
@@ -729,39 +909,63 @@ export function evaluateScanCoverage(
       productPageVerified,
       secondaryPageVerified: false,
       cartMutationVerified,
-      checkoutInitiated,
+      checkoutInitiated: checkoutEventsVerified,
       criticalCount: 0,
       advisoryCount,
-      missingSteps: checkoutInitiated ? [] : ["Checkout wasn't tested automatically"],
-      headline: checkoutInitiated
+      missingSteps: checkoutEventsVerified ? [] : ["Checkout wasn't tested automatically"],
+      headline: checkoutEventsVerified
         ? "0 CRITICAL ISSUES · FULL FUNNEL VERIFIED"
         : "0 CRITICAL ISSUES · CART FUNNEL VERIFIED",
-      explanation: checkoutInitiated
-        ? "Homepage, consent banner, product page, confirmed Add-to-Cart, and checkout initiation all passed with accepted browser beacons and 0 critical issues."
-        : "Homepage, consent banner, product page, and confirmed Add-to-Cart passed with accepted browser beacons and 0 critical issues. Checkout wasn't tested automatically — use the Chrome Extension Side Panel or Purchase Reconciliation to verify checkout & Thank-You orders.",
+      explanation: checkoutEventsVerified
+        ? "Homepage, consent banner, product page, confirmed Add-to-Cart, and checkout initiation all passed with confirmed HTTP 2xx browser beacons and 0 critical issues."
+        : "Homepage, consent banner, product page, and confirmed Add-to-Cart passed with confirmed HTTP 2xx browser beacons and 0 critical issues. Checkout wasn't tested automatically — use the Chrome Extension Side Panel or Purchase Reconciliation to verify checkout & Thank-You orders.",
     };
   }
 
   if (pixelsDetected) {
-    const partialHeadline = hasMissingCartSignal
-      ? "PARTIAL CHECK · MISSING CART SIGNAL"
-      : !primaryPixelsDetected
-        ? "PARTIAL CHECK · SECONDARY TAGS ONLY"
-        : "PARTIAL CHECK · INCOMPLETE FUNNEL COVERAGE";
+    const partialHeadline = checkoutHttpFailed
+      ? "PARTIAL CHECK · CHECKOUT FAILED TO LOAD"
+      : hasUnconfirmedCheckoutSignal
+        ? "PARTIAL CHECK · CHECKOUT SIGNAL UNCONFIRMED"
+        : hasMissingCartSignal
+          ? "PARTIAL CHECK · CART SIGNAL UNCONFIRMED"
+          : hasUnconfirmedHomepageSignal
+            ? "PARTIAL CHECK · HOMEPAGE SIGNAL UNCONFIRMED"
+            : hasUnconfirmedProductSignal
+              ? "PARTIAL CHECK · PRODUCT SIGNAL UNCONFIRMED"
+              : !primaryPixelsDetected
+                ? "PARTIAL CHECK · UNCONFIRMED COLLECTOR OR SECONDARY TAGS"
+                : "PARTIAL CHECK · INCOMPLETE FUNNEL COVERAGE";
 
-    const partialExplanation = hasMissingCartSignal
-      ? `Cart mutation was confirmed, but ${missingCartSignals
-          .map((m) =>
-            m.code === "META_ADD_TO_CART_NOT_FIRING"
-              ? `Meta AddToCart${m.pixelId ? ` (${m.pixelId})` : ""}`
-              : `GA4 add_to_cart${m.pixelId ? ` (${m.pixelId})` : ""}`
-          )
-          .join(" and ")} wasn't observed in the browser.${
-          checkoutInitiated ? "" : " Checkout wasn't tested."
-        } Verify server-side CAPI/sGTM or run a guided Chrome Extension check.`
-      : !primaryPixelsDetected
-        ? "Only secondary ad or retention beacons (such as Google Ads) were observed without primary GA4 or Meta Pixel hits. PixelWarden does not issue a green Pass without primary tracking verification."
-        : "Tracking tags were observed on loaded pages with 0 critical issues so far, but the automated crawler could not confirm Add-to-Cart. Use the free PixelWarden Chrome Extension Side Panel to click through Cart & Checkout directly in your browser for 100% coverage.";
+    const partialExplanation = checkoutHttpFailed
+      ? `The checkout navigation failed (${summary?.checkoutMethod || `HTTP ${summary?.checkoutHttpStatus || "error"}`}), so checkout tracking could not be verified.`
+      : hasUnconfirmedCheckoutSignal
+        ? `Checkout was reached, but one or more expected checkout events were missing or lacked a confirmed terminal HTTP 2xx collector response (${
+            unconfirmedCheckoutRows.length > 0
+              ? unconfirmedCheckoutRows.map(formatUnconfirmedRow).join("; ")
+              : missingCheckoutSignals.map((m) => m.code).join(", ")
+          }).`
+        : hasMissingCartSignal
+          ? `Cart mutation was confirmed, but ${
+              unconfirmedCartRows.length > 0
+                ? unconfirmedCartRows.map(formatUnconfirmedRow).join("; ")
+                : missingCartSignals
+                    .map((m) =>
+                      m.code === "META_ADD_TO_CART_NOT_FIRING"
+                        ? `Meta AddToCart${m.pixelId ? ` (${m.pixelId})` : ""}`
+                        : `GA4 add_to_cart${m.pixelId ? ` (${m.pixelId})` : ""}`
+                    )
+                    .join(" and ")
+            }.${
+              checkoutInitiated ? "" : " Checkout wasn't tested."
+            } Verify server-side CAPI/sGTM or run a guided Chrome Extension check.`
+          : hasUnconfirmedHomepageSignal
+            ? `One or more expected homepage page_view/PageView signals were not verified with a confirmed HTTP 2xx response (${unconfirmedHomepageRows.map(formatUnconfirmedRow).join("; ")}).`
+            : hasUnconfirmedProductSignal
+              ? `Product page tracking beacons were attempted or failed without a confirmed terminal HTTP 2xx collector response (${unconfirmedProductRows.map(formatUnconfirmedRow).join("; ")}).`
+              : !primaryPixelsDetected
+                ? "No primary GA4 or Meta Pixel request received a confirmed terminal HTTP 2xx response (or only secondary beacons fired). PixelWarden does not issue a green Pass without confirmed primary tracking delivery."
+                : "Tracking tags were observed on loaded pages with 0 critical issues so far, but the automated crawler could not confirm Add-to-Cart. Use the free PixelWarden Chrome Extension Side Panel to click through Cart & Checkout directly in your browser for 100% coverage.";
 
     return {
       verdict: "partial",
@@ -775,7 +979,7 @@ export function evaluateScanCoverage(
       productPageVerified,
       secondaryPageVerified: false,
       cartMutationVerified,
-      checkoutInitiated,
+      checkoutInitiated: checkoutEventsVerified,
       criticalCount: 0,
       advisoryCount,
       missingSteps,

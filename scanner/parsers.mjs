@@ -1235,7 +1235,9 @@ export function buildEventVerificationMatrix({
   metaEvents = [],
   ga4Ids = [],
   metaIds = [],
+  homeActionId = "",
   productFound = false,
+  productActionId = "",
   secondaryPageVerified = false,
   secondaryPageUrl = "",
   atcConfirmed = false,
@@ -1243,6 +1245,7 @@ export function buildEventVerificationMatrix({
   atcActionId = "",
   checkoutConfirmed = false,
   checkoutBeaconObserved = false,
+  checkoutHttpStatus = null,
   checkoutGate = "",
   checkoutMethod = "Not triggered",
   checkoutActionId = "",
@@ -1254,21 +1257,21 @@ export function buildEventVerificationMatrix({
     (propertyConsentStates || []).map((c) => [c.pixelId, c.status])
   );
 
-  // Strictly separate collector HTTP 2xx/3xx responses ("verified") from unresponded requests ("attempted")
-  // and failed responses ("failed"). Never label an unresponded request as "accepted"!
+  // Strictly separate terminal HTTP 2xx responses ("verified") from unresponded requests
+  // or HTTP 3xx redirects without a terminal 2xx ("attempted") and HTTP 4xx/5xx/transport errors ("failed").
+  // Never label an unresponded request or unfollowed 302 redirect as "accepted"/"verified"!
+  const isTerminalAccepted = (e) => {
+    if (!e || e.deliveryState === "failed") return false;
+    if (typeof e.httpStatus === "number") {
+      return e.httpStatus >= 200 && e.httpStatus < 300;
+    }
+    return e.deliveryState === "endpoint_accepted";
+  };
+
   const summarizeEvents = (list) => {
-    const responded = list.filter(
-      (e) =>
-        e.deliveryState === "endpoint_accepted" ||
-        (typeof e.httpStatus === "number" && e.httpStatus >= 200 && e.httpStatus < 400)
-    );
-    const attempted = list.filter(
-      (e) =>
-        e.deliveryState !== "failed" &&
-        e.deliveryState !== "endpoint_accepted" &&
-        !(typeof e.httpStatus === "number" && e.httpStatus >= 200 && e.httpStatus < 400)
-    );
-    const failed = list.filter((e) => e.deliveryState === "failed");
+    const responded = list.filter((e) => isTerminalAccepted(e));
+    const attempted = list.filter((e) => e && e.deliveryState !== "failed" && !isTerminalAccepted(e));
+    const failed = list.filter((e) => e && e.deliveryState === "failed");
 
     if (responded.length > 0) {
       const first = responded[0];
@@ -1281,11 +1284,18 @@ export function buildEventVerificationMatrix({
     }
     if (attempted.length > 0) {
       const first = attempted[0];
+      const redirCode =
+        first.redirectStatus ||
+        (typeof first.httpStatus === "number" && first.httpStatus >= 300 && first.httpStatus < 400
+          ? first.httpStatus
+          : null);
       return {
         status: "attempted",
-        httpStatus: null,
+        httpStatus: redirCode,
         deliveryState: "attempted",
-        evidence: `${attempted.length}x request sent (no HTTP response confirmed)${first.value ? ` · value=${first.value}${first.currency ? ` ${first.currency}` : ""}` : ""}${first.eventId ? " · browser event_id present" : ""}`,
+        evidence: redirCode
+          ? `${attempted.length}x collector redirected (HTTP ${redirCode} — terminal 2xx response not confirmed)${first.value ? ` · value=${first.value}${first.currency ? ` ${first.currency}` : ""}` : ""}${first.eventId ? " · browser event_id present" : ""}`
+          : `${attempted.length}x request sent (no HTTP response confirmed)${first.value ? ` · value=${first.value}${first.currency ? ` ${first.currency}` : ""}` : ""}${first.eventId ? " · browser event_id present" : ""}`,
       };
     }
     if (failed.length > 0) {
@@ -1305,14 +1315,26 @@ export function buildEventVerificationMatrix({
     };
   };
 
-  const matchesActionScope = (ev, requiredActionId) => {
-    if (!requiredActionId || !ev.actionId) return true;
-    return ev.actionId === requiredActionId;
+  // Strictly scope each stage row to its exact navigation/action when stage or actionId metadata is present,
+  // so a product-page `page_view` can NEVER verify the homepage row and an old cart hit can NEVER mask a new action.
+  const matchesStageAndAction = (ev, expectedStage, requiredActionId, allowHomepageFallback = false) => {
+    if (ev.stage && expectedStage) {
+      const stageMatch =
+        ev.stage === expectedStage ||
+        (allowHomepageFallback && ev.stage === "homepage");
+      if (!stageMatch) return false;
+    }
+    if (requiredActionId && ev.actionId) {
+      return ev.actionId === requiredActionId;
+    }
+    return true;
   };
 
   // Stage 1: Homepage / Landing Load
   for (const tid of ga4Ids) {
-    const matches = ga4Events.filter((e) => e.tid === tid && e.event === "page_view");
+    const matches = ga4Events.filter(
+      (e) => e.tid === tid && e.event === "page_view" && matchesStageAndAction(e, "homepage", homeActionId)
+    );
     const res = summarizeEvents(matches);
     rows.push({
       stage: "homepage",
@@ -1325,7 +1347,9 @@ export function buildEventVerificationMatrix({
     });
   }
   for (const pid of metaIds) {
-    const matches = metaEvents.filter((e) => e.pixelId === pid && e.event === "PageView");
+    const matches = metaEvents.filter(
+      (e) => e.pixelId === pid && e.event === "PageView" && matchesStageAndAction(e, "homepage", homeActionId)
+    );
     const res = summarizeEvents(matches);
     rows.push({
       stage: "homepage",
@@ -1368,8 +1392,14 @@ export function buildEventVerificationMatrix({
       evidence: "No product page was reached automatically; pin an in-stock product URL to verify.",
     });
   } else {
+    const landingWasProduct = Boolean(homeActionId && productActionId && homeActionId === productActionId);
     for (const tid of ga4Ids) {
-      const matches = ga4Events.filter((e) => e.tid === tid && e.event === "view_item");
+      const matches = ga4Events.filter(
+        (e) =>
+          e.tid === tid &&
+          e.event === "view_item" &&
+          matchesStageAndAction(e, "product_page", productActionId, landingWasProduct)
+      );
       const res = summarizeEvents(matches);
       rows.push({
         stage: "product_page",
@@ -1381,7 +1411,12 @@ export function buildEventVerificationMatrix({
       });
     }
     for (const pid of metaIds) {
-      const matches = metaEvents.filter((e) => e.pixelId === pid && e.event === "ViewContent");
+      const matches = metaEvents.filter(
+        (e) =>
+          e.pixelId === pid &&
+          e.event === "ViewContent" &&
+          matchesStageAndAction(e, "product_page", productActionId, landingWasProduct)
+      );
       const res = summarizeEvents(matches);
       rows.push({
         stage: "product_page",
@@ -1410,7 +1445,10 @@ export function buildEventVerificationMatrix({
   } else {
     for (const tid of ga4Ids) {
       const matches = ga4Events.filter(
-        (e) => e.tid === tid && e.event === "add_to_cart" && matchesActionScope(e, atcActionId)
+        (e) =>
+          e.tid === tid &&
+          e.event === "add_to_cart" &&
+          matchesStageAndAction(e, "add_to_cart", atcActionId)
       );
       const res = summarizeEvents(matches);
       rows.push({
@@ -1424,7 +1462,10 @@ export function buildEventVerificationMatrix({
     }
     for (const pid of metaIds) {
       const matches = metaEvents.filter(
-        (e) => e.pixelId === pid && e.event === "AddToCart" && matchesActionScope(e, atcActionId)
+        (e) =>
+          e.pixelId === pid &&
+          e.event === "AddToCart" &&
+          matchesStageAndAction(e, "add_to_cart", atcActionId)
       );
       const res = summarizeEvents(matches);
       rows.push({
@@ -1440,6 +1481,7 @@ export function buildEventVerificationMatrix({
 
   // Stage 4: Checkout Initiation
   if (!checkoutConfirmed) {
+    const hasHttpErr = typeof checkoutHttpStatus === "number" && checkoutHttpStatus >= 400;
     rows.push({
       stage: "checkout",
       action: "Initiate checkout",
@@ -1447,10 +1489,11 @@ export function buildEventVerificationMatrix({
       pixelId: "",
       expectedEvent: "begin_checkout / InitiateCheckout",
       status: "not_tested",
-      httpStatus: null,
-      deliveryState: "not_observed",
-      evidence:
-        checkoutGate === "otp_login_required"
+      httpStatus: hasHttpErr ? checkoutHttpStatus : null,
+      deliveryState: hasHttpErr ? "failed" : "not_observed",
+      evidence: hasHttpErr
+        ? `Checkout route failed with HTTP ${checkoutHttpStatus} (checkout page did not load).`
+        : checkoutGate === "otp_login_required"
           ? "Stopped at storefront login/OTP gate (browser checkout not reached)."
           : !atcConfirmed
             ? "Skipped because cart mutation was not confirmed."
@@ -1461,7 +1504,10 @@ export function buildEventVerificationMatrix({
   } else {
     for (const tid of ga4Ids) {
       const matches = ga4Events.filter(
-        (e) => e.tid === tid && e.event === "begin_checkout" && matchesActionScope(e, checkoutActionId)
+        (e) =>
+          e.tid === tid &&
+          e.event === "begin_checkout" &&
+          matchesStageAndAction(e, "checkout", checkoutActionId)
       );
       const res = summarizeEvents(matches);
       rows.push({
@@ -1475,7 +1521,10 @@ export function buildEventVerificationMatrix({
     }
     for (const pid of metaIds) {
       const matches = metaEvents.filter(
-        (e) => e.pixelId === pid && e.event === "InitiateCheckout" && matchesActionScope(e, checkoutActionId)
+        (e) =>
+          e.pixelId === pid &&
+          e.event === "InitiateCheckout" &&
+          matchesStageAndAction(e, "checkout", checkoutActionId)
       );
       const res = summarizeEvents(matches);
       rows.push({

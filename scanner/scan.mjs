@@ -864,170 +864,231 @@ async function tryCheckoutInitiation(page) {
     '.checkout-button:not([disabled])',
   ];
 
-  let clicked = false;
-  for (const sel of checkoutSelectors) {
+  const CHECKOUT_PATH_RE = /\/checkouts?(\b|\/|\?)|\/order-summary(\b|\/|\?)|\/kasse(\b|\/|\?)/i;
+  let trackingCheckoutNav = false;
+  let checkoutNavTerminalStatus = null;
+  let checkoutNavAnyStatus = null;
+
+  const onCheckoutNavResponse = (res) => {
     try {
-      const el = page.locator(sel).first();
-      if (await el.isVisible({ timeout: 450 })) {
-        const txt = ((await el.textContent()) || "").trim();
-        if (/paypal|apple\s*pay|shop\s*pay|google\s*pay|klarna|afterpay/i.test(txt)) {
-          continue;
+      if (!trackingCheckoutNav) return;
+      const req = res.request();
+      if (!req.isNavigationRequest() || req.frame() !== page.mainFrame()) return;
+      const st = res.status();
+      const u = res.url();
+      checkoutNavAnyStatus = st;
+      // Record terminal non-3xx document status (specifically catching HTTP 404/500/403 on /checkout!)
+      if (st < 300 || st >= 400) {
+        if (CHECKOUT_PATH_RE.test(u) || checkoutNavTerminalStatus === null) {
+          checkoutNavTerminalStatus = st;
         }
-        await el.scrollIntoViewIfNeeded().catch(() => {});
-        await el.click({ timeout: 4000 }).catch(() => {});
-        clicked = true;
-        break;
       }
-    } catch {
-      // try next selector
-    }
-  }
+    } catch {}
+  };
 
-  // Fallback: if ATC left a drawer closed and didn't navigate, try visible cart trigger first, then /cart
-  if (!clicked && !/\/cart(\b|\/|\?)/i.test(page.url())) {
-    const cartTriggers = [
-      'a[href*="/cart"]',
-      'button[aria-label*="cart" i]',
-      '[class*="cart-icon" i]',
-      'a:has-text("My Cart")',
-      'button:has-text("View Cart")',
-    ];
-    for (const csel of cartTriggers) {
-      try {
-        const cEl = page.locator(csel).first();
-        if (await cEl.isVisible({ timeout: 350 })) {
-          await cEl.click({ timeout: 2500 }).catch(() => {});
-          await page.waitForTimeout(1200);
-          break;
-        }
-      } catch {}
-    }
+  page.on("response", onCheckoutNavResponse);
 
+  try {
+    let clicked = false;
     for (const sel of checkoutSelectors) {
       try {
-        const el = page.locator(sel).first();
-        if (await el.isVisible({ timeout: 400 })) {
-          const txt = ((await el.textContent()) || "").trim();
-          if (/paypal|apple\s*pay|shop\s*pay|google\s*pay|klarna|afterpay/i.test(txt)) {
-            continue;
-          }
-          await el.click({ timeout: 4000 }).catch(() => {});
-          clicked = true;
-          break;
-        }
-      } catch {}
-    }
-  }
-
-  if (!clicked && !/\/cart(\b|\/|\?)/i.test(page.url())) {
-    try {
-      const origin = new URL(page.url()).origin;
-      await page.goto(`${origin}/cart`, { waitUntil: "domcontentloaded", timeout: 15000 });
-      await page.waitForTimeout(1500);
-      for (const sel of checkoutSelectors) {
         const el = page.locator(sel).first();
         if (await el.isVisible({ timeout: 450 })) {
           const txt = ((await el.textContent()) || "").trim();
           if (/paypal|apple\s*pay|shop\s*pay|google\s*pay|klarna|afterpay/i.test(txt)) {
             continue;
           }
+          await el.scrollIntoViewIfNeeded().catch(() => {});
+          trackingCheckoutNav = true;
+          checkoutNavTerminalStatus = null;
+          checkoutNavAnyStatus = null;
           await el.click({ timeout: 4000 }).catch(() => {});
           clicked = true;
           break;
         }
+      } catch {
+        trackingCheckoutNav = false;
       }
-    } catch {
-      // ignore if /cart unreachable
     }
-  }
 
-  const detectOtpOrLoginGate = async () => {
-    try {
-      const cur = page.url();
-      if (/\/(?:login|signin|sign-in|account\/login|auth)\b/i.test(cur)) {
-        return "otp_login_required";
+    // Fallback: if ATC left a drawer closed and didn't navigate, try visible cart trigger first, then /cart
+    if (!clicked && !/\/cart(\b|\/|\?)/i.test(page.url())) {
+      const cartTriggers = [
+        'a[href*="/cart"]',
+        'button[aria-label*="cart" i]',
+        '[class*="cart-icon" i]',
+        'a:has-text("My Cart")',
+        'button:has-text("View Cart")',
+      ];
+      for (const csel of cartTriggers) {
+        try {
+          const cEl = page.locator(csel).first();
+          if (await cEl.isVisible({ timeout: 350 })) {
+            await cEl.click({ timeout: 2500 }).catch(() => {});
+            await page.waitForTimeout(1200);
+            break;
+          }
+        } catch {}
       }
-      const hasGate = await page.evaluate(() => {
-        const modals = Array.from(
-          document.querySelectorAll('[role="dialog"], .modal, [class*="modal" i], [class*="login" i], [class*="otp" i]')
-        ).filter((el) => {
-          const st = window.getComputedStyle(el);
-          const rect = el.getBoundingClientRect();
-          return st.display !== "none" && st.visibility !== "hidden" && rect.width > 120 && rect.height > 80;
-        });
-        for (const m of modals) {
-          const txt = (m.innerText || "").replace(/\s+/g, " ");
-          if (/login first|get otp|send otp|enter (?:your )?(?:mobile|phone)|sign in to (?:continue|checkout)|log in to (?:continue|checkout)/i.test(txt)) {
-            return true;
+
+      for (const sel of checkoutSelectors) {
+        try {
+          const el = page.locator(sel).first();
+          if (await el.isVisible({ timeout: 400 })) {
+            const txt = ((await el.textContent()) || "").trim();
+            if (/paypal|apple\s*pay|shop\s*pay|google\s*pay|klarna|afterpay/i.test(txt)) {
+              continue;
+            }
+            trackingCheckoutNav = true;
+            checkoutNavTerminalStatus = null;
+            checkoutNavAnyStatus = null;
+            await el.click({ timeout: 4000 }).catch(() => {});
+            clicked = true;
+            break;
+          }
+        } catch {
+          trackingCheckoutNav = false;
+        }
+      }
+    }
+
+    if (!clicked && !/\/cart(\b|\/|\?)/i.test(page.url())) {
+      try {
+        const origin = new URL(page.url()).origin;
+        trackingCheckoutNav = false;
+        await page.goto(`${origin}/cart`, { waitUntil: "domcontentloaded", timeout: 15000 });
+        await page.waitForTimeout(1500);
+        for (const sel of checkoutSelectors) {
+          const el = page.locator(sel).first();
+          if (await el.isVisible({ timeout: 450 })) {
+            const txt = ((await el.textContent()) || "").trim();
+            if (/paypal|apple\s*pay|shop\s*pay|google\s*pay|klarna|afterpay/i.test(txt)) {
+              continue;
+            }
+            trackingCheckoutNav = true;
+            checkoutNavTerminalStatus = null;
+            checkoutNavAnyStatus = null;
+            await el.click({ timeout: 4000 }).catch(() => {});
+            clicked = true;
+            break;
           }
         }
-        return false;
-      });
-      return hasGate ? "otp_login_required" : "";
-    } catch {
-      return "";
+      } catch {
+        trackingCheckoutNav = false;
+      }
     }
-  };
 
-  if (!clicked) {
-    const gate = await detectOtpOrLoginGate();
-    return {
-      attempted: Boolean(gate),
-      confirmed: false,
-      gate,
-      method: gate ? "OTP / Login gate reached" : "Not triggered",
-      url: "",
+    const detectOtpOrLoginGate = async () => {
+      try {
+        const cur = page.url();
+        if (/\/(?:login|signin|sign-in|account\/login|auth)\b/i.test(cur)) {
+          return "otp_login_required";
+        }
+        const hasGate = await page.evaluate(() => {
+          const modals = Array.from(
+            document.querySelectorAll('[role="dialog"], .modal, [class*="modal" i], [class*="login" i], [class*="otp" i]')
+          ).filter((el) => {
+            const st = window.getComputedStyle(el);
+            const rect = el.getBoundingClientRect();
+            return st.display !== "none" && st.visibility !== "hidden" && rect.width > 120 && rect.height > 80;
+          });
+          for (const m of modals) {
+            const txt = (m.innerText || "").replace(/\s+/g, " ");
+            if (/login first|get otp|send otp|enter (?:your )?(?:mobile|phone)|sign in to (?:continue|checkout)|log in to (?:continue|checkout)/i.test(txt)) {
+              return true;
+            }
+          }
+          return false;
+        });
+        return hasGate ? "otp_login_required" : "";
+      } catch {
+        return "";
+      }
     };
-  }
 
-  // Event-driven checkout navigation check: wake immediately once checkout URL loads or checkout component renders (max 3.2s)
-  const preCheckoutUrl = page.url();
-  const coWaitStart = Date.now();
-  let reachedCheckoutUrl = false;
-  let reachedCheckoutComponent = false;
-  while (Date.now() - coWaitStart < 3200) {
-    const cur = page.url();
-    if (/\/checkouts?(\b|\/|\?)|\/order-summary(\b|\/|\?)|\/kasse(\b|\/|\?)/i.test(cur)) {
-      reachedCheckoutUrl = true;
-      break;
+    if (!clicked) {
+      const gate = await detectOtpOrLoginGate();
+      return {
+        attempted: Boolean(gate),
+        confirmed: false,
+        httpStatus: null,
+        gate,
+        method: gate ? "OTP / Login gate reached" : "Not triggered",
+        url: "",
+      };
     }
-    if (cur !== preCheckoutUrl && /\/(?:login|signin|sign-in|account\/login|auth)\b/i.test(cur)) {
-      break;
-    }
-    await page.waitForTimeout(120);
-  }
-  if (reachedCheckoutUrl) {
-    // Allow checkout page beacons to dispatch briefly (settled in caller's checkout observation window)
-    await page.waitForLoadState("domcontentloaded", { timeout: 3000 }).catch(() => {});
-  } else {
-    // Check if an unmistakable embedded checkout shell opened (never confuse a product page for checkout!)
-    try {
-      reachedCheckoutComponent = await page.evaluate(() => {
-        const hasProductForm = Boolean(document.querySelector('form[action*="/cart/add"], button[name="add"]'));
-        if (hasProductForm) return false;
-        return Boolean(
-          document.querySelector('#checkout-main, [data-testid*="checkout-form" i], input[autocomplete="shipping street-address"], input[name*="checkout[email]"]')
-        );
-      });
-    } catch {}
-  }
 
-  const currentUrl = page.url();
-  const confirmed = Boolean(reachedCheckoutUrl || reachedCheckoutComponent);
-  const gate = confirmed ? "" : await detectOtpOrLoginGate();
-  return {
-    attempted: true,
-    confirmed,
-    gate,
-    url: confirmed ? currentUrl : "",
-    method: reachedCheckoutUrl
-      ? "route:/checkout"
-      : reachedCheckoutComponent
-        ? "dom:checkout_component"
-        : gate
-          ? "OTP / Login gate reached"
-          : "Not reached (stayed on prior page)",
-  };
+    // Event-driven checkout navigation check: wake once checkout URL loads or checkout component renders (max 3.2s)
+    const preCheckoutUrl = page.url();
+    const coWaitStart = Date.now();
+    let reachedCheckoutUrl = false;
+    let reachedCheckoutComponent = false;
+    while (Date.now() - coWaitStart < 3200) {
+      const cur = page.url();
+      if (CHECKOUT_PATH_RE.test(cur)) {
+        reachedCheckoutUrl = true;
+        break;
+      }
+      if (cur !== preCheckoutUrl && /\/(?:login|signin|sign-in|account\/login|auth)\b/i.test(cur)) {
+        break;
+      }
+      await page.waitForTimeout(120);
+    }
+    if (reachedCheckoutUrl) {
+      await page.waitForLoadState("domcontentloaded", { timeout: 3000 }).catch(() => {});
+      // If navigation saw an intermediate 3xx redirect, allow brief settle for terminal status
+      if (
+        checkoutNavTerminalStatus === null &&
+        checkoutNavAnyStatus !== null &&
+        checkoutNavAnyStatus >= 300 &&
+        checkoutNavAnyStatus < 400
+      ) {
+        await page.waitForTimeout(250);
+      }
+      // STRICT CHECKOUT LOAD VERIFICATION: HTTP 4xx/5xx (e.g. /checkout -> 404) MUST NEVER confirm checkout!
+      if (checkoutNavTerminalStatus !== null && checkoutNavTerminalStatus >= 400) {
+        return {
+          attempted: true,
+          confirmed: false,
+          httpStatus: checkoutNavTerminalStatus,
+          gate: "",
+          url: "",
+          method: `Checkout route returned HTTP ${checkoutNavTerminalStatus}`,
+        };
+      }
+    } else {
+      // Check if an unmistakable embedded checkout shell opened (never confuse a product page for checkout!)
+      try {
+        reachedCheckoutComponent = await page.evaluate(() => {
+          const hasProductForm = Boolean(document.querySelector('form[action*="/cart/add"], button[name="add"]'));
+          if (hasProductForm) return false;
+          return Boolean(
+            document.querySelector('#checkout-main, [data-testid*="checkout-form" i], input[autocomplete="shipping street-address"], input[name*="checkout[email]"]')
+          );
+        });
+      } catch {}
+    }
+
+    const currentUrl = page.url();
+    const confirmed = Boolean(reachedCheckoutUrl || reachedCheckoutComponent);
+    const gate = confirmed ? "" : await detectOtpOrLoginGate();
+    return {
+      attempted: true,
+      confirmed,
+      httpStatus: checkoutNavTerminalStatus,
+      gate,
+      url: confirmed ? currentUrl : "",
+      method: reachedCheckoutUrl
+        ? "route:/checkout"
+        : reachedCheckoutComponent
+          ? "dom:checkout_component"
+          : gate
+            ? "OTP / Login gate reached"
+            : "Not reached (stayed on prior page)",
+    };
+  } finally {
+    page.off("response", onCheckoutNavResponse);
+  }
 }
 
 export async function renderProofCard(browser, result, outPath) {
@@ -1277,17 +1338,27 @@ export async function scanDomain(browser, target, opts = {}) {
   let stageLinkedIn = [];
   let stageGtmErrors = [];
   let stageCollectorErrors = [];
+  const homeActionId = "nav_home_1";
+  let productActionId = "";
   let currentStageName = "homepage";
-  let currentActionId = "nav_home_1";
+  let currentActionId = homeActionId;
   let atcActionId = "";
   let checkoutActionId = "";
   let checkoutBeaconObserved = false;
+  let checkoutHttpStatus = null;
   let lastAnalyticsEventAt = 0;
   const reqToEvents = new WeakMap();
   const cartApiHitRef = { hit: false, url: "", rejectedReason: "", pendingChecks: [] };
 
   // Context-level listeners catch main frame, sandboxed iframes, AND Web Workers!
   context.on("request", (req) => {
+    // Follow HTTP 3xx redirect chains to the same tracked event records without double-counting
+    const prevReq = typeof req.redirectedFrom === "function" ? req.redirectedFrom() : null;
+    if (prevReq && reqToEvents.has(prevReq)) {
+      reqToEvents.set(req, reqToEvents.get(prevReq));
+      return;
+    }
+
     const url = req.url();
     const postData = req.postData() || "";
     const parsedForReq = [];
@@ -1378,12 +1449,23 @@ export async function scanDomain(browser, target, opts = {}) {
     const url = res.url();
     const status = res.status();
 
-    // Update HTTP delivery status for any tracked analytics/ad beacon
+    // Update HTTP delivery status for any tracked analytics/ad beacon:
+    // ONLY terminal HTTP 2xx confirms collector acceptance; 3xx redirects remain `attempted`
+    // until a terminal 2xx response arrives on the followed request!
     const tracked = reqToEvents.get(req);
     if (tracked && tracked.length > 0) {
       for (const ev of tracked) {
-        ev.httpStatus = status;
-        if (status >= 400) {
+        if (status >= 200 && status < 300) {
+          ev.httpStatus = status;
+          ev.deliveryState = "endpoint_accepted";
+        } else if (status >= 300 && status < 400) {
+          ev.redirectStatus = status;
+          if (ev.deliveryState !== "endpoint_accepted" && ev.deliveryState !== "failed") {
+            ev.httpStatus = status;
+            ev.deliveryState = "attempted";
+          }
+        } else if (status >= 400) {
+          ev.httpStatus = status;
           ev.deliveryState = "failed";
           ev.failureReason = `HTTP ${status}`;
           stageCollectorErrors.push({
@@ -1394,8 +1476,6 @@ export async function scanDomain(browser, target, opts = {}) {
             url: ev.endpointUrl || url.slice(0, 160),
             stage: currentStageName,
           });
-        } else {
-          ev.deliveryState = "endpoint_accepted";
         }
       }
     }
@@ -1558,11 +1638,24 @@ export async function scanDomain(browser, target, opts = {}) {
       const accepted = await tryAcceptConsent(page);
       if (accepted) {
         consentAccepted = accepted;
+        // Wait for EVERY pre-consent GA4 property (not just the first one!) to emit a post-accept
+        // update so a delayed 1.4s update on Property B is never falsely flagged as missing!
+        const preConsentGa4Tids = [
+          ...new Set(preConsentGa4.map((e) => e.tid).filter(Boolean)),
+        ];
         await waitUntilSettled(page, {
-          isReady: () => stageGA4.length > preConsentGa4Count || stageMeta.length > preConsentMeta.length,
-          minMs: 700,
-          maxMs: 2200,
-          quietMs: 650,
+          isReady: () => {
+            const postGa4 = stageGA4.slice(preConsentGa4Count);
+            if (preConsentGa4Tids.length > 0) {
+              return preConsentGa4Tids.every((tid) =>
+                postGa4.some((e) => e.tid === tid)
+              );
+            }
+            return postGa4.length > 0 || stageMeta.length > preConsentMeta.length;
+          },
+          minMs: 900,
+          maxMs: 3200,
+          quietMs: 700,
           getLastEventAt: () => lastAnalyticsEventAt,
         });
         const postConsentGa4 = stageGA4.slice(preConsentGa4Count);
@@ -1710,6 +1803,7 @@ export async function scanDomain(browser, target, opts = {}) {
       let prodSessionMeta;
 
       if (alreadyOnProduct) {
+        productActionId = homeActionId;
         dlProd = dlHome;
         prodPageUrl = page.url();
         prodSessionGa4 = [...allGa4];
@@ -1728,7 +1822,8 @@ export async function scanDomain(browser, target, opts = {}) {
         allCritical.push(...prodAnalysis.criticalBugs);
         allWarnings.push(...prodAnalysis.warnings);
       } else {
-        resetStageBuffers("product_page", "nav_prod_1");
+        productActionId = "nav_prod_1";
+        resetStageBuffers("product_page", productActionId);
 
         const prodRes = await page.goto(productUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
         if (target.pinnedProductUrl && prodRes && prodRes.status() >= 400) {
@@ -1741,7 +1836,8 @@ export async function scanDomain(browser, target, opts = {}) {
           );
           if (fallbackUrl) {
             productUrl = fallbackUrl;
-            resetStageBuffers("product_page", "nav_prod_fallback");
+            productActionId = "nav_prod_fallback";
+            resetStageBuffers("product_page", productActionId);
             await page.goto(productUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
           }
         }
@@ -1812,7 +1908,8 @@ export async function scanDomain(browser, target, opts = {}) {
         }
         if (altProductUrl && altProductUrl !== productUrl) {
           productUrl = altProductUrl;
-          resetStageBuffers("product_page", "nav_prod_2");
+          productActionId = "nav_prod_2";
+          resetStageBuffers("product_page", productActionId);
           await page.goto(productUrl, { waitUntil: "domcontentloaded", timeout: 25000 }).catch(() => {});
           await waitUntilSettled(page, {
             isReady: () => stageGA4.length > 0 || stageMeta.length > 0,
@@ -1846,14 +1943,14 @@ export async function scanDomain(browser, target, opts = {}) {
       let dlAtcEvents = [];
       if (atc.attempted) {
         // Dual-Rule Evidence Observation Window anchored to `clickStartedAt`:
-        // - Captures delayed GA4 batch hits up to 7,500ms after click (e.g. 6.8s delayed batch)
-        // - Once all active destinations fire, holds open 2,800ms after the first cart hit to catch delayed duplicates (e.g. +2.5s duplicate!)
-        // - Never sleeps blindly for 8.5s when a store is clean and fast (~3s total!)
+        // - Captures delayed GA4 batch hits up to 7,800ms after click (e.g. 6.8s delayed batch)
+        // - Once all active destinations fire, holds open 4,500ms after the first cart hit to catch delayed duplicates (e.g. +4.0s duplicate!)
+        // - Never sleeps blindly for 8.5s when a store is clean and fast
         const expectedGa4Ids = [...new Set(allGa4.filter((e) => e.deliveryState !== "failed").map((e) => e.tid).filter(Boolean))];
         const expectedMetaIds = [...new Set(allMeta.filter((e) => e.deliveryState !== "failed").map((e) => e.pixelId).filter(Boolean))];
         const clickAnchor = atc.clickStartedAt || Date.now();
-        const MAX_CART_OBSERVATION_MS = 7500;
-        const DUPLICATE_HOLD_AFTER_FIRST_HIT_MS = 2800;
+        const MAX_CART_OBSERVATION_MS = 7800;
+        const DUPLICATE_HOLD_AFTER_FIRST_HIT_MS = 4500;
         let firstCartBeaconAt = 0;
         let settledEarly = false;
 
@@ -1950,17 +2047,62 @@ export async function scanDomain(browser, target, opts = {}) {
 
         const checkout = await tryCheckoutInitiation(page);
         checkoutGate = checkout.gate || "";
+        checkoutHttpStatus = typeof checkout.httpStatus === "number" ? checkout.httpStatus : null;
         if (checkout.attempted) {
-          // Wait briefly for checkout beacons to flush & settle (event-driven, max 2.4s)
-          await waitUntilSettled(page, {
-            isReady: () =>
-              stageGA4.some((e) => e.event === "begin_checkout") ||
-              stageMeta.some((e) => e.event === "InitiateCheckout"),
-            minMs: 500,
-            maxMs: checkout.confirmed ? 2400 : 1000,
-            quietMs: 700,
-            getLastEventAt: () => lastAnalyticsEventAt,
-          });
+          // Per-destination checkout observation window: catches delayed checkout hits up to +4.8s
+          // (including +3.0s delayed begin_checkout / InitiateCheckout) AND holds 1.4s after first hit
+          // to catch checkout duplicates once every active destination has responded!
+          const expectedCoGa4Ids = [
+            ...new Set(allGa4.filter((e) => e.deliveryState !== "failed").map((e) => e.tid).filter(Boolean)),
+          ];
+          const expectedCoMetaIds = [
+            ...new Set(allMeta.filter((e) => e.deliveryState !== "failed").map((e) => e.pixelId).filter(Boolean)),
+          ];
+          const coObsStart = Date.now();
+          const MAX_CO_OBS_MS = checkout.confirmed ? 4800 : 1200;
+          const CO_DUP_HOLD_MS = 1400;
+          let firstCoBeaconAt = 0;
+
+          while (Date.now() - coObsStart < MAX_CO_OBS_MS) {
+            const coGa4Hits = stageGA4.filter(
+              (e) => e.event === "begin_checkout" && e.deliveryState !== "failed"
+            );
+            const coMetaHits = stageMeta.filter(
+              (e) => e.event === "InitiateCheckout" && e.deliveryState !== "failed"
+            );
+            if (!firstCoBeaconAt && (coGa4Hits.length > 0 || coMetaHits.length > 0)) {
+              const firstTs = Math.min(
+                ...coGa4Hits.map((e) => e.timestamp || Date.now()),
+                ...coMetaHits.map((e) => e.timestamp || Date.now())
+              );
+              firstCoBeaconAt = Number.isFinite(firstTs) ? firstTs : Date.now();
+            }
+
+            const allCoGa4Seen =
+              expectedCoGa4Ids.length === 0 ||
+              expectedCoGa4Ids.every((tid) => coGa4Hits.some((e) => e.tid === tid));
+            const allCoMetaSeen =
+              expectedCoMetaIds.length === 0 ||
+              expectedCoMetaIds.every((pid) => coMetaHits.some((e) => e.pixelId === pid));
+            const quietMs = Date.now() - lastAnalyticsEventAt;
+
+            if (checkout.confirmed) {
+              if (expectedCoGa4Ids.length === 0 && expectedCoMetaIds.length === 0) {
+                if (Date.now() - coObsStart >= 900 && quietMs >= 600) break;
+              } else if (
+                allCoGa4Seen &&
+                allCoMetaSeen &&
+                firstCoBeaconAt > 0 &&
+                Date.now() - firstCoBeaconAt >= CO_DUP_HOLD_MS &&
+                quietMs >= 600
+              ) {
+                break;
+              }
+            } else if (Date.now() - coObsStart >= 500 && quietMs >= 500) {
+              break;
+            }
+            await page.waitForTimeout(140);
+          }
           const dlCo = await readDataLayerEvents(page, prevDlLen);
           dlCheckoutEvents = dlCo.events;
           checkoutGa4Events = [...stageGA4];
@@ -2047,18 +2189,20 @@ export async function scanDomain(browser, target, opts = {}) {
   // Deduplicate & group repeated defects by (code + pixelId) across stages
   const dedupCritical = deduplicateFindings(allCritical);
   const dedupWarnings = deduplicateFindings(allWarnings);
-  const acceptedGa4 = allGa4.filter((e) => e.deliveryState !== "failed");
-  const acceptedMeta = allMeta.filter((e) => e.deliveryState !== "failed");
-  const acceptedTikTok = allTikTok.filter((e) => e.deliveryState !== "failed");
-  const acceptedGoogleAds = allGoogleAds.filter((e) => e.deliveryState !== "failed");
-  const acceptedPinterest = allPinterest.filter((e) => e.deliveryState !== "failed");
-  const acceptedSnapchat = allSnapchat.filter((e) => e.deliveryState !== "failed");
-  const acceptedKlaviyo = allKlaviyo.filter((e) => e.deliveryState !== "failed");
-  const acceptedLinkedIn = allLinkedIn.filter((e) => e.deliveryState !== "failed");
+  // Only terminal HTTP 2xx responses count as accepted/verified collector hits (3xx-only or unresponded stay `attempted`)
+  const isAcceptedHit = (e) => e && e.deliveryState === "endpoint_accepted";
+  const acceptedGa4 = allGa4.filter(isAcceptedHit);
+  const acceptedMeta = allMeta.filter(isAcceptedHit);
+  const acceptedTikTok = allTikTok.filter(isAcceptedHit);
+  const acceptedGoogleAds = allGoogleAds.filter(isAcceptedHit);
+  const acceptedPinterest = allPinterest.filter(isAcceptedHit);
+  const acceptedSnapchat = allSnapchat.filter(isAcceptedHit);
+  const acceptedKlaviyo = allKlaviyo.filter(isAcceptedHit);
+  const acceptedLinkedIn = allLinkedIn.filter(isAcceptedHit);
   const failedCollectorHitCount =
-    allGa4.length - acceptedGa4.length +
-    (allMeta.length - acceptedMeta.length) +
-    (allTikTok.length - acceptedTikTok.length);
+    allGa4.filter((e) => e.deliveryState === "failed").length +
+    allMeta.filter((e) => e.deliveryState === "failed").length +
+    allTikTok.filter((e) => e.deliveryState === "failed").length;
 
   const ga4Ids = [...new Set(allGa4.map((e) => e.tid).filter(Boolean))];
   const metaIds = [...new Set(allMeta.map((e) => e.pixelId).filter(Boolean))];
@@ -2076,7 +2220,9 @@ export async function scanDomain(browser, target, opts = {}) {
     metaEvents: allMeta,
     ga4Ids,
     metaIds,
+    homeActionId,
     productFound: Boolean(productUrl),
+    productActionId,
     secondaryPageVerified,
     secondaryPageUrl,
     atcConfirmed,
@@ -2084,6 +2230,7 @@ export async function scanDomain(browser, target, opts = {}) {
     atcActionId,
     checkoutConfirmed,
     checkoutBeaconObserved,
+    checkoutHttpStatus,
     checkoutGate,
     checkoutMethod,
     checkoutActionId,
@@ -2136,6 +2283,7 @@ export async function scanDomain(browser, target, opts = {}) {
     atcMethod,
     checkoutConfirmed,
     checkoutBeaconObserved,
+    checkoutHttpStatus,
     checkoutGate,
     checkoutMethod,
     checkoutUrl,

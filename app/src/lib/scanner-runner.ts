@@ -286,6 +286,8 @@ export async function dispatchLiveScan(params: {
         atcMethod: rec.atcMethod || "Not confirmed",
         checkoutConfirmed: Boolean(rec.checkoutConfirmed),
         checkoutBeaconObserved: Boolean(rec.checkoutBeaconObserved),
+        checkoutHttpStatus:
+          typeof rec.checkoutHttpStatus === "number" ? rec.checkoutHttpStatus : null,
         checkoutGate: rec.checkoutGate || "",
         checkoutMethod: rec.checkoutMethod || "Not triggered",
         checkoutUrl: rec.checkoutUrl || "",

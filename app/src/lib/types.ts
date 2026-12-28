@@ -145,6 +145,7 @@ export interface ScanSummary {
   atcMethod: string;
   checkoutConfirmed?: boolean;
   checkoutBeaconObserved?: boolean;
+  checkoutHttpStatus?: number | null;
   checkoutGate?: string;
   checkoutMethod?: string;
   checkoutUrl?: string;

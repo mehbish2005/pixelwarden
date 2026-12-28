@@ -6,6 +6,7 @@ import {
   evaluateScanCoverage,
 } from "@/lib/diagnostics";
 import {
+  attachScanProofPng,
   commitStoreAlertDelivery,
   getMonitoredStoreById,
   getScanRecord,
@@ -71,10 +72,7 @@ export async function POST(req: Request) {
       attachedUrl = await persistProofPngFromBase64(scanId, payload.proofPngBase64);
     }
     if (attachedUrl && existing) {
-      await updateScanRecord(scanId, {
-        status: existing.status,
-        proofPngUrl: attachedUrl,
-      });
+      await attachScanProofPng(scanId, attachedUrl);
     }
     return NextResponse.json({ ok: true, proofOnly: true, proofPngUrl: attachedUrl });
   }

@@ -15,7 +15,11 @@ import {
   verifySessionToken,
 } from "./local-sqlite";
 import { SAMPLE_AUDITS, enrichBugWithPlaybook } from "./bug-playbook";
-import { computeCriticalFingerprint, evaluateScanCoverage } from "./diagnostics";
+import {
+  computeCriticalFingerprint,
+  didRetestVerifyBugStage,
+  evaluateScanCoverage,
+} from "./diagnostics";
 import {
   PLAN_LIMITS,
   normalizePlanTier,
@@ -1182,31 +1186,29 @@ export async function updateScanRecord(
           pendingFingerprint = prevFp;
         }
       } else if (resolvedHealth === "pass" && prevFp) {
-        // Strict stage-verified recovery gate: NEVER emit recovery if a prior checkout/consent/cart bug's stage wasn't tested!
+        // Strict stage-verified recovery gate: reuse the exact same evidence-driven
+        // `didRetestVerifyBugStage()` logic used by Fix Receipts so recovery NEVER fires
+        // when a prior checkout/cart/consent/collector stage was skipped or unconfirmed!
         const priorTokens = prevFp.split("|").filter(Boolean);
-        const summary = patch.summary || null;
-        const cmpChecked = Boolean(
-          summary?.consentAccepted && !/no blocking cmp/i.test(summary.consentAccepted)
-        );
+        const retestCandidate = {
+          domain: patch.domain || "",
+          status: "completed" as const,
+          summary: patch.summary ?? null,
+          bugs: patch.bugs ?? [],
+          bug_count: resolvedCriticalCount,
+        };
         const allPriorStagesVerified = priorTokens.every((tok) => {
-          const code = tok.split(":")[0]?.toUpperCase() || "";
-          if (
-            code.includes("CHECKOUT") ||
-            code.includes("BEGIN_CHECKOUT") ||
-            code.includes("INITIATECHECKOUT")
-          ) {
-            return Boolean(summary?.checkoutConfirmed);
-          }
-          if (code.includes("ADDTOCART") || code.includes("ADD_TO_CART")) {
-            return Boolean(summary?.atcConfirmed);
-          }
-          if (code.startsWith("CONSENT_") || code.startsWith("GA4_CONSENT_")) {
-            return cmpChecked;
-          }
-          if (code === "COLLECTOR_HTTP_ERROR") {
-            return (summary?.failedCollectorHitCount || 0) === 0;
-          }
-          return true;
+          const [rawCode, rawPixel] = tok.split(":");
+          const code = (rawCode || "").toUpperCase();
+          const pixelId = rawPixel && rawPixel !== "global" ? rawPixel : undefined;
+          return didRetestVerifyBugStage(retestCandidate, {
+            code,
+            stage: "",
+            url: "",
+            detail: "",
+            pixelId,
+            severity: "critical",
+          });
         });
 
         if (allPriorStagesVerified) {
@@ -1388,6 +1390,34 @@ export async function updateScanRecord(
     alertDecision: "none",
     pendingFingerprint: null,
   };
+}
+
+/**
+ * Dedicated Phase-2 Proof PNG updater: writes ONLY `proof_png_url` on the scan record,
+ * leaving `status`, `bug_count`, `summary_json`, `bugs_json`, `error_message`, and
+ * `completed_at` completely untouched (safe & idempotent on repeat uploads).
+ */
+export async function attachScanProofPng(
+  scanId: string,
+  proofPngUrl: string
+): Promise<void> {
+  if (isSupabaseServerConfigured()) {
+    const admin = requireCloudAdmin();
+    const { error } = await admin
+      .from("scans")
+      .update({ proof_png_url: proofPngUrl })
+      .eq("id", scanId);
+    if (error) {
+      throw new Error(`Cloud proof PNG attach failed: ${error.message}`);
+    }
+    return;
+  }
+
+  const db = getLocalSqlite();
+  db.prepare(`UPDATE scans SET proof_png_url = ? WHERE id = ?`).run(
+    proofPngUrl,
+    scanId
+  );
 }
 
 /**
