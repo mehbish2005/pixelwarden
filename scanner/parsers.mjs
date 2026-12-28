@@ -1572,3 +1572,278 @@ export function deduplicateFindings(items = []) {
   }
   return [...byKey.values()];
 }
+
+/**
+ * Canonical Coverage & Verdict Evaluator (strict parity with app/src/lib/diagnostics.ts):
+ * Drives the scanner result, Proof Card PNG, and standalone CLI output from the exact
+ * same eventMatrix, checkout HTTP status, and per-stage evidence rules as the web report.
+ */
+export function evaluateResultCoverage(result = {}) {
+  const siteType = result.siteType === "website" ? "website" : "ecommerce";
+  const botBlocked = Boolean(result.botBlocked);
+  const criticalBugs = Array.isArray(result.criticalBugs) ? result.criticalBugs : [];
+  const rawWarnings = Array.isArray(result.warnings) ? result.warnings : [];
+  const criticalCount = criticalBugs.length;
+
+  const matrix = Array.isArray(result.eventMatrix) ? result.eventMatrix : [];
+  const hasMatrix = matrix.length > 0;
+  const primaryMatrixRows = matrix.filter(
+    (r) => r && (r.destination === "GA4" || r.destination === "Meta Pixel")
+  );
+  const homepageMatrixRows = primaryMatrixRows.filter((r) => r.stage === "homepage");
+  const productMatrixRows = primaryMatrixRows.filter((r) => r.stage === "product_page");
+  const cartMatrixRows = primaryMatrixRows.filter((r) => r.stage === "add_to_cart");
+  const checkoutMatrixRows = primaryMatrixRows.filter((r) => r.stage === "checkout");
+
+  const unconfirmedHomepageRows = homepageMatrixRows.filter((r) => r.status !== "verified");
+  const unconfirmedProductRows = productMatrixRows.filter((r) => r.status !== "verified");
+  const unconfirmedCartRows = cartMatrixRows.filter((r) => r.status !== "verified");
+  const unconfirmedCheckoutRows = checkoutMatrixRows.filter((r) => r.status !== "verified");
+
+  const primaryTagHitCount =
+    Number(result.ga4HitCount || 0) +
+    Number(result.metaHitCount || 0) +
+    Number(result.tiktokHitCount || 0);
+  const totalTagHitCount =
+    primaryTagHitCount +
+    Number(result.googleAdsHitCount || 0) +
+    Number(result.pinterestHitCount || 0) +
+    Number(result.snapchatHitCount || 0) +
+    Number(result.klaviyoHitCount || 0) +
+    Number(result.linkedinHitCount || 0);
+
+  const matrixHasVerifiedPrimary = primaryMatrixRows.some((r) => r.status === "verified");
+  const primaryPixelsDetected = Boolean(
+    primaryTagHitCount > 0 &&
+      (!hasMatrix ||
+        primaryMatrixRows.length === 0 ||
+        matrixHasVerifiedPrimary ||
+        Number(result.tiktokHitCount || 0) > 0)
+  );
+  const pixelsDetected = Boolean(
+    totalTagHitCount > 0 ||
+      (result.ga4Ids?.length || 0) > 0 ||
+      (result.metaIds?.length || 0) > 0 ||
+      (result.tiktokIds?.length || 0) > 0 ||
+      (result.googleAdsIds?.length || 0) > 0 ||
+      (result.pinterestIds?.length || 0) > 0 ||
+      (result.snapchatIds?.length || 0) > 0 ||
+      (result.klaviyoIds?.length || 0) > 0 ||
+      (result.linkedinIds?.length || 0) > 0
+  );
+
+  const productPageVerified = Boolean(result.productFound);
+  const secondaryPageVerified = Boolean(result.secondaryPageVerified);
+  const cartMutationVerified = Boolean(result.atcConfirmed);
+  const checkoutHttpFailed = Boolean(
+    (typeof result.checkoutHttpStatus === "number" && result.checkoutHttpStatus >= 400) ||
+      /returned HTTP [45]\d\d/i.test(String(result.checkoutMethod || ""))
+  );
+  const checkoutInitiated = Boolean(result.checkoutConfirmed) && !checkoutHttpFailed;
+
+  const warningCodes = rawWarnings.map((w) =>
+    typeof w === "string" ? w.split(":")[0].trim() : String(w?.code || "")
+  );
+  const missingCartWarnings = warningCodes.filter(
+    (c) => c === "GA4_ADD_TO_CART_NOT_FIRING" || c === "META_ADD_TO_CART_NOT_FIRING"
+  );
+  const missingCheckoutWarnings = warningCodes.filter(
+    (c) => c === "GA4_BEGIN_CHECKOUT_NOT_FIRING" || c === "META_INITIATECHECKOUT_NOT_FIRING"
+  );
+
+  const hasUnconfirmedHomepageSignal = unconfirmedHomepageRows.length > 0;
+  const hasUnconfirmedProductSignal = unconfirmedProductRows.length > 0;
+  const hasMissingCartSignal = missingCartWarnings.length > 0 || unconfirmedCartRows.length > 0;
+  const hasUnconfirmedCheckoutSignal =
+    checkoutInitiated &&
+    (missingCheckoutWarnings.length > 0 ||
+      unconfirmedCheckoutRows.length > 0 ||
+      (checkoutMatrixRows.length > 0 && !checkoutMatrixRows.some((r) => r.status === "verified")));
+  const checkoutEventsVerified = checkoutInitiated && !hasUnconfirmedCheckoutSignal;
+
+  const formatRow = (r) =>
+    `${r.destination} ${r.expectedEvent}${r.pixelId ? ` (${r.pixelId})` : ""}: ${
+      r.status === "attempted"
+        ? r.evidence || "request sent without confirmed terminal 2xx response"
+        : r.status === "failed"
+          ? r.evidence || "collector returned an error"
+          : "not observed"
+    }`;
+
+  if (botBlocked) {
+    return {
+      verdict: "unverified",
+      headline: "BOT PROTECTION DETECTED · VERIFY IN CHROME EXTENSION",
+      explanation: `${result.domain || "This store"} presented an automated bot/WAF challenge (${result.botBlockReason || "Cloudflare / WAF"}), preventing external headless Chromium from loading storefront scripts. Verify live tags inside the PixelWarden Chrome Extension in your own browser session.`,
+      missingSteps: [result.botBlockReason || "Automated WAF / CAPTCHA challenge"],
+      checkoutInitiated: false,
+    };
+  }
+
+  const missingSteps = [];
+  if (!pixelsDetected) {
+    missingSteps.push(
+      "No accepted GA4, Meta, Google Ads, TikTok, Pinterest, Snapchat, Klaviyo, or LinkedIn tracking requests observed"
+    );
+  } else if (!primaryPixelsDetected) {
+    missingSteps.push(
+      "No primary GA4 or Meta Pixel request received a confirmed terminal HTTP 2xx response (or only secondary beacons fired)"
+    );
+  }
+  if (hasUnconfirmedHomepageSignal) {
+    missingSteps.push(`Homepage signal unconfirmed — ${unconfirmedHomepageRows.map(formatRow).join("; ")}`);
+  }
+  if (siteType === "website") {
+    if (!secondaryPageVerified) missingSteps.push("Secondary internal page navigation was not verified");
+  } else {
+    if (!productPageVerified) missingSteps.push("No ecommerce product page URL discovered");
+    if (hasUnconfirmedProductSignal) {
+      missingSteps.push(`Product page signal unconfirmed — ${unconfirmedProductRows.map(formatRow).join("; ")}`);
+    }
+    if (!cartMutationVerified) missingSteps.push("Add-to-Cart mutation was not confirmed");
+    if (unconfirmedCartRows.length > 0) {
+      missingSteps.push(`Cart signal unconfirmed — ${unconfirmedCartRows.map(formatRow).join("; ")}`);
+    } else if (missingCartWarnings.length > 0) {
+      missingSteps.push(`Cart tracking warning: ${missingCartWarnings.join(", ")}`);
+    }
+    if (checkoutHttpFailed) {
+      missingSteps.push(
+        result.checkoutMethod || `Checkout route failed to load (HTTP ${result.checkoutHttpStatus || "error"})`
+      );
+    } else if (!checkoutInitiated) {
+      missingSteps.push("Checkout initiation was not tested automatically");
+    } else if (hasUnconfirmedCheckoutSignal) {
+      missingSteps.push(
+        unconfirmedCheckoutRows.length > 0
+          ? `Checkout signal unconfirmed — ${unconfirmedCheckoutRows.map(formatRow).join("; ")}`
+          : `Checkout tracking warning: ${missingCheckoutWarnings.join(", ")}`
+      );
+    }
+  }
+
+  if (criticalCount > 0) {
+    return {
+      verdict: "fail",
+      headline: `FAIL · ${criticalCount} CRITICAL ${criticalCount === 1 ? "ISSUE" : "ISSUES"}`,
+      explanation: "Confirmed high-impact tracking defects were captured during live browser execution.",
+      missingSteps,
+      checkoutInitiated: checkoutEventsVerified,
+    };
+  }
+
+  if (siteType === "website") {
+    if (primaryPixelsDetected && secondaryPageVerified && !hasUnconfirmedHomepageSignal) {
+      return {
+        verdict: "pass",
+        headline: "0 CRITICAL ISSUES · VERIFIED SCOPE",
+        explanation:
+          "PixelWarden verified your landing page, cookie consent transitions, and multi-page navigation across accepted browser tags with 0 critical issues detected.",
+        missingSteps: [],
+        checkoutInitiated: false,
+      };
+    }
+    if (pixelsDetected) {
+      return {
+        verdict: "partial",
+        headline: !primaryPixelsDetected
+          ? "PARTIAL CHECK · UNCONFIRMED COLLECTOR OR SECONDARY TAGS"
+          : hasUnconfirmedHomepageSignal
+            ? "PARTIAL CHECK · HOMEPAGE SIGNAL UNCONFIRMED"
+            : "PARTIAL CHECK · SINGLE PAGE VERIFIED",
+        explanation: !primaryPixelsDetected
+          ? "Requests were observed without a confirmed terminal HTTP 2xx primary GA4 or Meta Pixel response (or only secondary ad beacons fired)."
+          : hasUnconfirmedHomepageSignal
+            ? `One or more homepage page_view/PageView signals were missing or lacked a confirmed HTTP 2xx collector response (${unconfirmedHomepageRows.map(formatRow).join("; ")}).`
+            : "Tracking tags fired cleanly on the landing page with zero critical issues, but a secondary internal page could not be verified automatically.",
+        missingSteps,
+        checkoutInitiated: false,
+      };
+    }
+    return {
+      verdict: "unverified",
+      headline: "NO TRACKING TAGS OBSERVED",
+      explanation:
+        "PixelWarden loaded this website cleanly, but no accepted GA4, Meta, Google Ads, LinkedIn, TikTok, Pinterest, Snapchat, or Klaviyo network beacons were observed.",
+      missingSteps,
+      checkoutInitiated: false,
+    };
+  }
+
+  if (
+    primaryPixelsDetected &&
+    !hasUnconfirmedHomepageSignal &&
+    !hasUnconfirmedProductSignal &&
+    productPageVerified &&
+    cartMutationVerified &&
+    !hasMissingCartSignal &&
+    !checkoutHttpFailed &&
+    !hasUnconfirmedCheckoutSignal
+  ) {
+    return {
+      verdict: "pass",
+      headline: checkoutEventsVerified
+        ? "0 CRITICAL ISSUES · FULL FUNNEL VERIFIED"
+        : "0 CRITICAL ISSUES · CART FUNNEL VERIFIED",
+      explanation: checkoutEventsVerified
+        ? "Homepage, consent banner, product page, confirmed Add-to-Cart, and checkout initiation all passed with confirmed HTTP 2xx browser beacons and 0 critical issues."
+        : "Homepage, consent banner, product page, and confirmed Add-to-Cart passed with confirmed HTTP 2xx browser beacons and 0 critical issues. Checkout wasn't tested automatically.",
+      missingSteps: checkoutEventsVerified ? [] : ["Checkout wasn't tested automatically"],
+      checkoutInitiated: checkoutEventsVerified,
+    };
+  }
+
+  if (pixelsDetected) {
+    const headline = checkoutHttpFailed
+      ? "PARTIAL CHECK · CHECKOUT FAILED TO LOAD"
+      : hasUnconfirmedCheckoutSignal
+        ? "PARTIAL CHECK · CHECKOUT SIGNAL UNCONFIRMED"
+        : hasMissingCartSignal
+          ? "PARTIAL CHECK · CART SIGNAL UNCONFIRMED"
+          : hasUnconfirmedHomepageSignal
+            ? "PARTIAL CHECK · HOMEPAGE SIGNAL UNCONFIRMED"
+            : hasUnconfirmedProductSignal
+              ? "PARTIAL CHECK · PRODUCT SIGNAL UNCONFIRMED"
+              : !primaryPixelsDetected
+                ? "PARTIAL CHECK · UNCONFIRMED COLLECTOR OR SECONDARY TAGS"
+                : "PARTIAL CHECK · INCOMPLETE FUNNEL COVERAGE";
+
+    const explanation = checkoutHttpFailed
+      ? `The checkout navigation failed (${result.checkoutMethod || `HTTP ${result.checkoutHttpStatus || "error"}`}), so checkout tracking could not be verified.`
+      : hasUnconfirmedCheckoutSignal
+        ? `Checkout was reached, but one or more expected checkout events were missing or lacked a confirmed terminal HTTP 2xx collector response (${
+            unconfirmedCheckoutRows.length > 0
+              ? unconfirmedCheckoutRows.map(formatRow).join("; ")
+              : missingCheckoutWarnings.join(", ")
+          }).`
+        : hasMissingCartSignal
+          ? `Cart mutation was confirmed, but one or more expected cart events were missing or lacked a confirmed terminal HTTP 2xx response (${
+              unconfirmedCartRows.length > 0
+                ? unconfirmedCartRows.map(formatRow).join("; ")
+                : missingCartWarnings.join(", ")
+            }).`
+          : hasUnconfirmedHomepageSignal
+            ? `One or more expected homepage page_view/PageView signals were not verified with a confirmed HTTP 2xx response (${unconfirmedHomepageRows.map(formatRow).join("; ")}).`
+            : hasUnconfirmedProductSignal
+              ? `One or more expected product page events (view_item / ViewContent) were missing or lacked a confirmed terminal HTTP 2xx collector response (${unconfirmedProductRows.map(formatRow).join("; ")}).`
+              : !primaryPixelsDetected
+                ? "No primary GA4 or Meta Pixel request received a confirmed terminal HTTP 2xx response (or only secondary beacons fired)."
+                : "Tracking tags were observed on loaded pages with 0 critical issues so far, but full product & Add-to-Cart funnel coverage could not be verified automatically.";
+
+    return {
+      verdict: "partial",
+      headline,
+      explanation,
+      missingSteps,
+      checkoutInitiated: checkoutEventsVerified,
+    };
+  }
+
+  return {
+    verdict: "unverified",
+    headline: "NOT TESTED · NO PIXELS OR FUNNEL OBSERVED",
+    explanation:
+      "No accepted ad or analytics tracking traffic and no verified store checkout funnel were observed on this domain.",
+    missingSteps,
+    checkoutInitiated: false,
+  };
+}

@@ -15,9 +15,10 @@ import {
   evaluateConsentCompliance,
   evaluateFunnelIntegrity,
   buildEventVerificationMatrix,
+  evaluateResultCoverage,
   summarizeMetaEventIdCoverage,
 } from "./parsers.mjs";
-import { validateCartApiResponse } from "./scan.mjs";
+import { buildProofCardHtml, validateCartApiResponse } from "./scan.mjs";
 import { isBlockedScannerUrl } from "./ssrf-guard.mjs";
 
 test("GA4 parses top-level cu=USD currency without false positive", () => {
@@ -696,4 +697,79 @@ test("buildEventVerificationMatrix enforces stage/action scoping, rejects 302 re
   assert.equal(coRow?.status, "not_tested");
   assert.equal(coRow?.httpStatus, 404);
   assert.match(coRow?.evidence || "", /HTTP 404/i);
+});
+
+test("evaluateResultCoverage & buildProofCardHtml NEVER render green VERIFIED PASS on unconfirmed checkout, missing homepage, or missing product view_item", () => {
+  const baseResult = {
+    domain: "proof-parity.example.com",
+    scannedAt: "2026-12-29T00:00:00.000Z",
+    siteType: "ecommerce",
+    detectedPlatform: "Shopify",
+    botBlocked: false,
+    consentAccepted: "No blocking CMP banner",
+    productFound: true,
+    productUrl: "https://proof-parity.example.com/products/mug",
+    atcConfirmed: true,
+    atcMethod: "network:/cart/add.js",
+    checkoutConfirmed: true,
+    checkoutMethod: "route:/checkout",
+    checkoutHttpStatus: 200,
+    ga4Ids: ["G-PARITY123"],
+    metaIds: [],
+    ga4HitCount: 3,
+    metaHitCount: 0,
+    tiktokHitCount: 0,
+    criticalBugs: [],
+    warnings: [],
+    ga4SampleHits: [],
+    metaSampleHits: [],
+    extraSampleHits: [],
+  };
+
+  // 1. Checkout hit with no HTTP response (`attempted`) -> partial warning box, NEVER green pass!
+  const attemptedCheckoutRes = {
+    ...baseResult,
+    eventMatrix: [
+      { stage: "homepage", destination: "GA4", pixelId: "G-PARITY123", expectedEvent: "page_view", status: "verified", httpStatus: 204, deliveryState: "endpoint_accepted", evidence: "1x collector responded (HTTP 204)" },
+      { stage: "product_page", destination: "GA4", pixelId: "G-PARITY123", expectedEvent: "view_item", status: "verified", httpStatus: 204, deliveryState: "endpoint_accepted", evidence: "1x collector responded (HTTP 204)" },
+      { stage: "add_to_cart", destination: "GA4", pixelId: "G-PARITY123", expectedEvent: "add_to_cart", status: "verified", httpStatus: 204, deliveryState: "endpoint_accepted", evidence: "1x collector responded (HTTP 204)" },
+      { stage: "checkout", destination: "GA4", pixelId: "G-PARITY123", expectedEvent: "begin_checkout", status: "attempted", httpStatus: null, deliveryState: "attempted", evidence: "1x request sent (no HTTP response confirmed)" },
+    ],
+  };
+  const covCo = evaluateResultCoverage(attemptedCheckoutRes);
+  assert.equal(covCo.verdict, "partial");
+  assert.match(covCo.headline, /CHECKOUT SIGNAL UNCONFIRMED/i);
+  const htmlCo = buildProofCardHtml(attemptedCheckoutRes);
+  assert.ok(htmlCo.includes('<div class="warn-box">'), "Proof PNG MUST render warn-box on unconfirmed checkout");
+  assert.ok(!htmlCo.includes('<div class="pass-box">'), "Proof PNG MUST NOT render pass-box on unconfirmed checkout");
+  assert.ok(!htmlCo.includes("VERIFIED PASS"));
+  assert.ok(htmlCo.includes("CHECKOUT SIGNAL UNCONFIRMED"));
+
+  // 2. Missing homepage page_view -> partial warning box, NEVER green pass!
+  const missingHomeRes = {
+    ...baseResult,
+    eventMatrix: [
+      { stage: "homepage", destination: "GA4", pixelId: "G-PARITY123", expectedEvent: "page_view", status: "missing", httpStatus: null, deliveryState: "not_observed", evidence: "Not observed in browser network capture" },
+      { stage: "product_page", destination: "GA4", pixelId: "G-PARITY123", expectedEvent: "view_item", status: "verified", httpStatus: 204, deliveryState: "endpoint_accepted", evidence: "1x collector responded (HTTP 204)" },
+      { stage: "add_to_cart", destination: "GA4", pixelId: "G-PARITY123", expectedEvent: "add_to_cart", status: "verified", httpStatus: 204, deliveryState: "endpoint_accepted", evidence: "1x collector responded (HTTP 204)" },
+      { stage: "checkout", destination: "GA4", pixelId: "G-PARITY123", expectedEvent: "begin_checkout", status: "verified", httpStatus: 204, deliveryState: "endpoint_accepted", evidence: "1x collector responded (HTTP 204)" },
+    ],
+  };
+  const htmlHome = buildProofCardHtml(missingHomeRes);
+  assert.ok(htmlHome.includes('<div class="warn-box">') && !htmlHome.includes('<div class="pass-box">'));
+  assert.ok(htmlHome.includes("HOMEPAGE SIGNAL UNCONFIRMED"));
+
+  // 3. Missing product view_item -> partial warning box, NEVER green pass!
+  const missingProdRes = {
+    ...baseResult,
+    eventMatrix: [
+      { stage: "homepage", destination: "GA4", pixelId: "G-PARITY123", expectedEvent: "page_view", status: "verified", httpStatus: 204, deliveryState: "endpoint_accepted", evidence: "1x collector responded (HTTP 204)" },
+      { stage: "product_page", destination: "GA4", pixelId: "G-PARITY123", expectedEvent: "view_item", status: "missing", httpStatus: null, deliveryState: "not_observed", evidence: "Not observed in browser network capture" },
+      { stage: "add_to_cart", destination: "GA4", pixelId: "G-PARITY123", expectedEvent: "add_to_cart", status: "verified", httpStatus: 204, deliveryState: "endpoint_accepted", evidence: "1x collector responded (HTTP 204)" },
+      { stage: "checkout", destination: "GA4", pixelId: "G-PARITY123", expectedEvent: "begin_checkout", status: "verified", httpStatus: 204, deliveryState: "endpoint_accepted", evidence: "1x collector responded (HTTP 204)" },
+    ],
+  };
+  const htmlProd = buildProofCardHtml(missingProdRes);
+  assert.ok(htmlProd.includes('<div class="warn-box">') && !htmlProd.includes('<div class="pass-box">'));
+  assert.ok(htmlProd.includes("PRODUCT SIGNAL UNCONFIRMED"));
 });

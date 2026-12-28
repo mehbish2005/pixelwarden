@@ -59,7 +59,13 @@ async function postWebhook(bodyObj) {
     },
     body: raw,
   });
-  return res.ok;
+  const text = await res.text().catch(() => "");
+  if (!res.ok) return { ok: false, data: null };
+  try {
+    return { ok: true, data: JSON.parse(text) };
+  } catch {
+    return { ok: true, data: null };
+  }
 }
 
 async function runJob(job) {
@@ -89,7 +95,7 @@ async function runJob(job) {
     }
 
     // Phase 1: Deliver verdict + eventMatrix immediately
-    await postWebhook({
+    const phase1 = await postWebhook({
       scanId: job.scanId,
       storeId: job.storeId || null,
       domain: job.domain,
@@ -105,8 +111,8 @@ async function runJob(job) {
       },
     });
 
-    // Phase 2: Async Proof Card PNG off the user's critical wait
-    await renderProofCard(browser, rec, pngOut);
+    // Phase 2: Async Proof Card PNG off the user's critical wait (reusing exact web coverage!)
+    await renderProofCard(browser, rec, pngOut, phase1?.data?.coverage || null);
     if (fs.existsSync(pngOut)) {
       const buf = fs.readFileSync(pngOut);
       if (buf.length >= 32 && buf.length <= 2_500_000) {

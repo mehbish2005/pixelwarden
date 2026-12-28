@@ -1773,87 +1773,27 @@ export interface StoreHealthHistory {
 }
 
 /**
- * Strict Evidence Gate for Incident Resolution (P0 Trust Fix):
- * An open incident may ONLY be marked resolved when a later completed scan
- * actually exercised the exact funnel stage and tracking system that failed.
- * A homepage-only or partial scan NEVER resolves an Add-to-Cart or missing-pixel incident.
+ * Strict Evidence Gate for Incident Resolution (Single Source of Truth):
+ * Delegates directly to `didRetestVerifyBugStage()` so Monitoring Incident History,
+ * Fix Receipts, and Recovery Alerts ALL enforce identical stage-, destination-, and
+ * terminal HTTP 2xx evidence checks (e.g. an unanswered `attempted` checkout hit NEVER
+ * closes an open checkout incident!).
  */
 function didScanExerciseIncidentStage(
   scan: ScanRecord,
   incidentCode: string,
-  incidentPixelId: string | null
+  incidentPixelId: string | null,
+  incidentStage: string = ""
 ): boolean {
   if (scan.status !== "completed" || !scan.summary) return false;
-  const cov = evaluateScanCoverage(scan);
-  const summary = scan.summary;
-  const code = incidentCode.toUpperCase();
-
-  // Baseline missing-pixel bugs require observing THAT EXACT pixel ID firing again
-  if (code === "EXPECTED_GA4_PIXEL_MISSING") {
-    if (!incidentPixelId) return summary.ga4Ids.length > 0 && summary.ga4HitCount > 0;
-    return summary.ga4Ids
-      .map((id) => id.toUpperCase())
-      .includes(incidentPixelId.toUpperCase());
-  }
-  if (code === "EXPECTED_META_PIXEL_MISSING") {
-    if (!incidentPixelId) return summary.metaIds.length > 0 && summary.metaHitCount > 0;
-    return summary.metaIds.includes(incidentPixelId);
-  }
-
-  // Checkout bugs require CONFIRMED checkout initiation on the later scan
-  if (
-    code.includes("CHECKOUT") ||
-    code.includes("BEGIN_CHECKOUT") ||
-    code.includes("INITIATECHECKOUT")
-  ) {
-    if (!summary.checkoutConfirmed) return false;
-    if (code.startsWith("META_")) return summary.metaHitCount > 0;
-    if (code.startsWith("GA4_") || code.startsWith("DATALAYER_")) {
-      return summary.ga4HitCount > 0;
-    }
-    return cov.primaryPixelsDetected;
-  }
-
-  // Consent Mode v2 / pre-consent bugs require an active CMP banner evaluation
-  if (code.startsWith("CONSENT_") || code.startsWith("GA4_CONSENT_")) {
-    return Boolean(summary.consentAccepted && !/no blocking cmp/i.test(summary.consentAccepted));
-  }
-
-  // Collector HTTP errors require 0 failed collector hits + live accepted tags
-  if (code === "COLLECTOR_HTTP_ERROR") {
-    return (summary.failedCollectorHitCount || 0) === 0 && cov.primaryPixelsDetected;
-  }
-
-  // Cart / AddToCart / DataLayer bugs require CONFIRMED cart mutation + relevant pixel family
-  if (
-    code.includes("ADDTOCART") ||
-    code.includes("ADD_TO_CART") ||
-    code.includes("DATALAYER")
-  ) {
-    if (!cov.productPageVerified || !cov.cartMutationVerified) return false;
-    if (code.startsWith("META_")) return summary.metaHitCount > 0;
-    if (code.startsWith("GA4_") || code.startsWith("DATALAYER_")) {
-      return summary.ga4HitCount > 0;
-    }
-    return cov.pixelsDetected;
-  }
-
-  // Product-page / ViewContent bugs require product page verified + relevant tag family
-  if (code.includes("VIEWCONTENT") || code.includes("VIEW_ITEM")) {
-    if (!cov.productPageVerified) return false;
-    if (code.startsWith("META_")) return summary.metaHitCount > 0;
-    if (code.startsWith("GA4_")) return summary.ga4HitCount > 0;
-    return cov.pixelsDetected;
-  }
-
-  // PageView / GTM / general bugs require full 4/4 verified coverage OR confirmed pixel activity on homepage+PDP
-  if (code.startsWith("META_")) {
-    return cov.productPageVerified && summary.metaHitCount > 0;
-  }
-  if (code.startsWith("GA4_")) {
-    return cov.productPageVerified && summary.ga4HitCount > 0;
-  }
-  return cov.verdict === "pass";
+  return didRetestVerifyBugStage(scan, {
+    code: incidentCode,
+    stage: incidentStage,
+    url: "",
+    detail: "",
+    pixelId: incidentPixelId || undefined,
+    severity: "critical",
+  });
 }
 
 /**
@@ -1929,7 +1869,7 @@ export async function getStoreHealthHistory(
     .filter((s) => s.status === "completed")
     .reverse();
 
-  const incidentMap = new Map<string, StoreIncidentEvent>();
+  const incidentMap = new Map<string, StoreIncidentEvent & { _stage?: string }>();
   for (const sc of chrono) {
     const critSet = new Set<string>();
     const critBugs = (sc.bugs || []).filter((b) => b.severity !== "warning");
@@ -1948,21 +1888,23 @@ export async function getStoreHealthHistory(
           resolvedAt: null,
           status: "active",
           scanId: sc.id,
+          _stage: b.stage || "",
         });
       } else {
         existing.lastSeenAt = ts;
         existing.status = "active";
         existing.resolvedAt = null;
         existing.scanId = sc.id;
+        if (b.stage) existing._stage = b.stage;
       }
     }
 
-    // Resolve open incidents ONLY when this completed scan strictly exercised the exact failed stage & tag family
+    // Resolve open incidents ONLY when this completed scan strictly verified the failed stage & pixel with terminal 2xx
     for (const [key, inc] of incidentMap.entries()) {
       if (
         inc.status === "active" &&
         !critSet.has(key) &&
-        didScanExerciseIncidentStage(sc, inc.code, inc.pixelId)
+        didScanExerciseIncidentStage(sc, inc.code, inc.pixelId, inc._stage || "")
       ) {
         inc.status = "resolved";
         inc.resolvedAt = ts;
@@ -1970,9 +1912,17 @@ export async function getStoreHealthHistory(
     }
   }
 
-  const incidents = [...incidentMap.values()].sort(
-    (a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt)
-  );
+  const incidents: StoreIncidentEvent[] = [...incidentMap.values()]
+    .map((inc) => ({
+      code: inc.code,
+      pixelId: inc.pixelId,
+      firstSeenAt: inc.firstSeenAt,
+      lastSeenAt: inc.lastSeenAt,
+      resolvedAt: inc.resolvedAt,
+      status: inc.status,
+      scanId: inc.scanId,
+    }))
+    .sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt));
 
   const activeIncidents = incidents.filter((i) => i.status === "active");
   const resolved7d = incidents.filter(

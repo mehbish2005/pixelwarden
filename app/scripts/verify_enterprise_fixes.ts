@@ -13,6 +13,7 @@ import {
   evaluateScanCoverage,
 } from "../src/lib/diagnostics";
 import {
+  addMonitoredStore,
   applyPlanUpgrade,
   attachScanProofPng,
   claimBillingWebhookEvent,
@@ -21,6 +22,7 @@ import {
   extractExactTargetUrl,
   getPartnerPortalData,
   getScanRecord,
+  getStoreHealthHistory,
   grantCreatorAccessByUserId,
   lookupUserIdByPaymentId,
   releaseBillingWebhookClaim,
@@ -297,7 +299,66 @@ async function main() {
     "partial",
     "Missing homepage page_view row MUST prevent Full funnel verified"
   );
-  console.log("✔ 3. Stage-verified Fix Receipts & Coverage gate block 404 checkout, unresponded hits & missing homepage signals");
+
+  // 3e. P1 Regression Gate: Missing product_page view_item row MUST keep verdict partial (NEVER Full funnel verified!)
+  const missingProductMatrixScan: ScanRecord = {
+    ...retestWithCheckout,
+    id: "rpt_prod_missing",
+    summary: {
+      ...missingMetaAtcScan.summary!,
+      checkoutConfirmed: true,
+      eventMatrix: [
+        {
+          stage: "homepage",
+          action: "Page load",
+          destination: "GA4",
+          pixelId: "G-TEST1234",
+          expectedEvent: "page_view",
+          status: "verified",
+          httpStatus: 204,
+          deliveryState: "endpoint_accepted",
+          evidence: "1x collector responded (HTTP 204)",
+        },
+        {
+          stage: "product_page",
+          action: "Product page view",
+          destination: "GA4",
+          pixelId: "G-TEST1234",
+          expectedEvent: "view_item",
+          status: "missing",
+          httpStatus: null,
+          deliveryState: "not_observed",
+          evidence: "Not observed in browser network capture",
+        },
+        {
+          stage: "add_to_cart",
+          action: "Cart confirmed",
+          destination: "GA4",
+          pixelId: "G-TEST1234",
+          expectedEvent: "add_to_cart",
+          status: "verified",
+          httpStatus: 204,
+          deliveryState: "endpoint_accepted",
+          evidence: "1x collector responded (HTTP 204)",
+        },
+        {
+          stage: "checkout",
+          action: "Checkout reached",
+          destination: "GA4",
+          pixelId: "G-TEST1234",
+          expectedEvent: "begin_checkout",
+          status: "verified",
+          httpStatus: 204,
+          deliveryState: "endpoint_accepted",
+          evidence: "1x collector responded (HTTP 204)",
+        },
+      ],
+    },
+  };
+  const covMissingProd = evaluateScanCoverage(missingProductMatrixScan);
+  assert.equal(covMissingProd.verdict, "partial", "Missing product view_item MUST prevent Full funnel verified");
+  assert.match(covMissingProd.headline, /PRODUCT SIGNAL UNCONFIRMED/i);
+  console.log("✔ 3. Stage-verified Fix Receipts & Coverage gate block 404 checkout, unresponded hits, missing homepage & missing product signals");
 
   // 4. Exact Target URL / Shopify Draft Theme Preview preservation
   assert.equal(extractExactTargetUrl("allbirds.com"), null);
@@ -519,7 +580,197 @@ async function main() {
 
     db.prepare("DELETE FROM scans WHERE id = ?").run(createdScan.id);
 
-    console.log("✔ 5. Billing hardening, payment-only refund, Partner Ledger, Creator Grant & Proof PNG preservation all verified!");
+    // 5g. P0 Regression Gate: Monitoring Incident History (`getStoreHealthHistory`) MUST NOT close a prior checkout defect
+    //     when a later scan had an unanswered (`attempted`) checkout request, and MUST close it once verified HTTP 200!
+    assert.ok(creator, "Expected creator profile from grantCreatorAccessByUserId");
+    const monStoreRes = await addMonitoredStore({
+      user: creator,
+      domain: "history-gate.example.com",
+      alertEmail: "qa@example.test",
+    });
+    assert.ok(monStoreRes.store, `Expected monitored store created, got: ${monStoreRes.error}`);
+    const monStore = monStoreRes.store;
+    const scanFail = await createScanRecord({
+      domain: "history-gate.example.com",
+      userId: creatorUid,
+      storeId: monStore.id,
+    });
+    await updateScanRecord(scanFail.id, {
+      status: "completed",
+      bugCount: 1,
+      summary: { ...missingMetaAtcScan.summary!, checkoutConfirmed: true },
+      bugs: [
+        {
+          code: "META_DUPLICATE_INITIATECHECKOUT",
+          stage: "checkout",
+          url: "https://history-gate.example.com/checkouts/1",
+          pixelId: "123456789",
+          severity: "critical",
+          detail: "Meta Pixel fired InitiateCheckout 2x",
+        },
+      ],
+      storeId: monStore.id,
+      domain: "history-gate.example.com",
+    });
+
+    const scanAttempted = await createScanRecord({
+      domain: "history-gate.example.com",
+      userId: creatorUid,
+      storeId: monStore.id,
+    });
+    await updateScanRecord(scanAttempted.id, {
+      status: "completed",
+      bugCount: 0,
+      summary: {
+        ...missingMetaAtcScan.summary!,
+        checkoutConfirmed: true,
+        eventMatrix: [
+          {
+            stage: "homepage",
+            action: "Page load",
+            destination: "Meta Pixel",
+            pixelId: "123456789",
+            expectedEvent: "PageView",
+            status: "verified",
+            httpStatus: 200,
+            deliveryState: "endpoint_accepted",
+            evidence: "1x collector responded (HTTP 200)",
+          },
+          {
+            stage: "product_page",
+            action: "Product page view",
+            destination: "Meta Pixel",
+            pixelId: "123456789",
+            expectedEvent: "ViewContent",
+            status: "verified",
+            httpStatus: 200,
+            deliveryState: "endpoint_accepted",
+            evidence: "1x collector responded (HTTP 200)",
+          },
+          {
+            stage: "add_to_cart",
+            action: "Cart confirmed",
+            destination: "Meta Pixel",
+            pixelId: "123456789",
+            expectedEvent: "AddToCart",
+            status: "verified",
+            httpStatus: 200,
+            deliveryState: "endpoint_accepted",
+            evidence: "1x collector responded (HTTP 200)",
+          },
+          {
+            stage: "checkout",
+            action: "Checkout reached",
+            destination: "Meta Pixel",
+            pixelId: "123456789",
+            expectedEvent: "InitiateCheckout",
+            status: "attempted",
+            httpStatus: null,
+            deliveryState: "attempted",
+            evidence: "1x request sent (no HTTP response confirmed)",
+          },
+        ],
+      },
+      bugs: [],
+      storeId: monStore.id,
+      domain: "history-gate.example.com",
+    });
+    // Ensure deterministic chronological ordering between scans
+    const t1 = new Date(Date.now() - 120_000).toISOString();
+    const t2 = new Date(Date.now() - 60_000).toISOString();
+    db.prepare("UPDATE scans SET created_at = ?, completed_at = ? WHERE id = ?").run(t1, t1, scanFail.id);
+    db.prepare("UPDATE scans SET created_at = ?, completed_at = ? WHERE id = ?").run(t2, t2, scanAttempted.id);
+
+    const histAfterAttempted = await getStoreHealthHistory(creatorUid, monStore.id);
+    assert.ok(histAfterAttempted);
+    const openInc = histAfterAttempted.incidents.find(
+      (i) => i.code === "META_DUPLICATE_INITIATECHECKOUT"
+    );
+    assert.ok(openInc, "Expected checkout incident in monitoring history");
+    assert.equal(
+      openInc.status,
+      "active",
+      "Unanswered checkout request MUST keep monitoring incident ACTIVE (never resolved!)"
+    );
+    assert.equal(openInc.resolvedAt, null);
+
+    // Now add a scan with terminal HTTP 200 verified checkout -> incident MUST resolve!
+    const scanVerified = await createScanRecord({
+      domain: "history-gate.example.com",
+      userId: creatorUid,
+      storeId: monStore.id,
+    });
+    await updateScanRecord(scanVerified.id, {
+      status: "completed",
+      bugCount: 0,
+      summary: {
+        ...missingMetaAtcScan.summary!,
+        checkoutConfirmed: true,
+        eventMatrix: [
+          {
+            stage: "homepage",
+            action: "Page load",
+            destination: "Meta Pixel",
+            pixelId: "123456789",
+            expectedEvent: "PageView",
+            status: "verified",
+            httpStatus: 200,
+            deliveryState: "endpoint_accepted",
+            evidence: "1x collector responded (HTTP 200)",
+          },
+          {
+            stage: "product_page",
+            action: "Product page view",
+            destination: "Meta Pixel",
+            pixelId: "123456789",
+            expectedEvent: "ViewContent",
+            status: "verified",
+            httpStatus: 200,
+            deliveryState: "endpoint_accepted",
+            evidence: "1x collector responded (HTTP 200)",
+          },
+          {
+            stage: "add_to_cart",
+            action: "Cart confirmed",
+            destination: "Meta Pixel",
+            pixelId: "123456789",
+            expectedEvent: "AddToCart",
+            status: "verified",
+            httpStatus: 200,
+            deliveryState: "endpoint_accepted",
+            evidence: "1x collector responded (HTTP 200)",
+          },
+          {
+            stage: "checkout",
+            action: "Checkout reached",
+            destination: "Meta Pixel",
+            pixelId: "123456789",
+            expectedEvent: "InitiateCheckout",
+            status: "verified",
+            httpStatus: 200,
+            deliveryState: "endpoint_accepted",
+            evidence: "1x collector responded (HTTP 200)",
+          },
+        ],
+      },
+      bugs: [],
+      storeId: monStore.id,
+      domain: "history-gate.example.com",
+    });
+    const t3 = new Date().toISOString();
+    db.prepare("UPDATE scans SET created_at = ?, completed_at = ? WHERE id = ?").run(t3, t3, scanVerified.id);
+
+    const histAfterVerified = await getStoreHealthHistory(creatorUid, monStore.id);
+    const resolvedInc = histAfterVerified?.incidents.find(
+      (i) => i.code === "META_DUPLICATE_INITIATECHECKOUT"
+    );
+    assert.equal(resolvedInc?.status, "resolved", "Verified HTTP 200 checkout scan MUST resolve incident");
+    assert.ok(resolvedInc?.resolvedAt);
+
+    db.prepare("DELETE FROM scans WHERE store_id = ?").run(monStore.id);
+    db.prepare("DELETE FROM stores WHERE id = ?").run(monStore.id);
+
+    console.log("✔ 5. Billing, Partner Ledger, Creator Grant, Proof PNG preservation & Monitoring Incident History gating all verified!");
   } finally {
     // Clean up temporary QA test rows cleanly
     db.prepare("DELETE FROM partner_referrals WHERE partner_code = ?").run(partnerCode);

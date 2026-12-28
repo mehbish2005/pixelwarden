@@ -15,6 +15,7 @@ import {
   evaluateConsentCompliance,
   evaluateFunnelIntegrity,
   buildEventVerificationMatrix,
+  evaluateResultCoverage,
   deduplicateFindings,
   summarizeMetaEventIdCoverage,
 } from "./parsers.mjs";
@@ -1091,15 +1092,17 @@ async function tryCheckoutInitiation(page) {
   }
 }
 
-export async function renderProofCard(browser, result, outPath) {
-  const page = await browser.newPage({ viewport: { width: 1100, height: 740 } });
+export function buildProofCardHtml(result, coverageOverride = null) {
   const esc = (s) =>
     String(s ?? "")
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;");
 
-  const bugRows = result.criticalBugs
+  const cov = coverageOverride || evaluateResultCoverage(result);
+  const isWebsiteMode = result.siteType === "website";
+
+  const bugRows = (result.criticalBugs || [])
     .map(
       (b) => `
       <div class="bug">
@@ -1112,77 +1115,45 @@ export async function renderProofCard(browser, result, outPath) {
     .join("");
 
   const sampleHits = [
-    ...result.ga4SampleHits,
-    ...result.metaSampleHits,
+    ...(result.ga4SampleHits || []),
+    ...(result.metaSampleHits || []),
     ...(result.extraSampleHits || []),
   ]
     .slice(0, 10)
     .map((h) => `<li><code>${esc(h)}</code></li>`)
     .join("");
 
-  const hasPrimaryPixels =
-    result.ga4HitCount > 0 ||
-    result.metaHitCount > 0 ||
-    result.tiktokHitCount > 0;
-  const hasAnyPixels =
-    hasPrimaryPixels ||
-    (result.googleAdsHitCount || 0) > 0 ||
-    (result.pinterestHitCount || 0) > 0 ||
-    (result.snapchatHitCount || 0) > 0 ||
-    (result.klaviyoHitCount || 0) > 0 ||
-    (result.linkedinHitCount || 0) > 0 ||
-    result.ga4Ids.length > 0 ||
-    result.metaIds.length > 0 ||
-    result.tiktokIds.length > 0;
-  const hasMissingCartSignal = (result.warnings || []).some((w) => {
-    const code = typeof w === "string" ? w : w?.code || "";
-    return /GA4_ADD_TO_CART_NOT_FIRING|META_ADD_TO_CART_NOT_FIRING/i.test(code);
-  });
+  const unconfirmedItems = (cov.missingSteps || [])
+    .slice(0, 4)
+    .map((step) => `<li class="reason-item">${esc(step)}</li>`)
+    .join("");
 
-  const isWebsiteMode = result.siteType === "website";
-  const isVerifiedPass =
-    !result.botBlocked &&
-    result.criticalBugs.length === 0 &&
-    hasPrimaryPixels &&
-    !hasMissingCartSignal &&
-    (isWebsiteMode
-      ? Boolean(result.secondaryPageVerified)
-      : Boolean(result.productFound) && Boolean(result.atcConfirmed));
-
-  const statusBlock = result.botBlocked
-    ? `<div class="warn-box">
-        <span class="badge-warn">BOT / WAF PROTECTION DETECTED</span>
-        <div class="detail-warn">${esc(result.botBlockReason || "Site returned an automated challenge wall.")} Verify live tags inside the PixelWarden Chrome Extension in your own browser session.</div>
-       </div>`
-    : result.criticalBugs.length > 0
+  const statusBlock =
+    cov.verdict === "fail" && (result.criticalBugs || []).length > 0
       ? bugRows
-      : isVerifiedPass
+      : cov.verdict === "pass"
         ? `<div class="pass-box">
-            <span class="badge-pass">VERIFIED PASS</span>
-            <div class="detail-pass">${
-              isWebsiteMode
-                ? "0 critical tracking defects detected across homepage, consent banner, and verified secondary page navigation."
-                : result.checkoutConfirmed
-                  ? "0 critical GA4 or Meta Pixel defects detected across homepage, consent banner, product page, confirmed Add-to-Cart, and checkout initiation."
-                  : "0 critical GA4 or Meta Pixel defects detected across homepage, consent banner, product page, and confirmed Add-to-Cart. Checkout initiation was not tested."
-            }</div>
+            <span class="badge-pass">${esc(cov.headline)}</span>
+            <div class="detail-pass">${esc(cov.explanation)}</div>
            </div>`
         : `<div class="warn-box">
-            <span class="badge-warn">${hasAnyPixels ? "PARTIAL CHECK · REVIEW COVERAGE" : "NOT TESTED · NO PIXELS OBSERVED"}</span>
-            <div class="detail-warn">${
-              hasAnyPixels
-                ? hasMissingCartSignal
-                  ? "Cart mutation was confirmed, but an expected GA4 or Meta Add-to-Cart browser beacon was not observed. Inspect the verification matrix below."
-                  : !hasPrimaryPixels
-                    ? "Only secondary ad/retention tags were observed without primary GA4 or Meta Pixel telemetry."
-                    : isWebsiteMode
-                      ? "Tracking tags were observed on the landing page, but multi-page navigation could not be confirmed automatically."
-                      : "Tracking tags were observed, but full product page and Add-to-Cart funnel coverage could not be verified automatically."
-                : "No accepted GA4, Meta, Google Ads, TikTok, LinkedIn, Pinterest, Snapchat, or Klaviyo tracking requests were observed during browser capture."
-            }</div>
+            <span class="badge-warn">${esc(cov.headline)}</span>
+            <div class="detail-warn">${esc(cov.explanation)}</div>
+            ${unconfirmedItems ? `<ul class="reason-list">${unconfirmedItems}</ul>` : ""}
            </div>`;
 
-  const html = `<!doctype html>
+  const checkoutStatusLabel =
+    typeof result.checkoutHttpStatus === "number" && result.checkoutHttpStatus >= 400
+      ? `Failed (HTTP ${result.checkoutHttpStatus})`
+      : cov.checkoutInitiated
+        ? "Verified"
+        : result.checkoutConfirmed
+          ? "Signal unconfirmed"
+          : result.checkoutGate === "otp_login_required"
+            ? "OTP/Login Gate"
+            : "Not tested";
+
+  return `<!doctype html>
   <html>
   <head>
     <meta charset="utf-8" />
@@ -1206,6 +1177,7 @@ export async function renderProofCard(browser, result, outPath) {
       .warn-box { background: #1f190d; border: 1px solid rgba(245,158,11,.35); border-radius: 16px; padding: 16px 18px; margin-bottom: 12px; }
       .badge-warn { display: inline-block; background: #f59e0b; color: #1c1304; font-size: 10.5px; font-weight: 700; padding: 3px 10px; border-radius: 999px; font-family: ui-monospace, monospace; }
       .detail-warn { font-size: 14px; color: #fef3c7; margin-top: 8px; line-height: 1.5; }
+      .reason-list { margin: 10px 0 0; padding-left: 18px; font-size: 12px; color: #fde68a; line-height: 1.6; }
       .url { font-size: 11px; color: #8c8c8c; margin-top: 4px; word-break: break-all; font-family: ui-monospace, monospace; }
       .section-title { font-size: 11.5px; text-transform: uppercase; letter-spacing: .8px; color: #10b981; margin: 22px 0 10px; font-weight: 600; font-family: ui-monospace, monospace; }
       ul { margin: 0; padding-left: 18px; font-size: 12px; color: #d4d4d4; line-height: 1.8; }
@@ -1221,13 +1193,13 @@ export async function renderProofCard(browser, result, outPath) {
       <h1>${esc(result.domain)}</h1>
       <div class="sub">
         Mode: ${esc(result.detectedPlatform || (isWebsiteMode ? "Website" : "Ecommerce"))} &nbsp;|&nbsp;
-        GA4 IDs: ${esc(result.ga4Ids.join(", ") || "None")} &nbsp;|&nbsp;
-        Meta Pixels: ${esc(result.metaIds.join(", ") || "None")} &nbsp;|&nbsp;
+        GA4 IDs: ${esc((result.ga4Ids || []).join(", ") || "None")} &nbsp;|&nbsp;
+        Meta Pixels: ${esc((result.metaIds || []).join(", ") || "None")} &nbsp;|&nbsp;
         Consent: ${esc(result.consentAccepted || "No banner")}<br/>
         ${
           isWebsiteMode
             ? `Secondary Page: ${esc(result.secondaryPageUrl || "None discovered")} &nbsp;|&nbsp; Verified: ${esc(result.secondaryPageVerified ? "Yes" : "No")} &nbsp;|&nbsp; Google Ads: ${esc((result.googleAdsIds || []).join(", ") || "None")} &nbsp;|&nbsp; LinkedIn: ${esc((result.linkedinIds || []).join(", ") || "None")}`
-            : `Product URL: ${esc(result.productUrl || "None discovered")} &nbsp;|&nbsp; ATC Verified: ${esc(result.atcConfirmed ? "Yes" : "No")} &nbsp;|&nbsp; Checkout: ${esc(result.checkoutConfirmed ? "Yes" : result.checkoutGate === "otp_login_required" ? "OTP/Login Gate" : "Not tested")} &nbsp;|&nbsp; Browser event_id: ${esc(
+            : `Product URL: ${esc(result.productUrl || "None discovered")} &nbsp;|&nbsp; ATC Verified: ${esc(result.atcConfirmed ? "Yes" : "No")} &nbsp;|&nbsp; Checkout: ${esc(checkoutStatusLabel)} &nbsp;|&nbsp; Browser event_id: ${esc(
                 result.metaConversionEventCount > 0
                   ? `${result.metaEventIdCount}/${result.metaConversionEventCount} present`
                   : "n/a"
@@ -1240,7 +1212,11 @@ export async function renderProofCard(browser, result, outPath) {
     </div>
   </body>
   </html>`;
+}
 
+export async function renderProofCard(browser, result, outPath, coverageOverride = null) {
+  const page = await browser.newPage({ viewport: { width: 1100, height: 740 } });
+  const html = buildProofCardHtml(result, coverageOverride);
   await page.setContent(html, { waitUntil: "load" });
   await page.screenshot({ path: outPath, fullPage: true });
   await page.close();
@@ -1411,8 +1387,20 @@ export async function scanDomain(browser, target, opts = {}) {
         timingMs.firstEvidenceMs = firstEvidenceMs;
       }
       for (const ev of parsedForReq) {
-        ev.stage = currentStageName;
-        ev.actionId = currentActionId;
+        // Product-view events (`view_item` / `ViewContent`) arriving late while still on the
+        // product page during Add-to-Cart testing were produced by the product navigation,
+        // NOT the cart click — attribute them cleanly to `product_page` + `productActionId`!
+        if (
+          currentStageName === "add_to_cart" &&
+          productActionId &&
+          (ev.event === "view_item" || ev.event === "ViewContent")
+        ) {
+          ev.stage = "product_page";
+          ev.actionId = productActionId;
+        } else {
+          ev.stage = currentStageName;
+          ev.actionId = currentActionId;
+        }
       }
       lastAnalyticsEventAt = now;
       reqToEvents.set(req, parsedForReq);
@@ -1841,15 +1829,37 @@ export async function scanDomain(browser, target, opts = {}) {
             await page.goto(productUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
           }
         }
+        // Wait per active GA4/Meta destination for product-view events (`view_item` / `ViewContent`),
+        // NOT just `page_view`, so a +2.2s delayed `view_item` is captured inside the product stage!
+        const expectedProdGa4Ids = [
+          ...new Set(allGa4.filter((e) => e.deliveryState !== "failed").map((e) => e.tid).filter(Boolean)),
+        ];
+        const expectedProdMetaIds = [
+          ...new Set(allMeta.filter((e) => e.deliveryState !== "failed").map((e) => e.pixelId).filter(Boolean)),
+        ];
         await waitUntilSettled(page, {
-          isReady: () =>
-            stageGA4.some((e) => e.event === "view_item") ||
-            stageMeta.some((e) => e.event === "ViewContent") ||
-            stageGA4.length > 0 ||
-            stageMeta.length > 0,
+          isReady: () => {
+            if (expectedProdGa4Ids.length === 0 && expectedProdMetaIds.length === 0) {
+              return (
+                stageGA4.some((e) => e.event === "view_item") ||
+                stageMeta.some((e) => e.event === "ViewContent")
+              );
+            }
+            const ga4Ready =
+              expectedProdGa4Ids.length === 0 ||
+              expectedProdGa4Ids.every((tid) =>
+                stageGA4.some((e) => e.tid === tid && e.event === "view_item")
+              );
+            const metaReady =
+              expectedProdMetaIds.length === 0 ||
+              expectedProdMetaIds.every((pid) =>
+                stageMeta.some((e) => e.pixelId === pid && e.event === "ViewContent")
+              );
+            return ga4Ready && metaReady;
+          },
           minMs: 900,
           maxMs: 4200,
-          quietMs: 750,
+          quietMs: 700,
           getLastEventAt: () => lastAnalyticsEventAt,
         });
 
@@ -1912,9 +1922,11 @@ export async function scanDomain(browser, target, opts = {}) {
           resetStageBuffers("product_page", productActionId);
           await page.goto(productUrl, { waitUntil: "domcontentloaded", timeout: 25000 }).catch(() => {});
           await waitUntilSettled(page, {
-            isReady: () => stageGA4.length > 0 || stageMeta.length > 0,
+            isReady: () =>
+              stageGA4.some((e) => e.event === "view_item") ||
+              stageMeta.some((e) => e.event === "ViewContent"),
             minMs: 800,
-            maxMs: 3200,
+            maxMs: 3600,
             quietMs: 700,
             getLastEventAt: () => lastAnalyticsEventAt,
           });

@@ -8,7 +8,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { existsSync } from "node:fs";
 import { chromium } from "playwright-core";
-import { scanDomain } from "./scan.mjs";
+import { buildProofCardHtml, scanDomain } from "./scan.mjs";
+import { evaluateResultCoverage } from "./parsers.mjs";
 
 const CHROME_PATH =
   process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ||
@@ -951,6 +952,163 @@ test("Enterprise Real-Chromium E2E Audit: 7 production & planted-fault storefron
         );
         assert.equal(res.criticalBugCount, 0);
       } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 16 (P1): GA4 view_item arriving +2.2s after product load MUST stay attributed to product_page (verified!)
+    // -------------------------------------------------------------------------
+    await t.test("16. Seeded P1 timing: Delayed +2.2s GA4 view_item stays attributed to product_page and verifies cleanly", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 161, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/checkouts/c/prod2200") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body><h1>Checkout</h1>
+            <script>fetch('/g/collect?v=2&tid=G-PROD22000&en=begin_checkout&epn.value=99&cu=USD&gcd=13r3r3r3r5');</script>
+          </body></html>`);
+          return;
+        }
+        if (u.pathname === "/products/delayed-view") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'prod2200.myshopify.com' };</script>
+            <main>
+              <form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form>
+              <a id="co-link" href="/checkouts/c/prod2200" style="display:none;">Proceed to Checkout</a>
+            </main>
+            <script>
+              // Immediate page_view, then delayed +2.2s view_item!
+              fetch('/g/collect?v=2&tid=G-PROD22000&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              setTimeout(() => {
+                fetch('/g/collect?v=2&tid=G-PROD22000&en=view_item&epn.value=99&cu=USD&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              }, 2200);
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-PROD22000&en=add_to_cart&epn.value=99&cu=USD&gcd=13r3r3r3r5');
+                document.getElementById('co-link').style.display = 'inline-block';
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'prod2200.myshopify.com' };</script>
+          <main><a href="/products/delayed-view">Delayed View $99.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-PROD22000&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture16", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        const prodRow = res.eventMatrix.find((r) => r.stage === "product_page" && r.pixelId === "G-PROD22000");
+        assert.equal(prodRow?.status, "verified", "+2.2s delayed view_item MUST be attributed to product_page and verified");
+        const cov = evaluateResultCoverage(res);
+        assert.equal(cov.verdict, "pass");
+        assert.match(cov.headline, /FULL FUNNEL VERIFIED/i);
+        const pngHtml = buildProofCardHtml(res);
+        assert.ok(pngHtml.includes('<div class="pass-box">') && pngHtml.includes("FULL FUNNEL VERIFIED"));
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 17 (P0): Proof PNG parity on unanswered checkout request (NEVER green VERIFIED PASS!)
+    // -------------------------------------------------------------------------
+    await t.test("17. Seeded P0 parity: Unanswered checkout hit keeps verdict partial on BOTH coverage evaluator and Proof PNG", async () => {
+      const openHangingResponses = [];
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          if (u.searchParams.get("en") === "begin_checkout") {
+            // Deliberately hold response open so checkout request stays unanswered (`attempted`)
+            openHangingResponses.push(res);
+            return;
+          }
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 171, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/checkouts/c/hang-co") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body><h1>Checkout</h1>
+            <script>fetch('/g/collect?v=2&tid=G-HANGCO123&en=begin_checkout&epn.value=80&cu=USD&gcd=13r3r3r3r5');</script>
+          </body></html>`);
+          return;
+        }
+        if (u.pathname === "/products/hang-sku") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'hangco.myshopify.com' };</script>
+            <main>
+              <form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form>
+              <a id="co-link" href="/checkouts/c/hang-co" style="display:none;">Proceed to Checkout</a>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-HANGCO123&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              fetch('/g/collect?v=2&tid=G-HANGCO123&en=view_item&epn.value=80&cu=USD&gcd=13r3r3r3r5');
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-HANGCO123&en=add_to_cart&epn.value=80&cu=USD&gcd=13r3r3r3r5');
+                document.getElementById('co-link').style.display = 'inline-block';
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'hangco.myshopify.com' };</script>
+          <main><a href="/products/hang-sku">Hang SKU $80.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-HANGCO123&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture17", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        const coRow = res.eventMatrix.find((r) => r.stage === "checkout" && r.pixelId === "G-HANGCO123");
+        assert.equal(coRow?.status, "attempted", "Unanswered checkout hit MUST stay attempted");
+        const cov = evaluateResultCoverage(res);
+        assert.equal(cov.verdict, "partial");
+        assert.match(cov.headline, /CHECKOUT SIGNAL UNCONFIRMED/i);
+        const pngHtml = buildProofCardHtml(res);
+        assert.ok(
+          pngHtml.includes('<div class="warn-box">') && !pngHtml.includes('<div class="pass-box">'),
+          "Proof PNG MUST NOT render green pass-box when checkout is attempted"
+        );
+        assert.ok(!pngHtml.includes("VERIFIED PASS"));
+        assert.ok(pngHtml.includes("CHECKOUT SIGNAL UNCONFIRMED"));
+      } finally {
+        for (const r of openHangingResponses) {
+          try { r.destroy(); } catch {}
+        }
         server.close();
       }
     });

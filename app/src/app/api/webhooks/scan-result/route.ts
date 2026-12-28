@@ -133,15 +133,16 @@ export async function POST(req: Request) {
     rawWarnings
   );
 
+  let evaluatedCoverage: ReturnType<typeof evaluateScanCoverage> | null = null;
   if (summary) {
-    const coverage = evaluateScanCoverage({
+    evaluatedCoverage = evaluateScanCoverage({
       domain,
       status: "completed",
       summary,
       bugs: allBugs,
       bug_count: criticalBugs.length,
     });
-    summary.verdict = coverage.verdict;
+    summary.verdict = evaluatedCoverage.verdict;
   }
 
   const updateMeta = await updateScanRecord(scanId, {
@@ -211,6 +212,15 @@ export async function POST(req: Request) {
     criticalCount: criticalBugs.length,
     advisoryCount: allBugs.length - criticalBugs.length,
     verdict: summary?.verdict || null,
+    coverage: evaluatedCoverage
+      ? {
+          verdict: evaluatedCoverage.verdict,
+          headline: evaluatedCoverage.headline,
+          explanation: evaluatedCoverage.explanation,
+          missingSteps: evaluatedCoverage.missingSteps,
+          checkoutInitiated: Boolean(evaluatedCoverage.checkoutInitiated),
+        }
+      : null,
     proofPngUrl,
     alertDecision: updateMeta.alertDecision,
     alertSent,

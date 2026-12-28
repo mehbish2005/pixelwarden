@@ -238,10 +238,11 @@ async function executeSingleJob(job) {
     const outcome = await deliverRecordForJob(job, rec);
 
     // Phase 2: Render & upload Proof Card PNG AFTER user already sees the live report (off the critical path!)
+    // Pass the web app's exact evaluated coverage so the PNG verdict & reasons ALWAYS match the web report!
     if (outcome.ok && rec && rec.status === "OK") {
       try {
         const tPng0 = Date.now();
-        await renderProofCard(browser, rec, pngOut);
+        await renderProofCard(browser, rec, pngOut, outcome.res?.coverage || null);
         if (fs.existsSync(pngOut)) {
           const buf = fs.readFileSync(pngOut);
           if (buf.length >= 32 && buf.length <= 2_500_000) {

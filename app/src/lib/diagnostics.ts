@@ -621,9 +621,7 @@ export function evaluateScanCoverage(
   const checkoutMatrixRows = primaryMatrixRows.filter((r) => r.stage === "checkout");
 
   const unconfirmedHomepageRows = homepageMatrixRows.filter((r) => r.status !== "verified");
-  const unconfirmedProductRows = productMatrixRows.filter(
-    (r) => r.status === "attempted" || r.status === "failed"
-  );
+  const unconfirmedProductRows = productMatrixRows.filter((r) => r.status !== "verified");
   const unconfirmedCartRows = cartMatrixRows.filter((r) => r.status !== "verified");
   const unconfirmedCheckoutRows = checkoutMatrixRows.filter((r) => r.status !== "verified");
 
@@ -962,7 +960,7 @@ export function evaluateScanCoverage(
           : hasUnconfirmedHomepageSignal
             ? `One or more expected homepage page_view/PageView signals were not verified with a confirmed HTTP 2xx response (${unconfirmedHomepageRows.map(formatUnconfirmedRow).join("; ")}).`
             : hasUnconfirmedProductSignal
-              ? `Product page tracking beacons were attempted or failed without a confirmed terminal HTTP 2xx collector response (${unconfirmedProductRows.map(formatUnconfirmedRow).join("; ")}).`
+              ? `One or more expected product page events (view_item / ViewContent) were missing or lacked a confirmed terminal HTTP 2xx collector response (${unconfirmedProductRows.map(formatUnconfirmedRow).join("; ")}).`
               : !primaryPixelsDetected
                 ? "No primary GA4 or Meta Pixel request received a confirmed terminal HTTP 2xx response (or only secondary beacons fired). PixelWarden does not issue a green Pass without confirmed primary tracking delivery."
                 : "Tracking tags were observed on loaded pages with 0 critical issues so far, but the automated crawler could not confirm Add-to-Cart. Use the free PixelWarden Chrome Extension Side Panel to click through Cart & Checkout directly in your browser for 100% coverage.";
