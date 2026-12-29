@@ -5,8 +5,11 @@
  * retryable claim release), Partner Ledger separation, and Creator Grants.
  */
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { GET as getProofRoute } from "../src/app/api/proofs/[id]/route";
+import { POST as postScanResultWebhook } from "../src/app/api/webhooks/scan-result/route";
 import {
   classifyBugSeverity,
   compareRetestAgainstBaseline,
@@ -569,13 +572,19 @@ async function main() {
     assert.ok(beforeProof && beforeProof.completed_at);
     const originalCompletedAt = beforeProof.completed_at;
 
-    // Attach Proof PNG TWICE (simulating webhook retry / repeat upload)
-    await attachScanProofPng(createdScan.id, `/api/proof/${createdScan.id}?v=1`);
-    await attachScanProofPng(createdScan.id, `/api/proof/${createdScan.id}?v=2`);
+    // Attach Proof PNG TWICE (simulating duplicate webhook delivery -> MUST be write-once & preserve FIRST proof!)
+    const firstAttach = await attachScanProofPng(createdScan.id, `/api/proof/${createdScan.id}?v=1`);
+    const secondAttach = await attachScanProofPng(createdScan.id, `/api/proof/${createdScan.id}?v=2`);
+    assert.equal(firstAttach.attached, true);
+    assert.equal(secondAttach.attached, false, "Duplicate attachScanProofPng MUST NOT overwrite an existing proof");
 
     const afterProof = await getScanRecord(createdScan.id);
     assert.ok(afterProof);
-    assert.equal(afterProof.proof_png_url, `/api/proof/${createdScan.id}?v=2`);
+    assert.equal(
+      afterProof.proof_png_url,
+      `/api/proof/${createdScan.id}?v=1`,
+      "Repeat proof callback MUST preserve the FIRST accepted proof URL"
+    );
     assert.equal(afterProof.status, "completed");
     assert.equal(afterProof.bug_count, 1, "Repeat proof PNG upload MUST NOT zero out bug_count");
     assert.equal(afterProof.bugs.length, 1, "Repeat proof PNG upload MUST NOT erase findings");
@@ -963,7 +972,279 @@ async function main() {
     db.prepare("DELETE FROM scans WHERE store_id = ?").run(weeklyStore.id);
     db.prepare("DELETE FROM stores WHERE id = ?").run(weeklyStore.id);
 
-    console.log("✔ 5. Billing, Idempotent Webhooks, Preview Redaction/Retest, Recovery Gates & Weekly Summary all verified!");
+    // 5k. P0 Private Proof Access Route Gate + Private Storage DTO Normalization
+    const privScan = await createScanRecord({
+      domain: "private-proof.example.com",
+      userId: uid,
+      targetUrl: "https://private-proof.example.com/products/kettle?preview_theme_id=554433",
+    });
+    const fakePng1 = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.alloc(48, 0x11),
+    ]);
+    const fakePng2 = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.alloc(48, 0x22),
+    ]);
+    const localProofPath = path.resolve(process.cwd(), ".data/proofs", `${privScan.id}.png`);
+    const prevWebhookSecret = process.env.SCANNER_WEBHOOK_SECRET;
+    process.env.SCANNER_WEBHOOK_SECRET = "qa_webhook_secret_123";
+    const signBody = (obj: Record<string, unknown>) => {
+      const raw = JSON.stringify(obj);
+      const sig = crypto
+        .createHmac("sha256", process.env.SCANNER_WEBHOOK_SECRET!)
+        .update(raw)
+        .digest("hex");
+      return { raw, sig };
+    };
+
+    try {
+      // 5l-1. Webhook MUST reject Phase-2 proofOnly before Phase-1 report is accepted as completed (HTTP 409)
+      const prematurePayload = signBody({
+        scanId: privScan.id,
+        domain: "private-proof.example.com",
+        proofOnly: true,
+        proofPngBase64: fakePng1.toString("base64"),
+      });
+      const prematureRes = await postScanResultWebhook(
+        new Request("http://localhost/api/webhooks/scan-result", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-pixelwarden-signature": prematurePayload.sig,
+          },
+          body: prematurePayload.raw,
+        })
+      );
+      assert.equal(prematureRes.status, 409, "proofOnly BEFORE Phase-1 completion MUST return HTTP 409");
+      assert.equal(fs.existsSync(localProofPath), false, "Rejected premature proof MUST NOT write a file");
+
+      // 5l-2. Phase-1 report acceptance returns completedAt revision
+      const phase1Body = signBody({
+        scanId: privScan.id,
+        domain: "private-proof.example.com",
+        status: "completed",
+        bugs: [],
+        warnings: [],
+        summary: {
+          ...fullSummary,
+          targetUrl: "https://private-proof.example.com/products/kettle?preview_theme_id=554433",
+          isPreviewUrl: true,
+          productUrl: "https://private-proof.example.com/products/kettle?preview_theme_id=554433",
+        },
+      });
+      const phase1Res = await postScanResultWebhook(
+        new Request("http://localhost/api/webhooks/scan-result", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-pixelwarden-signature": phase1Body.sig,
+          },
+          body: phase1Body.raw,
+        })
+      );
+      assert.equal(phase1Res.status, 200);
+      const phase1Json = await phase1Res.json();
+      assert.ok(phase1Json.completedAt, "Phase-1 response MUST return accepted completedAt revision");
+
+      // 5l-3. Phase-2 proofOnly with wrong revision MUST return HTTP 409
+      const badRevBody = signBody({
+        scanId: privScan.id,
+        domain: "private-proof.example.com",
+        proofOnly: true,
+        completedAt: "1999-01-01T00:00:00.000Z",
+        proofPngBase64: fakePng2.toString("base64"),
+      });
+      const badRevRes = await postScanResultWebhook(
+        new Request("http://localhost/api/webhooks/scan-result", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-pixelwarden-signature": badRevBody.sig,
+          },
+          body: badRevBody.raw,
+        })
+      );
+      assert.equal(badRevRes.status, 409, "Stale proofOnly revision MUST return HTTP 409");
+
+      // 5l-4. First valid Phase-2 proofOnly writes PNG #1; second duplicate proofOnly with PNG #2 MUST preserve PNG #1!
+      const p2First = signBody({
+        scanId: privScan.id,
+        domain: "private-proof.example.com",
+        proofOnly: true,
+        completedAt: phase1Json.completedAt,
+        proofPngBase64: fakePng1.toString("base64"),
+      });
+      const p2FirstRes = await postScanResultWebhook(
+        new Request("http://localhost/api/webhooks/scan-result", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-pixelwarden-signature": p2First.sig,
+          },
+          body: p2First.raw,
+        })
+      );
+      assert.equal(p2FirstRes.status, 200);
+      assert.ok(fs.existsSync(localProofPath));
+      assert.deepEqual(fs.readFileSync(localProofPath), fakePng1);
+
+      const p2Second = signBody({
+        scanId: privScan.id,
+        domain: "private-proof.example.com",
+        proofOnly: true,
+        completedAt: phase1Json.completedAt,
+        proofPngBase64: fakePng2.toString("base64"),
+      });
+      const p2SecondRes = await postScanResultWebhook(
+        new Request("http://localhost/api/webhooks/scan-result", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-pixelwarden-signature": p2Second.sig,
+          },
+          body: p2Second.raw,
+        })
+      );
+      assert.equal(p2SecondRes.status, 200);
+      const p2SecondJson = await p2SecondRes.json();
+      assert.equal(p2SecondJson.duplicate, true);
+      assert.deepEqual(
+        fs.readFileSync(localProofPath),
+        fakePng1,
+        "Duplicate proofOnly callback MUST preserve the FIRST accepted PNG bytes on disk"
+      );
+
+      // 5k. Verify ACTUAL /api/proofs/[id] GET handler blocks signed-out access to private proof with HTTP 403!
+      const unauthProofRes = await getProofRoute(
+        new Request(`http://localhost/api/proofs/${privScan.id}`),
+        { params: Promise.resolve({ id: privScan.id }) }
+      );
+      assert.equal(unauthProofRes.status, 403, "Signed-out request for private proof PNG MUST return HTTP 403");
+      assert.match(unauthProofRes.headers.get("cache-control") || "", /private,\s*no-store/i);
+
+      const badShareProofRes = await getProofRoute(
+        new Request(`http://localhost/api/proofs/${privScan.id}?share=invalidtoken123`),
+        { params: Promise.resolve({ id: privScan.id }) }
+      );
+      assert.equal(badShareProofRes.status, 403, "Invalid share token for private proof PNG MUST return HTTP 403");
+
+      const validShare = createReportShareToken(privScan.id);
+      const validShareProofRes = await getProofRoute(
+        new Request(`http://localhost/api/proofs/${privScan.id}?share=${validShare}`),
+        { params: Promise.resolve({ id: privScan.id }) }
+      );
+      assert.equal(validShareProofRes.status, 200, "Valid signed share token MUST download private proof PNG");
+      assert.equal(validShareProofRes.headers.get("content-type"), "image/png");
+      assert.match(validShareProofRes.headers.get("cache-control") || "", /private,\s*no-store/i);
+
+      // Verify toPublicScanDto NEVER exposes raw Supabase or `private:` storage URLs (owner OR non-owner)
+      const privateLocatorScan: ScanRecord = {
+        ...(await getScanRecord(privScan.id))!,
+        proof_png_url: `private:pixelwarden-private-proofs/${privScan.id}.png`,
+      };
+      assert.equal(toPublicScanDto(privateLocatorScan, uid).proof_png_url, `/api/proofs/${privScan.id}`);
+      assert.equal(toPublicScanDto(privateLocatorScan, null).proof_png_url, `/api/proofs/${privScan.id}`);
+    } finally {
+      if (prevWebhookSecret === undefined) {
+        delete process.env.SCANNER_WEBHOOK_SECRET;
+      } else {
+        process.env.SCANNER_WEBHOOK_SECRET = prevWebhookSecret;
+      }
+      if (fs.existsSync(localProofPath)) fs.unlinkSync(localProofPath);
+      db.prepare("DELETE FROM scans WHERE id = ?").run(privScan.id);
+    }
+
+    // 5m. P1 Strict Fix Receipt Positive Match (auto-selected different product OR missing preview_theme_id) + Distinct Checkout States
+    const baselineProductA: ScanRecord = {
+      ...baselineCheckoutBug,
+      id: "rpt_base_prod_a",
+      summary: {
+        ...missingMetaAtcScan.summary!,
+        productUrl: "https://shop.example.com/products/product-a",
+        checkoutConfirmed: true,
+      },
+    };
+    const retestDifferentProductB: ScanRecord = {
+      ...retestWithCheckout,
+      id: "rpt_retest_prod_b",
+      summary: {
+        ...missingMetaAtcScan.summary!,
+        productUrl: "https://shop.example.com/products/product-b",
+        checkoutConfirmed: true,
+      },
+    };
+    const cmpDiffProduct = compareRetestAgainstBaseline(baselineProductA, retestDifferentProductB);
+    assert.equal(
+      cmpDiffProduct.status,
+      "inconclusive",
+      "Retest that auto-selected a different product MUST NOT resolve baseline Fix Receipt"
+    );
+    assert.match(cmpDiffProduct.incomparableReason || "", /product-b.*product-a/i);
+
+    const baselineWithThemeId: ScanRecord = {
+      ...baselineProductA,
+      id: "rpt_base_theme",
+      summary: {
+        ...baselineProductA.summary!,
+        targetUrl: "https://shop.example.com/?preview_theme_id=777888",
+        isPreviewUrl: true,
+      },
+    };
+    const retestMissingThemeId: ScanRecord = {
+      ...retestWithCheckout,
+      id: "rpt_retest_missing_theme",
+      summary: {
+        ...baselineProductA.summary!,
+        targetUrl: "https://shop.example.com/",
+        isPreviewUrl: true,
+      },
+    };
+    const cmpMissingTheme = compareRetestAgainstBaseline(baselineWithThemeId, retestMissingThemeId);
+    assert.equal(
+      cmpMissingTheme.status,
+      "inconclusive",
+      "Retest missing baseline preview_theme_id MUST NOT resolve Fix Receipt"
+    );
+    assert.match(cmpMissingTheme.incomparableReason || "", /missing.*preview theme ID/i);
+
+    // Distinct checkout states: login-blocked & unavailable HTTP 200 NEVER say "wasn't tested automatically" or "FULL FUNNEL VERIFIED"!
+    const loginBlockedScan: ScanRecord = {
+      ...retestSkippedCheckout,
+      id: "rpt_co_blocked",
+      summary: {
+        ...missingMetaAtcScan.summary!,
+        checkoutAttempted: true,
+        checkoutState: "blocked",
+        checkoutConfirmed: false,
+        checkoutGate: "otp_login_required",
+        checkoutMethod: "Blocked by OTP / Login gate on checkout route",
+      },
+    };
+    const covBlocked = evaluateScanCoverage(loginBlockedScan);
+    assert.equal(covBlocked.verdict, "partial");
+    assert.match(covBlocked.headline, /CHECKOUT BLOCKED BY LOGIN GATE/i);
+    assert.ok(!/wasn't tested automatically/i.test(covBlocked.explanation));
+
+    const unavailableCheckoutScan: ScanRecord = {
+      ...retestSkippedCheckout,
+      id: "rpt_co_unavail",
+      summary: {
+        ...missingMetaAtcScan.summary!,
+        checkoutAttempted: true,
+        checkoutState: "failed",
+        checkoutConfirmed: false,
+        checkoutBeaconObserved: true,
+        checkoutHttpStatus: 200,
+        checkoutMethod: "Checkout unavailable (Checkout temporarily unavailable)",
+      },
+    };
+    const covUnavail = evaluateScanCoverage(unavailableCheckoutScan);
+    assert.equal(covUnavail.verdict, "partial");
+    assert.match(covUnavail.headline, /CHECKOUT FAILED TO LOAD/i);
+    assert.ok(!/FULL FUNNEL VERIFIED/i.test(covUnavail.headline));
+
+    console.log("✔ 5. Billing, Idempotent Webhooks, Private Proof Gate, Write-Once Proofs, Strict Product/Theme Fix Receipts & Checkout States all verified!");
   } finally {
     // Clean up temporary QA test rows cleanly
     db.prepare("DELETE FROM partner_referrals WHERE partner_code = ?").run(partnerCode);

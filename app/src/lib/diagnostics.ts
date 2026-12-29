@@ -521,30 +521,50 @@ function formatDurationBetween(startIso: string | null, endIso: string | null): 
   return remHrs > 0 ? `${days}d ${remHrs}h` : `${days}d`;
 }
 
+function extractNormalizedPath(rawUrl?: string | null): string {
+  const s = String(rawUrl || "").trim();
+  if (!s) return "";
+  try {
+    const u = new URL(s.startsWith("http") ? s : `https://${s}`);
+    const p = u.pathname.replace(/\/+$/, "");
+    return p ? p.toLowerCase() : "";
+  } catch {
+    return "";
+  }
+}
+
+function extractPreviewThemeIdFromUrl(rawUrl?: string | null): string {
+  const s = String(rawUrl || "").trim();
+  if (!s) return "";
+  try {
+    const u = new URL(s.startsWith("http") ? s : `https://${s}`);
+    return (
+      u.searchParams.get("preview_theme_id") ||
+      u.searchParams.get("pb") ||
+      ""
+    ).trim();
+  } catch {
+    return "";
+  }
+}
+
 function extractTargetComparisonKey(scan: ScanRecord): {
   domain: string;
   isPreview: boolean;
   previewThemeId: string;
   explicitPath: string;
+  productPath: string;
 } {
   const domain = String(scan.domain || "").replace(/^www\./i, "").toLowerCase();
   const rawTarget = String(scan.summary?.targetUrl || "").trim();
-  let previewThemeId = "";
-  let explicitPath = "";
-  if (rawTarget) {
-    try {
-      const u = new URL(rawTarget.startsWith("http") ? rawTarget : `https://${rawTarget}`);
-      previewThemeId = (
-        u.searchParams.get("preview_theme_id") ||
-        u.searchParams.get("pb") ||
-        ""
-      ).trim();
-      const p = u.pathname.replace(/\/+$/, "");
-      if (p && p !== "") explicitPath = p.toLowerCase();
-    } catch {}
-  }
+  const rawProduct = String(scan.summary?.productUrl || "").trim();
+  const previewThemeId =
+    extractPreviewThemeIdFromUrl(rawTarget) ||
+    extractPreviewThemeIdFromUrl(rawProduct);
+  const explicitPath = extractNormalizedPath(rawTarget);
+  const productPath = extractNormalizedPath(rawProduct);
   const isPreview = Boolean(scan.summary?.isPreviewUrl || previewThemeId);
-  return { domain, isPreview, previewThemeId, explicitPath };
+  return { domain, isPreview, previewThemeId, explicitPath, productPath };
 }
 
 /**
@@ -557,8 +577,10 @@ export function compareRetestAgainstBaseline(
   const baseCrit = (baseline.bugs || []).filter((b) => b.severity !== "warning");
   const retestCrit = (retest.bugs || []).filter((b) => b.severity !== "warning");
 
-  // Target comparability gate: a retest of a different storefront version (e.g. live homepage
-  // vs Shopify draft preview_theme_id, or different explicit product target) MUST NOT issue a Resolved receipt!
+  // Strict target comparability gate: require positive matches on domain, preview mode,
+  // Shopify preview_theme_id, explicit target path, AND audited product path whenever
+  // specified by the baseline scan so a retest on a different product or theme can NEVER
+  // mark the baseline issue Resolved!
   const baseTarget = extractTargetComparisonKey(baseline);
   const retestTarget = extractTargetComparisonKey(retest);
   let incomparableReason = "";
@@ -570,18 +592,25 @@ export function compareRetestAgainstBaseline(
       : "Baseline audited the live storefront, but the retest targeted a draft preview theme.";
   } else if (
     baseTarget.previewThemeId &&
-    retestTarget.previewThemeId &&
-    baseTarget.previewThemeId !== retestTarget.previewThemeId
+    retestTarget.previewThemeId !== baseTarget.previewThemeId
   ) {
-    incomparableReason = "Retest targeted a different Shopify preview theme ID than the baseline scan.";
+    incomparableReason = retestTarget.previewThemeId
+      ? `Retest targeted Shopify preview theme ID "${retestTarget.previewThemeId}" instead of baseline theme ID "${baseTarget.previewThemeId}".`
+      : `Retest is missing the baseline Shopify preview theme ID "${baseTarget.previewThemeId}".`;
   } else if (
     baseTarget.explicitPath &&
-    retestTarget.explicitPath &&
-    baseTarget.explicitPath !== retestTarget.explicitPath
+    retestTarget.explicitPath !== baseTarget.explicitPath
   ) {
-    incomparableReason = `Retest targeted "${retestTarget.explicitPath}" instead of baseline path "${baseTarget.explicitPath}".`;
-  } else if (baseTarget.explicitPath && !retestTarget.explicitPath && baseTarget.isPreview) {
-    incomparableReason = `Retest dropped the baseline target path "${baseTarget.explicitPath}".`;
+    incomparableReason = retestTarget.explicitPath
+      ? `Retest targeted "${retestTarget.explicitPath}" instead of baseline path "${baseTarget.explicitPath}".`
+      : `Retest dropped the baseline target path "${baseTarget.explicitPath}".`;
+  } else if (
+    baseTarget.productPath &&
+    retestTarget.productPath !== baseTarget.productPath
+  ) {
+    incomparableReason = retestTarget.productPath
+      ? `Retest audited product "${retestTarget.productPath}" instead of baseline product "${baseTarget.productPath}".`
+      : `Retest did not verify the baseline product "${baseTarget.productPath}".`;
   }
 
   if (incomparableReason) {
@@ -773,7 +802,32 @@ export function evaluateScanCoverage(
     (typeof summary?.checkoutHttpStatus === "number" && summary.checkoutHttpStatus >= 400) ||
       /returned HTTP [45]\d\d/i.test(String(summary?.checkoutMethod || ""))
   );
-  const checkoutInitiated = Boolean(summary?.checkoutConfirmed) && !checkoutHttpFailed;
+  const checkoutUnavailableFailed = Boolean(
+    summary?.checkoutState === "failed" ||
+      /unavailable|without a rendered checkout view|failed to load/i.test(
+        String(summary?.checkoutMethod || "")
+      )
+  );
+  const checkoutFailed = checkoutHttpFailed || checkoutUnavailableFailed;
+  const checkoutBlocked = Boolean(
+    !checkoutFailed &&
+      (summary?.checkoutState === "blocked" ||
+        summary?.checkoutGate === "otp_login_required" ||
+        /otp\s*\/\s*login\s*gate/i.test(String(summary?.checkoutMethod || "")))
+  );
+  const checkoutInitiated =
+    Boolean(summary?.checkoutConfirmed) && !checkoutFailed && !checkoutBlocked;
+  const checkoutAttemptedNotReached = Boolean(
+    !checkoutInitiated &&
+      !checkoutFailed &&
+      !checkoutBlocked &&
+      (summary?.checkoutState === "attempted_not_reached" ||
+        summary?.checkoutAttempted === true ||
+        summary?.checkoutBeaconObserved === true ||
+        /not reached|stayed on prior page|remained on screen|did not open/i.test(
+          String(summary?.checkoutMethod || "")
+        ))
+  );
 
   const missingCartSignals = advisoryBugs.filter(
     (b) =>
@@ -878,10 +932,19 @@ export function evaluateScanCoverage(
           .join("; ")
       );
     }
-    if (checkoutHttpFailed) {
+    if (checkoutFailed) {
       missingSteps.push(
         summary?.checkoutMethod ||
-          `Checkout route failed to load (HTTP ${summary?.checkoutHttpStatus || "error"})`
+          `Checkout failed to load (${summary?.checkoutHttpStatus ? `HTTP ${summary.checkoutHttpStatus}` : "unavailable"})`
+      );
+    } else if (checkoutBlocked) {
+      missingSteps.push(
+        "Checkout attempted, but blocked by storefront login / OTP gate (verify in Chrome Extension)"
+      );
+    } else if (checkoutAttemptedNotReached) {
+      missingSteps.push(
+        summary?.checkoutMethod ||
+          "Checkout was attempted, but a rendered checkout view did not open"
       );
     } else if (!checkoutInitiated) {
       missingSteps.push("Checkout initiation was not tested automatically");
@@ -1008,7 +1071,9 @@ export function evaluateScanCoverage(
     productPageVerified &&
     cartMutationVerified &&
     !hasMissingCartSignal &&
-    !checkoutHttpFailed &&
+    !checkoutFailed &&
+    !checkoutBlocked &&
+    !checkoutAttemptedNotReached &&
     !hasUnconfirmedCheckoutSignal
   ) {
     return {
@@ -1037,49 +1102,65 @@ export function evaluateScanCoverage(
   }
 
   if (pixelsDetected) {
-    const partialHeadline = checkoutHttpFailed
+    const partialHeadline = checkoutFailed
       ? "PARTIAL CHECK · CHECKOUT FAILED TO LOAD"
-      : hasUnconfirmedCheckoutSignal
-        ? "PARTIAL CHECK · CHECKOUT SIGNAL UNCONFIRMED"
-        : hasMissingCartSignal
-          ? "PARTIAL CHECK · CART SIGNAL UNCONFIRMED"
-          : hasUnconfirmedHomepageSignal
-            ? "PARTIAL CHECK · HOMEPAGE SIGNAL UNCONFIRMED"
-            : hasUnconfirmedProductSignal
-              ? "PARTIAL CHECK · PRODUCT SIGNAL UNCONFIRMED"
-              : !primaryPixelsDetected
-                ? "PARTIAL CHECK · UNCONFIRMED COLLECTOR OR SECONDARY TAGS"
-                : "PARTIAL CHECK · INCOMPLETE FUNNEL COVERAGE";
+      : checkoutBlocked
+        ? "PARTIAL CHECK · CHECKOUT BLOCKED BY LOGIN GATE"
+        : checkoutAttemptedNotReached
+          ? "PARTIAL CHECK · CHECKOUT ATTEMPTED BUT NOT REACHED"
+          : hasUnconfirmedCheckoutSignal
+            ? "PARTIAL CHECK · CHECKOUT SIGNAL UNCONFIRMED"
+            : hasMissingCartSignal
+              ? "PARTIAL CHECK · CART SIGNAL UNCONFIRMED"
+              : hasUnconfirmedHomepageSignal
+                ? "PARTIAL CHECK · HOMEPAGE SIGNAL UNCONFIRMED"
+                : hasUnconfirmedProductSignal
+                  ? "PARTIAL CHECK · PRODUCT SIGNAL UNCONFIRMED"
+                  : !primaryPixelsDetected
+                    ? "PARTIAL CHECK · UNCONFIRMED COLLECTOR OR SECONDARY TAGS"
+                    : "PARTIAL CHECK · INCOMPLETE FUNNEL COVERAGE";
 
-    const partialExplanation = checkoutHttpFailed
-      ? `The checkout navigation failed (${summary?.checkoutMethod || `HTTP ${summary?.checkoutHttpStatus || "error"}`}), so checkout tracking could not be verified.`
-      : hasUnconfirmedCheckoutSignal
-        ? `Checkout was reached, but one or more expected checkout events were missing or lacked a confirmed terminal HTTP 2xx collector response (${
-            unconfirmedCheckoutRows.length > 0
-              ? unconfirmedCheckoutRows.map(formatUnconfirmedRow).join("; ")
-              : missingCheckoutSignals.map((m) => m.code).join(", ")
-          }).`
-        : hasMissingCartSignal
-          ? `Cart mutation was confirmed, but ${
-              unconfirmedCartRows.length > 0
-                ? unconfirmedCartRows.map(formatUnconfirmedRow).join("; ")
-                : missingCartSignals
-                    .map((m) =>
-                      m.code === "META_ADD_TO_CART_NOT_FIRING"
-                        ? `Meta AddToCart${m.pixelId ? ` (${m.pixelId})` : ""}`
-                        : `GA4 add_to_cart${m.pixelId ? ` (${m.pixelId})` : ""}`
-                    )
-                    .join(" and ")
-            }.${
-              checkoutInitiated ? "" : " Checkout wasn't tested."
-            } Verify server-side CAPI/sGTM or run a guided Chrome Extension check.`
-          : hasUnconfirmedHomepageSignal
-            ? `One or more expected homepage page_view/PageView signals were not verified with a confirmed HTTP 2xx response (${unconfirmedHomepageRows.map(formatUnconfirmedRow).join("; ")}).`
-            : hasUnconfirmedProductSignal
-              ? `One or more expected product page events (view_item / ViewContent) were missing or lacked a confirmed terminal HTTP 2xx collector response (${unconfirmedProductRows.map(formatUnconfirmedRow).join("; ")}).`
-              : !primaryPixelsDetected
-                ? "No primary GA4 or Meta Pixel request received a confirmed terminal HTTP 2xx response (or only secondary beacons fired). PixelWarden does not issue a green Pass without confirmed primary tracking delivery."
-                : "Tracking tags were observed on loaded pages with 0 critical issues so far, but the automated crawler could not confirm Add-to-Cart. Use the free PixelWarden Chrome Extension Side Panel to click through Cart & Checkout directly in your browser for 100% coverage.";
+    const partialExplanation = checkoutFailed
+      ? `Checkout was attempted, but failed to render a usable checkout view (${summary?.checkoutMethod || `HTTP ${summary?.checkoutHttpStatus || "error"}`}), so checkout tracking could not be verified.`
+      : checkoutBlocked
+        ? "Homepage, consent banner, product page, and confirmed Add-to-Cart passed, but checkout was attempted and blocked by a storefront login/OTP gate. Use the PixelWarden Chrome Extension in a signed-in browser session to complete checkout verification."
+        : checkoutAttemptedNotReached
+          ? `Checkout was attempted, but the browser did not open a rendered checkout view (${summary?.checkoutMethod || "stayed on prior page"}), so checkout tracking could not be confirmed.`
+          : hasUnconfirmedCheckoutSignal
+            ? `Checkout was reached, but one or more expected checkout events were missing or lacked a confirmed terminal HTTP 2xx collector response (${
+                unconfirmedCheckoutRows.length > 0
+                  ? unconfirmedCheckoutRows.map(formatUnconfirmedRow).join("; ")
+                  : missingCheckoutSignals.map((m) => m.code).join(", ")
+              }).`
+            : hasMissingCartSignal
+              ? `Cart mutation was confirmed, but ${
+                  unconfirmedCartRows.length > 0
+                    ? unconfirmedCartRows.map(formatUnconfirmedRow).join("; ")
+                    : missingCartSignals
+                        .map((m) =>
+                          m.code === "META_ADD_TO_CART_NOT_FIRING"
+                            ? `Meta AddToCart${m.pixelId ? ` (${m.pixelId})` : ""}`
+                            : `GA4 add_to_cart${m.pixelId ? ` (${m.pixelId})` : ""}`
+                        )
+                        .join(" and ")
+                }.${
+                  checkoutInitiated
+                    ? ""
+                    : checkoutBlocked
+                      ? " Checkout was blocked by a login/OTP gate."
+                      : checkoutFailed
+                        ? " Checkout failed to load."
+                        : checkoutAttemptedNotReached
+                          ? " Checkout was attempted but did not open."
+                          : " Checkout wasn't tested."
+                } Verify server-side CAPI/sGTM or run a guided Chrome Extension check.`
+              : hasUnconfirmedHomepageSignal
+                ? `One or more expected homepage page_view/PageView signals were not verified with a confirmed HTTP 2xx response (${unconfirmedHomepageRows.map(formatUnconfirmedRow).join("; ")}).`
+                : hasUnconfirmedProductSignal
+                  ? `One or more expected product page events (view_item / ViewContent) were missing or lacked a confirmed terminal HTTP 2xx collector response (${unconfirmedProductRows.map(formatUnconfirmedRow).join("; ")}).`
+                  : !primaryPixelsDetected
+                    ? "No primary GA4 or Meta Pixel request received a confirmed terminal HTTP 2xx response (or only secondary beacons fired). PixelWarden does not issue a green Pass without confirmed primary tracking delivery."
+                    : "Tracking tags were observed on loaded pages with 0 critical issues so far, but the automated crawler could not confirm Add-to-Cart. Use the free PixelWarden Chrome Extension Side Panel to click through Cart & Checkout directly in your browser for 100% coverage.";
 
     return {
       verdict: "partial",

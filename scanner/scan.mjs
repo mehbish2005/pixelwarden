@@ -1263,9 +1263,10 @@ async function tryCheckoutInitiation(page) {
       return {
         attempted: Boolean(gate),
         confirmed: false,
+        state: gate ? "blocked" : "not_attempted",
         httpStatus: null,
         gate,
-        method: gate ? "OTP / Login gate reached" : "Not triggered",
+        method: gate ? "Blocked by OTP / Login gate" : "Not triggered",
         url: "",
       };
     }
@@ -1302,16 +1303,30 @@ async function tryCheckoutInitiation(page) {
         return {
           attempted: true,
           confirmed: false,
+          state: "failed",
           httpStatus: checkoutNavTerminalStatus,
           gate: "",
           url: "",
           method: `Checkout route returned HTTP ${checkoutNavTerminalStatus}`,
         };
       }
-      // STRICT DOM VERIFICATION: a URL change to /checkout that left the product Add-to-Cart form visibly
-      // on screen (e.g. fake history.pushState) MUST NOT confirm checkout!
-      const productStillOnScreen = await page
+      // STRICT POSITIVE DOM VERIFICATION:
+      // 1. Reject URL changes to /checkout that leave the product Add-to-Cart form visibly on screen (e.g. pushState)
+      // 2. Reject HTTP 200 login / OTP walls
+      // 3. Reject HTTP 200 outage / error / unavailable / empty-cart pages (e.g. "Checkout temporarily unavailable")
+      // 4. Require POSITIVE rendered evidence of an interactive checkout view (checkout form/inputs/payment/shipping controls)
+      const domInspection = await page
         .evaluate(() => {
+          const isVisible = (el) => {
+            if (!el) return false;
+            const st = window.getComputedStyle(el);
+            if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") === 0) {
+              return false;
+            }
+            const r = el.getBoundingClientRect();
+            return r.width > 4 && r.height > 4;
+          };
+
           const prodForms = Array.from(
             document.querySelectorAll(
               'form[action*="/cart/add"], button[name="add"], button.single_add_to_cart_button'
@@ -1322,18 +1337,89 @@ async function tryCheckoutInitiation(page) {
             const r = el.getBoundingClientRect();
             return st.display !== "none" && st.visibility !== "hidden" && r.width > 12 && r.height > 12;
           });
-          const hasExplicitCheckoutForm = Boolean(
-            document.querySelector(
-              '#checkout-main, [data-testid*="checkout-form" i], input[autocomplete*="shipping" i], input[name*="checkout[email]"]'
-            )
+
+          const explicitCheckoutSelectors = [
+            "#checkout-main",
+            "#Form0",
+            'form[action*="checkout" i]',
+            '[data-testid*="checkout-form" i]',
+            '[data-checkout-field]',
+            'input[autocomplete*="shipping" i]',
+            'input[autocomplete*="billing" i]',
+            'input[autocomplete*="address" i]',
+            'input[autocomplete*="cc-" i]',
+            'input[name*="checkout[" i]',
+            'input[name*="shipping" i]',
+            'input[name*="address1" i]',
+            'input[name*="postal" i]',
+            'input[name*="zip" i]',
+            'iframe[src*="card-fields" i]',
+            'iframe[name*="card-fields" i]',
+            'iframe[src*="stripe" i]',
+            'iframe[src*="paypal" i]',
+            'iframe[src*="shop.app" i]',
+            'iframe[src*="checkout" i]',
+            "[data-shopify-buttoncontainer]",
+            "shop-pay-wallet-button",
+          ].join(", ");
+
+          const hasExplicitCheckoutControl = Array.from(
+            document.querySelectorAll(explicitCheckoutSelectors)
+          ).some(isVisible);
+
+          const hasContactEmailInput = Array.from(
+            document.querySelectorAll('input[type="email"], input[autocomplete*="email" i], input[name*="email" i]')
+          ).some(isVisible);
+
+          const hasPasswordField = Array.from(
+            document.querySelectorAll('input[type="password"]')
+          ).some(isVisible);
+
+          const hasCheckoutSubmitOrPaymentBtn = Array.from(
+            document.querySelectorAll('button, input[type="submit"], [role="button"]')
+          ).some((el) => {
+            if (!isVisible(el)) return false;
+            const txt = (el.innerText || el.value || el.getAttribute("aria-label") || "")
+              .replace(/\s+/g, " ")
+              .trim();
+            return /\b(?:pay now|complete order|place order|continue to shipping|continue to payment|continue to delivery|review order|shop pay|apple pay|google pay|paypal|express checkout)\b/i.test(
+              txt
+            );
+          });
+
+          const bodyText = `${document.title || ""} ${(document.body?.innerText || "").replace(/\s+/g, " ")}`.trim();
+          const hasOrderSummaryText =
+            /\b(?:order summary|subtotal|shipping method|delivery method|payment method|billing address|shipping address|contact information)\b/i.test(
+              bodyText
+            );
+
+          const unavailableMatch = bodyText.match(
+            /\b(?:checkout(?:\s+is)?\s+(?:temporarily\s+)?unavailable|temporarily\s+unavailable|service\s+unavailable|store(?:\s+is)?\s+(?:currently\s+)?unavailable|something\s+went\s+wrong|unexpected\s+error|under\s+maintenance|scheduled\s+maintenance|cannot\s+proceed\s+to\s+checkout|unable\s+to\s+(?:load|process|open)\s+checkout|your\s+cart\s+is\s+empty|cart\s+is\s+empty|no\s+items\s+in\s+(?:your\s+)?cart|page\s+not\s+found|404\s+not\s+found)\b/i
           );
-          return hasVisibleProductForm && !hasExplicitCheckoutForm;
+
+          const hasPositiveCheckoutEvidence = Boolean(
+            hasExplicitCheckoutControl ||
+              (hasContactEmailInput && !hasPasswordField && (hasOrderSummaryText || hasCheckoutSubmitOrPaymentBtn)) ||
+              (hasCheckoutSubmitOrPaymentBtn && hasOrderSummaryText)
+          );
+
+          return {
+            productStillOnScreen: hasVisibleProductForm && !hasExplicitCheckoutControl,
+            unavailableReason: unavailableMatch ? unavailableMatch[0] : "",
+            hasPositiveCheckoutEvidence,
+          };
         })
-        .catch(() => false);
-      if (productStillOnScreen) {
+        .catch(() => ({
+          productStillOnScreen: false,
+          unavailableReason: "",
+          hasPositiveCheckoutEvidence: false,
+        }));
+
+      if (domInspection.productStillOnScreen) {
         return {
           attempted: true,
           confirmed: false,
+          state: "attempted_not_reached",
           httpStatus: checkoutNavTerminalStatus,
           gate: "",
           url: "",
@@ -1346,29 +1432,53 @@ async function tryCheckoutInitiation(page) {
         return {
           attempted: true,
           confirmed: false,
+          state: "blocked",
           httpStatus: checkoutNavTerminalStatus,
           gate: checkoutPageGate,
           url: "",
-          method: "OTP / Login gate on checkout route",
+          method: "Blocked by OTP / Login gate on checkout route",
+        };
+      }
+      if (domInspection.unavailableReason && !domInspection.hasPositiveCheckoutEvidence) {
+        return {
+          attempted: true,
+          confirmed: false,
+          state: "failed",
+          httpStatus: checkoutNavTerminalStatus,
+          gate: "",
+          url: "",
+          method: `Checkout unavailable (${domInspection.unavailableReason})`,
+        };
+      }
+      if (!domInspection.hasPositiveCheckoutEvidence) {
+        return {
+          attempted: true,
+          confirmed: false,
+          state: "failed",
+          httpStatus: checkoutNavTerminalStatus,
+          gate: "",
+          url: "",
+          method: "Checkout route loaded without a rendered checkout view",
         };
       }
     } else {
       // Check if an unmistakable embedded checkout shell opened (never confuse a product page for checkout!)
       try {
         reachedCheckoutComponent = await page.evaluate(() => {
-          const hasProductForm = Array.from(
-            document.querySelectorAll('form[action*="/cart/add"], button[name="add"]')
-          ).some((el) => {
+          const isVisible = (el) => {
             const st = window.getComputedStyle(el);
             const r = el.getBoundingClientRect();
             return st.display !== "none" && st.visibility !== "hidden" && r.width > 12 && r.height > 12;
-          });
+          };
+          const hasProductForm = Array.from(
+            document.querySelectorAll('form[action*="/cart/add"], button[name="add"]')
+          ).some(isVisible);
           if (hasProductForm) return false;
-          return Boolean(
-            document.querySelector(
+          return Array.from(
+            document.querySelectorAll(
               '#checkout-main, [data-testid*="checkout-form" i], input[autocomplete="shipping street-address"], input[name*="checkout[email]"]'
             )
-          );
+          ).some(isVisible);
         });
       } catch {}
     }
@@ -1379,6 +1489,7 @@ async function tryCheckoutInitiation(page) {
     return {
       attempted: true,
       confirmed,
+      state: confirmed ? "verified" : gate ? "blocked" : "attempted_not_reached",
       httpStatus: checkoutNavTerminalStatus,
       gate,
       url: confirmed ? currentUrl : "",
@@ -1387,7 +1498,7 @@ async function tryCheckoutInitiation(page) {
         : reachedCheckoutComponent
           ? "dom:checkout_component"
           : gate
-            ? "OTP / Login gate reached"
+            ? "Blocked by OTP / Login gate"
             : "Not reached (stayed on prior page)",
     };
   } finally {
@@ -1395,9 +1506,27 @@ async function tryCheckoutInitiation(page) {
   }
 }
 
+export function redactPreviewParamsInText(input) {
+  let s = String(input ?? "");
+  if (!s) return s;
+  s = s.replace(
+    /([?&])(?:preview_theme_id|pb|key|token|_ab|_fd|_sc)=[^&#\s"'<>)]*/gi,
+    (_match, sep) => (sep === "?" ? "?" : "")
+  );
+  s = s
+    .replace(/\?&+/g, "?")
+    .replace(/\?(?=[\s"'<>)\]]|$)/g, "")
+    .replace(/&&+/g, "&");
+  s = s.replace(
+    /(%(?:3F|26))(?:preview_theme_id|pb|key|token|_ab|_fd|_sc)%3D[^%&#\s"'<>)]*/gi,
+    ""
+  );
+  return s;
+}
+
 export function buildProofCardHtml(result, coverageOverride = null) {
   const esc = (s) =>
-    String(s ?? "")
+    redactPreviewParamsInText(s)
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;");
@@ -1448,13 +1577,18 @@ export function buildProofCardHtml(result, coverageOverride = null) {
   const checkoutStatusLabel =
     typeof result.checkoutHttpStatus === "number" && result.checkoutHttpStatus >= 400
       ? `Failed (HTTP ${result.checkoutHttpStatus})`
-      : cov.checkoutInitiated
-        ? "Verified"
-        : result.checkoutConfirmed
-          ? "Signal unconfirmed"
-          : result.checkoutGate === "otp_login_required"
-            ? "OTP/Login Gate"
-            : "Not tested";
+      : result.checkoutState === "failed" ||
+          /unavailable|without a rendered checkout view|failed to load/i.test(String(result.checkoutMethod || ""))
+        ? "Failed / Unavailable"
+        : cov.checkoutInitiated
+          ? "Verified"
+          : result.checkoutConfirmed
+            ? "Signal unconfirmed"
+            : result.checkoutState === "blocked" || result.checkoutGate === "otp_login_required"
+              ? "Blocked (OTP/Login Gate)"
+              : result.checkoutState === "attempted_not_reached" || result.checkoutAttempted
+                ? "Attempted (Not reached)"
+                : "Not tested";
 
   return `<!doctype html>
   <html>
@@ -1890,6 +2024,8 @@ export async function scanDomain(browser, target, opts = {}) {
   let consentAccepted = "";
   let atcConfirmed = false;
   let atcMethod = "";
+  let checkoutAttempted = false;
+  let checkoutState = "not_attempted";
   let checkoutConfirmed = false;
   let checkoutGate = "";
   let checkoutMethod = "Not triggered";
@@ -2388,8 +2524,21 @@ export async function scanDomain(browser, target, opts = {}) {
           .catch(() => 0);
 
         const checkout = await tryCheckoutInitiation(page);
+        checkoutAttempted = Boolean(checkout.attempted);
+        checkoutState =
+          checkout.state ||
+          (checkout.confirmed
+            ? "verified"
+            : checkout.gate
+              ? "blocked"
+              : checkout.attempted
+                ? "attempted_not_reached"
+                : "not_attempted");
         checkoutGate = checkout.gate || "";
         checkoutHttpStatus = typeof checkout.httpStatus === "number" ? checkout.httpStatus : null;
+        if (!checkout.attempted) {
+          checkoutMethod = checkout.method || "Not triggered";
+        }
         if (checkout.attempted) {
           // Per-destination checkout observation window: catches delayed checkout hits up to +4.8s
           // (including +3.0s delayed begin_checkout / InitiateCheckout) AND holds 1.4s after first hit
@@ -2458,16 +2607,18 @@ export async function scanDomain(browser, target, opts = {}) {
             checkoutGa4Events.some((e) => e.event === "begin_checkout" && e.deliveryState !== "failed") ||
             checkoutMetaEvents.some((e) => e.event === "InitiateCheckout" && e.deliveryState !== "failed");
 
-          // CRITICAL ACCURACY FIX: Require real checkout route or verified checkout component;
-          // a `begin_checkout` beacon fired while stuck on the product page MUST NOT mark checkout as reached!
+          // CRITICAL ACCURACY FIX: Require positive rendered checkout view;
+          // a `begin_checkout` beacon fired on a prior page or unavailable/error page MUST NOT mark checkout as reached!
           checkoutNavConfirmed = Boolean(checkout.confirmed);
           checkoutConfirmed = checkoutNavConfirmed;
           checkoutUrl = checkout.confirmed ? checkout.url || page.url() : "";
           checkoutMethod = checkout.confirmed
             ? checkout.method
-            : checkoutBeaconObserved
-              ? "Not reached (beacon fired without checkout navigation)"
-              : checkout.method;
+            : checkoutState === "failed" || checkoutState === "blocked"
+              ? checkout.method
+              : checkoutBeaconObserved
+                ? "Not reached (beacon fired without checkout navigation)"
+                : checkout.method;
 
           // Still validate any checkout tags that fired (e.g. duplicate or invalid revenue on click)
           if (checkoutNavConfirmed || checkoutBeaconObserved) {
@@ -2570,6 +2721,8 @@ export async function scanDomain(browser, target, opts = {}) {
     atcConfirmed,
     atcMethod,
     atcActionId,
+    checkoutAttempted,
+    checkoutState,
     checkoutConfirmed,
     checkoutBeaconObserved,
     checkoutHttpStatus,
@@ -2623,6 +2776,8 @@ export async function scanDomain(browser, target, opts = {}) {
     secondaryPageVerified,
     atcConfirmed,
     atcMethod,
+    checkoutAttempted,
+    checkoutState,
     checkoutConfirmed,
     checkoutBeaconObserved,
     checkoutHttpStatus,

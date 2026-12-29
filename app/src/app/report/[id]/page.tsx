@@ -84,6 +84,7 @@ export default async function ReportPage(props: {
             initialScan={safeScan}
             initialBaselineScan={safeBaseline}
             user={user}
+            shareToken={shareToken}
           />
         )}
       </main>

@@ -94,6 +94,7 @@ export async function POST(
       ip,
       domainInput: preservedTargetInput,
       storeId: linkedStoreId,
+      pinnedProductUrl: overrideTargetUrl ? null : original.summary?.productUrl || null,
       retestOfScanId: rootIncidentId,
       allowReservedFixRetest: hasReportedIssue,
     });

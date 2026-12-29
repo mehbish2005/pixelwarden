@@ -284,6 +284,8 @@ export async function dispatchLiveScan(params: {
         secondaryPageVerified: Boolean(rec.secondaryPageVerified),
         atcConfirmed: Boolean(rec.atcConfirmed),
         atcMethod: rec.atcMethod || "Not confirmed",
+        checkoutAttempted: Boolean(rec.checkoutAttempted),
+        checkoutState: rec.checkoutState || (rec.checkoutConfirmed ? "verified" : "not_attempted"),
         checkoutConfirmed: Boolean(rec.checkoutConfirmed),
         checkoutBeaconObserved: Boolean(rec.checkoutBeaconObserved),
         checkoutHttpStatus:

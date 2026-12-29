@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   parseGA4Request,
   parseMetaRequest,
@@ -18,8 +21,9 @@ import {
   evaluateResultCoverage,
   summarizeMetaEventIdCoverage,
 } from "./parsers.mjs";
-import { buildProofCardHtml, validateCartApiResponse } from "./scan.mjs";
+import { buildProofCardHtml, redactPreviewParamsInText, validateCartApiResponse } from "./scan.mjs";
 import { isBlockedScannerUrl } from "./ssrf-guard.mjs";
+import { deliverWarmJobResult, postWebhookWithRetry } from "./warm-worker.mjs";
 
 test("GA4 parses top-level cu=USD currency without false positive", () => {
   const url =
@@ -833,4 +837,169 @@ test("validateCartApiResponse strictly rejects empty HTTP 204, zero-item GraphQL
   });
   assert.equal(restZeroQty.confirmed, false);
   assert.equal(restZeroQty.rejected, true);
+});
+
+test("buildProofCardHtml redacts Shopify draft preview query params from URLs, findings, and captured network hits", () => {
+  const secretToken = "9988776655";
+  assert.equal(
+    redactPreviewParamsInText(
+      `https://shop.example.com/products/mug?preview_theme_id=${secretToken}&pb=0&variant=42&key=abc123`
+    ),
+    "https://shop.example.com/products/mug?variant=42"
+  );
+
+  const html = buildProofCardHtml({
+    domain: "shop.example.com",
+    scannedAt: "2026-12-30T00:00:00Z",
+    siteType: "ecommerce",
+    detectedPlatform: "Shopify",
+    productFound: true,
+    productUrl: `https://shop.example.com/products/mug?preview_theme_id=${secretToken}&pb=0`,
+    atcConfirmed: true,
+    checkoutConfirmed: false,
+    checkoutAttempted: true,
+    checkoutState: "blocked",
+    checkoutGate: "otp_login_required",
+    ga4Ids: ["G-PRIV12345"],
+    metaIds: [],
+    ga4HitCount: 3,
+    metaHitCount: 0,
+    criticalBugs: [
+      {
+        code: "GA4_DUPLICATE_ADD_TO_CART",
+        stage: "add_to_cart",
+        detail: `Duplicate fired on https://shop.example.com/products/mug?preview_theme_id=${secretToken}&token=xyz`,
+        url: `https://shop.example.com/products/mug?preview_theme_id=${secretToken}&pb=0`,
+      },
+    ],
+    warnings: [],
+    ga4SampleHits: [
+      `POST /g/collect en=page_view dl=https://shop.example.com/?preview_theme_id=${secretToken}&pb=0 [HTTP 204]`,
+      `POST /g/collect en=view_item dl=https%3A%2F%2Fshop.example.com%2Fproducts%2Fmug%3Fpreview_theme_id%3D${secretToken}%26pb%3D0 [HTTP 204]`,
+    ],
+    metaSampleHits: [],
+    extraSampleHits: [],
+  });
+
+  assert.ok(!html.includes("preview_theme_id"), "Proof PNG HTML MUST NEVER render preview_theme_id");
+  assert.ok(!html.includes(secretToken), "Proof PNG HTML MUST NEVER leak the preview theme token");
+  assert.ok(!html.includes("pb=0"), "Proof PNG HTML MUST redact pb=0");
+  assert.ok(!html.includes("token=xyz"), "Proof PNG HTML MUST redact token=");
+  assert.ok(html.includes("https://shop.example.com/products/mug"), "Non-sensitive product path should remain visible");
+  assert.ok(html.includes("Blocked (OTP/Login Gate)"), "Proof PNG header MUST distinguish blocked checkout");
+});
+
+test("warm-worker retries transient Phase-1 HTTP 503 before uploading Proof PNG, and skips Proof PNG completely if Phase-1 fails", async () => {
+  const fakePng = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(64, 0x41),
+  ]);
+  const sampleRec = {
+    status: "OK",
+    domain: "warm.example.com",
+    criticalBugs: [],
+    warnings: [],
+  };
+  const job = { scanId: "rpt_warm_test_1", domain: "warm.example.com", storeId: null };
+
+  // Case A: First Phase-1 call returns 503, retry #2 returns 200 with completedAt -> THEN renders & uploads Proof PNG!
+  const callsA = [];
+  let renderCountA = 0;
+  const pngOutA = path.join(os.tmpdir(), `pw_unit_warm_a_${Date.now()}.png`);
+  try {
+    const fetchMockA = async (_url, init) => {
+      const body = JSON.parse(init.body);
+      callsA.push(body);
+      if (callsA.length === 1) {
+        return { ok: false, status: 503, text: async () => "Service Unavailable" };
+      }
+      if (!body.proofOnly) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              ok: true,
+              completedAt: "2026-12-30T00:05:00.000Z",
+              coverage: { verdict: "pass", headline: "OK", explanation: "OK", missingSteps: [], checkoutInitiated: true },
+              finalCriticalBugs: [],
+            }),
+        };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, proofAttached: true }) };
+    };
+
+    const resA = await deliverWarmJobResult({
+      job,
+      rec: sampleRec,
+      browser: null,
+      pngOut: pngOutA,
+      postWebhook: (body) =>
+        postWebhookWithRetry(body, {
+          appUrl: "https://app.example.test",
+          secret: "test_secret",
+          maxAttempts: 3,
+          baseDelayMs: 1,
+          fetchImpl: fetchMockA,
+        }),
+      renderProof: async (_browser, _rec, outPath) => {
+        renderCountA += 1;
+        fs.writeFileSync(outPath, fakePng);
+      },
+    });
+
+    assert.equal(resA.ok, true);
+    assert.equal(resA.phase1Ok, true);
+    assert.equal(resA.proofSent, true);
+    assert.equal(renderCountA, 1);
+    assert.equal(callsA.length, 3, "Expected 2 Phase-1 attempts (503 -> 200) followed by 1 Phase-2 proofOnly call");
+    assert.equal(callsA[0].status, "completed");
+    assert.equal(callsA[1].status, "completed");
+    assert.equal(callsA[2].proofOnly, true);
+    assert.equal(callsA[2].completedAt, "2026-12-30T00:05:00.000Z");
+  } finally {
+    if (fs.existsSync(pngOutA)) fs.unlinkSync(pngOutA);
+  }
+
+  // Case B: Persistent HTTP 503 on Phase-1 across all 3 attempts -> MUST NEVER render or upload a Proof PNG!
+  const callsB = [];
+  let renderCountB = 0;
+  const pngOutB = path.join(os.tmpdir(), `pw_unit_warm_b_${Date.now()}.png`);
+  try {
+    const fetchMockB = async (_url, init) => {
+      callsB.push(JSON.parse(init.body));
+      return { ok: false, status: 503, text: async () => "Backend Down" };
+    };
+
+    const resB = await deliverWarmJobResult({
+      job: { ...job, scanId: "rpt_warm_test_2" },
+      rec: sampleRec,
+      browser: null,
+      pngOut: pngOutB,
+      postWebhook: (body) =>
+        postWebhookWithRetry(body, {
+          appUrl: "https://app.example.test",
+          secret: "test_secret",
+          maxAttempts: 3,
+          baseDelayMs: 1,
+          fetchImpl: fetchMockB,
+        }),
+      renderProof: async () => {
+        renderCountB += 1;
+      },
+    });
+
+    assert.equal(resB.ok, false);
+    assert.equal(resB.phase1Ok, false);
+    assert.equal(resB.proofSent, false);
+    assert.equal(resB.phase1Attempts, 3, "Phase-1 MUST be retried 3 times on HTTP 503");
+    assert.equal(renderCountB, 0, "Proof PNG MUST NOT be rendered when Phase-1 report delivery failed");
+    assert.equal(
+      callsB.some((c) => c.proofOnly === true),
+      false,
+      "Warm worker MUST NEVER send proofOnly after Phase-1 report was rejected with 503"
+    );
+  } finally {
+    if (fs.existsSync(pngOutB)) fs.unlinkSync(pngOutB);
+  }
 });

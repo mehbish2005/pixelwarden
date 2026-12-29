@@ -1243,6 +1243,8 @@ export function buildEventVerificationMatrix({
   atcConfirmed = false,
   atcMethod = "Not confirmed",
   atcActionId = "",
+  checkoutAttempted = false,
+  checkoutState = "not_attempted",
   checkoutConfirmed = false,
   checkoutBeaconObserved = false,
   checkoutHttpStatus = null,
@@ -1482,24 +1484,45 @@ export function buildEventVerificationMatrix({
   // Stage 4: Checkout Initiation
   if (!checkoutConfirmed) {
     const hasHttpErr = typeof checkoutHttpStatus === "number" && checkoutHttpStatus >= 400;
+    const isFailedCheckout =
+      hasHttpErr ||
+      checkoutState === "failed" ||
+      /unavailable|without a rendered checkout view|failed to load/i.test(String(checkoutMethod || ""));
+    const isBlockedCheckout =
+      !isFailedCheckout &&
+      (checkoutState === "blocked" || checkoutGate === "otp_login_required");
+    const isAttemptedNotReached =
+      !isFailedCheckout &&
+      !isBlockedCheckout &&
+      (checkoutState === "attempted_not_reached" || checkoutAttempted || checkoutBeaconObserved);
     rows.push({
       stage: "checkout",
-      action: "Initiate checkout",
+      action: isBlockedCheckout
+        ? "Checkout blocked (Login / OTP gate)"
+        : isFailedCheckout
+          ? "Checkout failed / unavailable"
+          : isAttemptedNotReached
+            ? "Checkout attempted (not reached)"
+            : "Initiate checkout",
       destination: "Checkout Step",
       pixelId: "",
       expectedEvent: "begin_checkout / InitiateCheckout",
-      status: "not_tested",
-      httpStatus: hasHttpErr ? checkoutHttpStatus : null,
-      deliveryState: hasHttpErr ? "failed" : "not_observed",
+      status: isFailedCheckout && !hasHttpErr ? "failed" : "not_tested",
+      httpStatus: hasHttpErr ? checkoutHttpStatus : checkoutHttpStatus ?? null,
+      deliveryState: isFailedCheckout ? "failed" : "not_observed",
       evidence: hasHttpErr
         ? `Checkout route failed with HTTP ${checkoutHttpStatus} (checkout page did not load).`
-        : checkoutGate === "otp_login_required"
-          ? "Stopped at storefront login/OTP gate (browser checkout not reached)."
-          : !atcConfirmed
-            ? "Skipped because cart mutation was not confirmed."
-            : checkoutBeaconObserved
-              ? "Checkout page did not load (a checkout tag fired on the prior page without navigating to checkout)."
-              : `Checkout wasn't reached (${checkoutMethod || "Not triggered"}).`,
+        : isFailedCheckout
+          ? `${checkoutMethod || "Checkout page was unavailable or rendered without a checkout view."}${checkoutBeaconObserved ? " (A checkout beacon fired, but checkout was unavailable.)" : ""}`
+          : isBlockedCheckout
+            ? "Checkout attempted, but blocked by storefront login/OTP gate (browser checkout not reached)."
+            : !atcConfirmed
+              ? "Skipped because cart mutation was not confirmed."
+              : checkoutBeaconObserved
+                ? "Checkout attempted, but checkout page did not load (a checkout tag fired without navigating to checkout)."
+                : isAttemptedNotReached
+                  ? `Checkout attempted, but checkout view did not open (${checkoutMethod || "stayed on prior page"}).`
+                  : `Checkout wasn't tested (${checkoutMethod || "Not triggered"}).`,
     });
   } else {
     for (const tid of ga4Ids) {
@@ -1639,7 +1662,32 @@ export function evaluateResultCoverage(result = {}) {
     (typeof result.checkoutHttpStatus === "number" && result.checkoutHttpStatus >= 400) ||
       /returned HTTP [45]\d\d/i.test(String(result.checkoutMethod || ""))
   );
-  const checkoutInitiated = Boolean(result.checkoutConfirmed) && !checkoutHttpFailed;
+  const checkoutUnavailableFailed = Boolean(
+    result.checkoutState === "failed" ||
+      /unavailable|without a rendered checkout view|failed to load/i.test(
+        String(result.checkoutMethod || "")
+      )
+  );
+  const checkoutFailed = checkoutHttpFailed || checkoutUnavailableFailed;
+  const checkoutBlocked = Boolean(
+    !checkoutFailed &&
+      (result.checkoutState === "blocked" ||
+        result.checkoutGate === "otp_login_required" ||
+        /otp\s*\/\s*login\s*gate/i.test(String(result.checkoutMethod || "")))
+  );
+  const checkoutInitiated =
+    Boolean(result.checkoutConfirmed) && !checkoutFailed && !checkoutBlocked;
+  const checkoutAttemptedNotReached = Boolean(
+    !checkoutInitiated &&
+      !checkoutFailed &&
+      !checkoutBlocked &&
+      (result.checkoutState === "attempted_not_reached" ||
+        result.checkoutAttempted === true ||
+        result.checkoutBeaconObserved === true ||
+        /not reached|stayed on prior page|remained on screen|did not open/i.test(
+          String(result.checkoutMethod || "")
+        ))
+  );
 
   const warningCodes = rawWarnings.map((w) =>
     typeof w === "string" ? w.split(":")[0].trim() : String(w?.code || "")
@@ -1706,9 +1754,19 @@ export function evaluateResultCoverage(result = {}) {
     } else if (missingCartWarnings.length > 0) {
       missingSteps.push(`Cart tracking warning: ${missingCartWarnings.join(", ")}`);
     }
-    if (checkoutHttpFailed) {
+    if (checkoutFailed) {
       missingSteps.push(
-        result.checkoutMethod || `Checkout route failed to load (HTTP ${result.checkoutHttpStatus || "error"})`
+        result.checkoutMethod ||
+          `Checkout failed to load (${result.checkoutHttpStatus ? `HTTP ${result.checkoutHttpStatus}` : "unavailable"})`
+      );
+    } else if (checkoutBlocked) {
+      missingSteps.push(
+        "Checkout attempted, but blocked by storefront login / OTP gate (verify in Chrome Extension)"
+      );
+    } else if (checkoutAttemptedNotReached) {
+      missingSteps.push(
+        result.checkoutMethod ||
+          "Checkout was attempted, but a rendered checkout view did not open"
       );
     } else if (!checkoutInitiated) {
       missingSteps.push("Checkout initiation was not tested automatically");
@@ -1776,7 +1834,9 @@ export function evaluateResultCoverage(result = {}) {
     productPageVerified &&
     cartMutationVerified &&
     !hasMissingCartSignal &&
-    !checkoutHttpFailed &&
+    !checkoutFailed &&
+    !checkoutBlocked &&
+    !checkoutAttemptedNotReached &&
     !hasUnconfirmedCheckoutSignal
   ) {
     return {
@@ -1793,41 +1853,49 @@ export function evaluateResultCoverage(result = {}) {
   }
 
   if (pixelsDetected) {
-    const headline = checkoutHttpFailed
+    const headline = checkoutFailed
       ? "PARTIAL CHECK · CHECKOUT FAILED TO LOAD"
-      : hasUnconfirmedCheckoutSignal
-        ? "PARTIAL CHECK · CHECKOUT SIGNAL UNCONFIRMED"
-        : hasMissingCartSignal
-          ? "PARTIAL CHECK · CART SIGNAL UNCONFIRMED"
-          : hasUnconfirmedHomepageSignal
-            ? "PARTIAL CHECK · HOMEPAGE SIGNAL UNCONFIRMED"
-            : hasUnconfirmedProductSignal
-              ? "PARTIAL CHECK · PRODUCT SIGNAL UNCONFIRMED"
-              : !primaryPixelsDetected
-                ? "PARTIAL CHECK · UNCONFIRMED COLLECTOR OR SECONDARY TAGS"
-                : "PARTIAL CHECK · INCOMPLETE FUNNEL COVERAGE";
+      : checkoutBlocked
+        ? "PARTIAL CHECK · CHECKOUT BLOCKED BY LOGIN GATE"
+        : checkoutAttemptedNotReached
+          ? "PARTIAL CHECK · CHECKOUT ATTEMPTED BUT NOT REACHED"
+          : hasUnconfirmedCheckoutSignal
+            ? "PARTIAL CHECK · CHECKOUT SIGNAL UNCONFIRMED"
+            : hasMissingCartSignal
+              ? "PARTIAL CHECK · CART SIGNAL UNCONFIRMED"
+              : hasUnconfirmedHomepageSignal
+                ? "PARTIAL CHECK · HOMEPAGE SIGNAL UNCONFIRMED"
+                : hasUnconfirmedProductSignal
+                  ? "PARTIAL CHECK · PRODUCT SIGNAL UNCONFIRMED"
+                  : !primaryPixelsDetected
+                    ? "PARTIAL CHECK · UNCONFIRMED COLLECTOR OR SECONDARY TAGS"
+                    : "PARTIAL CHECK · INCOMPLETE FUNNEL COVERAGE";
 
-    const explanation = checkoutHttpFailed
-      ? `The checkout navigation failed (${result.checkoutMethod || `HTTP ${result.checkoutHttpStatus || "error"}`}), so checkout tracking could not be verified.`
-      : hasUnconfirmedCheckoutSignal
-        ? `Checkout was reached, but one or more expected checkout events were missing or lacked a confirmed terminal HTTP 2xx collector response (${
-            unconfirmedCheckoutRows.length > 0
-              ? unconfirmedCheckoutRows.map(formatRow).join("; ")
-              : missingCheckoutWarnings.join(", ")
-          }).`
-        : hasMissingCartSignal
-          ? `Cart mutation was confirmed, but one or more expected cart events were missing or lacked a confirmed terminal HTTP 2xx response (${
-              unconfirmedCartRows.length > 0
-                ? unconfirmedCartRows.map(formatRow).join("; ")
-                : missingCartWarnings.join(", ")
-            }).`
-          : hasUnconfirmedHomepageSignal
-            ? `One or more expected homepage page_view/PageView signals were not verified with a confirmed HTTP 2xx response (${unconfirmedHomepageRows.map(formatRow).join("; ")}).`
-            : hasUnconfirmedProductSignal
-              ? `One or more expected product page events (view_item / ViewContent) were missing or lacked a confirmed terminal HTTP 2xx collector response (${unconfirmedProductRows.map(formatRow).join("; ")}).`
-              : !primaryPixelsDetected
-                ? "No primary GA4 or Meta Pixel request received a confirmed terminal HTTP 2xx response (or only secondary beacons fired)."
-                : "Tracking tags were observed on loaded pages with 0 critical issues so far, but full product & Add-to-Cart funnel coverage could not be verified automatically.";
+    const explanation = checkoutFailed
+      ? `Checkout was attempted, but failed to render a usable checkout view (${result.checkoutMethod || `HTTP ${result.checkoutHttpStatus || "error"}`}), so checkout tracking could not be verified.`
+      : checkoutBlocked
+        ? "Homepage, consent banner, product page, and confirmed Add-to-Cart passed, but checkout was attempted and blocked by a storefront login/OTP gate. Use the Chrome Extension in a signed-in session to complete checkout verification."
+        : checkoutAttemptedNotReached
+          ? `Checkout was attempted, but the browser did not open a rendered checkout view (${result.checkoutMethod || "stayed on prior page"}), so checkout tracking could not be confirmed.`
+          : hasUnconfirmedCheckoutSignal
+            ? `Checkout was reached, but one or more expected checkout events were missing or lacked a confirmed terminal HTTP 2xx collector response (${
+                unconfirmedCheckoutRows.length > 0
+                  ? unconfirmedCheckoutRows.map(formatRow).join("; ")
+                  : missingCheckoutWarnings.join(", ")
+              }).`
+            : hasMissingCartSignal
+              ? `Cart mutation was confirmed, but one or more expected cart events were missing or lacked a confirmed terminal HTTP 2xx response (${
+                  unconfirmedCartRows.length > 0
+                    ? unconfirmedCartRows.map(formatRow).join("; ")
+                    : missingCartWarnings.join(", ")
+                }).`
+              : hasUnconfirmedHomepageSignal
+                ? `One or more expected homepage page_view/PageView signals were not verified with a confirmed HTTP 2xx response (${unconfirmedHomepageRows.map(formatRow).join("; ")}).`
+                : hasUnconfirmedProductSignal
+                  ? `One or more expected product page events (view_item / ViewContent) were missing or lacked a confirmed terminal HTTP 2xx collector response (${unconfirmedProductRows.map(formatRow).join("; ")}).`
+                  : !primaryPixelsDetected
+                    ? "No primary GA4 or Meta Pixel request received a confirmed terminal HTTP 2xx response (or only secondary beacons fired)."
+                    : "Tracking tags were observed on loaded pages with 0 critical issues so far, but full product & Add-to-Cart funnel coverage could not be verified automatically.";
 
     return {
       verdict: "partial",

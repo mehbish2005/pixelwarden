@@ -52,6 +52,7 @@ interface ReportClientProps {
   initialScan: ScanRecord;
   initialBaselineScan?: ScanRecord | null;
   user: UserProfile | null;
+  shareToken?: string | null;
 }
 
 function formatUtcTimestamp(iso: string, short = false): string {
@@ -85,6 +86,7 @@ export function ReportClient({
   initialScan,
   initialBaselineScan = null,
   user,
+  shareToken = null,
 }: ReportClientProps) {
   const router = useRouter();
   const [scan, setScan] = useState<ScanRecord>(initialScan);
@@ -98,6 +100,9 @@ export function ReportClient({
   const [retestError, setRetestError] = useState<string | null>(null);
 
   const isRunning = scan.status === "queued" || scan.status === "running";
+  const proofShareSuffix = shareToken ? `&share=${encodeURIComponent(shareToken)}` : "";
+  const proofImageUrl = `/api/proofs/${encodeURIComponent(scan.id)}${shareToken ? `?share=${encodeURIComponent(shareToken)}` : ""}`;
+  const proofDownloadUrl = `/api/proofs/${encodeURIComponent(scan.id)}?download=1${proofShareSuffix}`;
 
   useEffect(() => {
     const shareParam =
@@ -362,7 +367,7 @@ export function ReportClient({
 
             {scan.proof_png_url && (
               <a
-                href={`/api/proofs/${encodeURIComponent(scan.id)}?download=1`}
+                href={proofDownloadUrl}
                 className="inline-flex h-10 items-center gap-2 rounded-full border border-[#333333] bg-[#141414] px-4 text-[13px] font-medium text-white transition-colors hover:border-white"
               >
                 <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -706,12 +711,22 @@ export function ReportClient({
                       ? [
                           {
                             label: "Checkout initiated",
-                            ok: Boolean(scan.summary.checkoutConfirmed),
-                            sub: scan.summary.checkoutConfirmed
-                              ? scan.summary.checkoutMethod || "Stopped before payment"
-                              : scan.summary.checkoutGate === "otp_login_required"
-                                ? "OTP / Login gate (verify in Extension)"
-                                : "Checkout boundary not reached",
+                            ok: Boolean(coverage.checkoutInitiated),
+                            sub: coverage.checkoutInitiated
+                              ? scan.summary.checkoutMethod || "Verified checkout view"
+                              : scan.summary.checkoutConfirmed
+                                ? "Reached (checkout signal unconfirmed)"
+                                : scan.summary.checkoutState === "blocked" ||
+                                    scan.summary.checkoutGate === "otp_login_required"
+                                  ? "Blocked by Login / OTP gate (verify in Extension)"
+                                  : scan.summary.checkoutState === "failed" ||
+                                      (typeof scan.summary.checkoutHttpStatus === "number" &&
+                                        scan.summary.checkoutHttpStatus >= 400)
+                                    ? scan.summary.checkoutMethod || "Checkout failed / unavailable"
+                                    : scan.summary.checkoutState === "attempted_not_reached" ||
+                                        scan.summary.checkoutAttempted
+                                      ? scan.summary.checkoutMethod || "Attempted (view did not open)"
+                                      : "Not tested automatically",
                           },
                         ]
                       : []),
@@ -1335,7 +1350,7 @@ export function ReportClient({
                     </h2>
                   </div>
                   <a
-                    href={`/api/proofs/${encodeURIComponent(scan.id)}?download=1`}
+                    href={proofDownloadUrl}
                     className="rounded-full border border-[#D4D4D8] px-4 py-1.5 font-mono text-[11px] uppercase tracking-[0.06em] text-[#0A0A0A] hover:border-[#0A0A0A]"
                   >
                     Download high-res PNG
@@ -1344,7 +1359,7 @@ export function ReportClient({
                 <div className="mt-4 overflow-hidden rounded-[26px] border border-[#222222] bg-[#0A0A0A] p-3">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
-                    src={scan.proof_png_url}
+                    src={proofImageUrl}
                     alt={`PixelWarden proof card for ${scan.domain}`}
                     className="w-full rounded-2xl"
                   />

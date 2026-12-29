@@ -294,6 +294,16 @@ export function verifyReportShareToken(scanId: string, token?: string | null): b
 }
 
 /**
+ * Canonical privacy predicate: monitored store scans (`store_id !== null`) and authenticated
+ * draft theme preview scans (`user_id !== null && isPreviewUrl`) are private by default.
+ */
+export function isScanPrivateReport(
+  scan: Pick<ScanRecord, "store_id" | "user_id" | "summary">
+): boolean {
+  return Boolean(scan.store_id || (scan.user_id && scan.summary?.isPreviewUrl));
+}
+
+/**
  * Private-by-default report access gate:
  * - Monitored store scans (`store_id !== null`) and authenticated draft preview scans
  *   (`user_id !== null && isPreviewUrl`) require either the authenticated owner OR an
@@ -309,23 +319,28 @@ export function canAccessScanReport(
   if (viewerUserId && scan.user_id && viewerUserId === scan.user_id) {
     return true;
   }
-  const requiresExplicitShare = Boolean(
-    scan.store_id || (scan.user_id && scan.summary?.isPreviewUrl)
-  );
-  if (!requiresExplicitShare) return true;
+  if (!isScanPrivateReport(scan)) return true;
   return verifyReportShareToken(scan.id, shareToken);
 }
 
 /**
  * Redacts internal owner/store identifiers AND sensitive Shopify draft preview query tokens
  * from shareable public report payloads whenever the viewer is not the authenticated owner.
+ * Always routes `proof_png_url` through the access-controlled same-origin `/api/proofs/<id>`
+ * endpoint so raw Supabase Storage URLs or private bucket locators are never exposed.
  */
 export function toPublicScanDto(
   scan: ScanRecord,
   viewerUserId?: string | null
 ): ScanRecord {
+  const safeProofUrl = scan.proof_png_url ? `/api/proofs/${scan.id}` : null;
   const isOwner = Boolean(viewerUserId && scan.user_id && viewerUserId === scan.user_id);
-  if (isOwner) return scan;
+  if (isOwner) {
+    return {
+      ...scan,
+      proof_png_url: safeProofUrl,
+    };
+  }
 
   const summary = scan.summary
     ? {
@@ -357,6 +372,7 @@ export function toPublicScanDto(
     ...scan,
     user_id: null,
     store_id: null,
+    proof_png_url: safeProofUrl,
     summary,
     bugs,
   };
@@ -1277,6 +1293,7 @@ export async function updateScanRecord(
   }
 ): Promise<{
   applied: boolean;
+  completedAt: string | null;
   alertEmail: string | null;
   alertsEnabled: boolean;
   alertDecision: AlertDecision;
@@ -1451,6 +1468,7 @@ export async function updateScanRecord(
     if (!updatedRows || updatedRows.length === 0) {
       return {
         applied: false,
+        completedAt: null,
         alertEmail: null,
         alertsEnabled: false,
         alertDecision: "none",
@@ -1487,6 +1505,7 @@ export async function updateScanRecord(
       }
       return {
         applied: true,
+        completedAt,
         alertEmail: meta.alertEmail,
         alertsEnabled: meta.alertsEnabled,
         alertDecision: meta.alertDecision,
@@ -1495,6 +1514,7 @@ export async function updateScanRecord(
     }
     return {
       applied: true,
+      completedAt,
       alertEmail: null,
       alertsEnabled: false,
       alertDecision: "none",
@@ -1530,6 +1550,7 @@ export async function updateScanRecord(
   if (!updateRes.changes) {
     return {
       applied: false,
+      completedAt: null,
       alertEmail: null,
       alertsEnabled: false,
       alertDecision: "none",
@@ -1566,6 +1587,7 @@ export async function updateScanRecord(
 
     return {
       applied: true,
+      completedAt,
       alertEmail: meta.alertEmail,
       alertsEnabled: meta.alertsEnabled,
       alertDecision: meta.alertDecision,
@@ -1574,6 +1596,7 @@ export async function updateScanRecord(
   }
   return {
     applied: true,
+    completedAt,
     alertEmail: null,
     alertsEnabled: false,
     alertDecision: "none",
@@ -1582,31 +1605,39 @@ export async function updateScanRecord(
 }
 
 /**
- * Dedicated Phase-2 Proof PNG updater: writes ONLY `proof_png_url` on the scan record,
+ * Dedicated Phase-2 Proof PNG updater: atomically writes ONLY `proof_png_url` ONCE on a
+ * completed scan record, preserving an already-attached proof on duplicate callbacks and
  * leaving `status`, `bug_count`, `summary_json`, `bugs_json`, `error_message`, and
- * `completed_at` completely untouched (safe & idempotent on repeat uploads).
+ * `completed_at` completely untouched.
  */
 export async function attachScanProofPng(
   scanId: string,
   proofPngUrl: string
-): Promise<void> {
+): Promise<{ attached: boolean }> {
   if (isSupabaseServerConfigured()) {
     const admin = requireCloudAdmin();
-    const { error } = await admin
+    const { data, error } = await admin
       .from("scans")
       .update({ proof_png_url: proofPngUrl })
-      .eq("id", scanId);
+      .eq("id", scanId)
+      .eq("status", "completed")
+      .is("proof_png_url", null)
+      .select("id");
     if (error) {
       throw new Error(`Cloud proof PNG attach failed: ${error.message}`);
     }
-    return;
+    return { attached: Boolean(data && data.length > 0) };
   }
 
   const db = getLocalSqlite();
-  db.prepare(`UPDATE scans SET proof_png_url = ? WHERE id = ?`).run(
-    proofPngUrl,
-    scanId
-  );
+  const res = db
+    .prepare(
+      `UPDATE scans
+       SET proof_png_url = ?
+       WHERE id = ? AND status = 'completed' AND (proof_png_url IS NULL OR proof_png_url = '')`
+    )
+    .run(proofPngUrl, scanId);
+  return { attached: Number(res.changes || 0) > 0 };
 }
 
 /**
@@ -1637,14 +1668,20 @@ export async function commitStoreAlertDelivery(
   ).run(params.fingerprint, sentAt, storeId);
 }
 
+const PRIVATE_PROOFS_BUCKET = "pixelwarden-private-proofs";
+const PUBLIC_PROOFS_BUCKET = "pixelwarden-proofs";
+
 /**
- * Validates and persists a Proof Card PNG received from the remote GitHub Actions
- * scanner webhook (uploads to Supabase Storage `pixelwarden-proofs` in cloud, or
- * saves to `.data/proofs/` locally — NEVER silently forks cloud data onto local disk).
+ * Validates and persists a Proof Card PNG received from the remote scanner webhook.
+ * - Private monitored & draft preview scans are stored in a PRIVATE Supabase Storage bucket
+ *   (`pixelwarden-private-proofs`, `public: false`) referenced by an opaque `private:<bucket>/<path>`
+ *   locator that is NEVER directly accessible without passing `/api/proofs/<id>` auth checks.
+ * - Public anonymous scans use `pixelwarden-proofs` in cloud mode or `.data/proofs/` locally.
  */
 export async function persistProofPngFromBase64(
   scanId: string,
-  rawBase64: string
+  rawBase64: string,
+  opts?: { isPrivate?: boolean }
 ): Promise<string | null> {
   if (!/^[a-zA-Z0-9_-]{4,48}$/.test(scanId)) {
     return null;
@@ -1675,28 +1712,81 @@ export async function persistProofPngFromBase64(
   if (isSupabaseServerConfigured()) {
     const admin = requireCloudAdmin();
     const storagePath = `${scanId}.png`;
+    if (opts?.isPrivate) {
+      let { error } = await admin.storage
+        .from(PRIVATE_PROOFS_BUCKET)
+        .upload(storagePath, buf, {
+          contentType: "image/png",
+          upsert: false,
+        });
+      if (error && /bucket not found/i.test(error.message)) {
+        await admin.storage
+          .createBucket(PRIVATE_PROOFS_BUCKET, { public: false })
+          .catch(() => {});
+        const retry = await admin.storage
+          .from(PRIVATE_PROOFS_BUCKET)
+          .upload(storagePath, buf, {
+            contentType: "image/png",
+            upsert: false,
+          });
+        error = retry.error;
+      }
+      // If object already exists on duplicate upload, preserve the existing accepted proof!
+      if (error && !/already exists|duplicate/i.test(error.message)) {
+        throw new Error(`Cloud private Proof PNG upload failed: ${error.message}`);
+      }
+      return `private:${PRIVATE_PROOFS_BUCKET}/${storagePath}`;
+    }
+
     const { error } = await admin.storage
-      .from("pixelwarden-proofs")
+      .from(PUBLIC_PROOFS_BUCKET)
       .upload(storagePath, buf, {
         contentType: "image/png",
-        upsert: true,
+        upsert: false,
       });
-    if (error) {
+    if (error && !/already exists|duplicate/i.test(error.message)) {
       throw new Error(`Cloud Proof PNG upload failed: ${error.message}`);
     }
     const { data } = admin.storage
-      .from("pixelwarden-proofs")
+      .from(PUBLIC_PROOFS_BUCKET)
       .getPublicUrl(storagePath);
     return data?.publicUrl || null;
   }
 
   try {
     fs.mkdirSync(LOCAL_PROOFS_DIR, { recursive: true });
-    fs.writeFileSync(path.join(LOCAL_PROOFS_DIR, `${scanId}.png`), buf);
+    const dest = path.join(LOCAL_PROOFS_DIR, `${scanId}.png`);
+    // Write-once: never overwrite an already-persisted local proof PNG on duplicate callbacks
+    if (!fs.existsSync(dest)) {
+      fs.writeFileSync(dest, buf);
+    }
     return `/api/proofs/${scanId}`;
   } catch {
     return null;
   }
+}
+
+/**
+ * Downloads a private Proof Card PNG stored under `private:<bucket>/<objectPath>` via the
+ * Supabase service role client. Call ONLY after verifying `canAccessScanReport()`.
+ */
+export async function downloadPrivateProofPng(
+  locator: string
+): Promise<Buffer | null> {
+  if (!locator.startsWith("private:") || !isSupabaseServerConfigured()) {
+    return null;
+  }
+  const rest = locator.slice("private:".length);
+  const slashIdx = rest.indexOf("/");
+  if (slashIdx <= 0) return null;
+  const bucket = rest.slice(0, slashIdx);
+  const objectPath = rest.slice(slashIdx + 1);
+  if (!bucket || !objectPath) return null;
+
+  const admin = requireCloudAdmin();
+  const { data, error } = await admin.storage.from(bucket).download(objectPath);
+  if (error || !data) return null;
+  return Buffer.from(await data.arrayBuffer());
 }
 
 export interface DueMonitoredStoreJob {

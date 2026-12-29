@@ -42,7 +42,7 @@ async function launchBrowser() {
   }
 }
 
-test("Enterprise Real-Chromium E2E Audit: 7 production & planted-fault storefront fixtures", { timeout: 180_000 }, async (t) => {
+test("Enterprise Real-Chromium E2E Audit: 22 production & planted-fault storefront fixtures", { timeout: 300_000 }, async (t) => {
   const browser = await launchBrowser();
 
   try {
@@ -72,7 +72,14 @@ test("Enterprise Real-Chromium E2E Audit: 7 production & planted-fault storefron
         if (u.pathname === "/checkouts/cn/test-session") {
           res.writeHead(200, { "Content-Type": "text/html" });
           res.end(`<!doctype html><html><head><title>Checkout</title></head><body>
-            <h1>Checkout</h1>
+            <main id="checkout-main">
+              <h1>Checkout</h1>
+              <form action="/checkouts/cn/test-session">
+                <input type="email" autocomplete="email" name="checkout[email]" />
+                <input type="text" autocomplete="shipping street-address" name="checkout[shipping_address][address1]" />
+                <button type="submit">Continue to shipping</button>
+              </form>
+            </main>
             <script>
               fetch('/pw-metrics?v=2&tid=G-SHOPOK1234&en=begin_checkout&epn.value=195.00&cu=USD&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
             </script>
@@ -843,7 +850,10 @@ test("Enterprise Real-Chromium E2E Audit: 7 production & planted-fault storefron
         if (u.pathname === "/checkouts/c/delayed-3s") {
           res.writeHead(200, { "Content-Type": "text/html" });
           res.end(`<!doctype html><html><body>
-            <h1>Checkout</h1>
+            <main id="checkout-main">
+              <h1>Checkout</h1>
+              <form action="/checkouts/c/delayed-3s"><input type="email" autocomplete="email" name="checkout[email]" /><input autocomplete="shipping street-address" /></form>
+            </main>
             <script>
               setTimeout(() => {
                 fetch('/g/collect?v=2&tid=G-CO3000000&en=begin_checkout&epn.value=120&cu=USD&gcd=13r3r3r3r5');
@@ -974,7 +984,8 @@ test("Enterprise Real-Chromium E2E Audit: 7 production & planted-fault storefron
         }
         if (u.pathname === "/checkouts/c/prod2200") {
           res.writeHead(200, { "Content-Type": "text/html" });
-          res.end(`<!doctype html><html><body><h1>Checkout</h1>
+          res.end(`<!doctype html><html><body>
+            <main id="checkout-main"><h1>Checkout</h1><form><input type="email" name="checkout[email]" /><input autocomplete="shipping street-address" /></form></main>
             <script>fetch('/g/collect?v=2&tid=G-PROD22000&en=begin_checkout&epn.value=99&cu=USD&gcd=13r3r3r3r5');</script>
           </body></html>`);
           return;
@@ -1053,7 +1064,8 @@ test("Enterprise Real-Chromium E2E Audit: 7 production & planted-fault storefron
         }
         if (u.pathname === "/checkouts/c/hang-co") {
           res.writeHead(200, { "Content-Type": "text/html" });
-          res.end(`<!doctype html><html><body><h1>Checkout</h1>
+          res.end(`<!doctype html><html><body>
+            <main id="checkout-main"><h1>Checkout</h1><form><input type="email" name="checkout[email]" /><input autocomplete="shipping street-address" /></form></main>
             <script>fetch('/g/collect?v=2&tid=G-HANGCO123&en=begin_checkout&epn.value=80&cu=USD&gcd=13r3r3r3r5');</script>
           </body></html>`);
           return;
@@ -1362,8 +1374,94 @@ test("Enterprise Real-Chromium E2E Audit: 7 production & planted-fault storefron
         );
         assert.equal(res.atcConfirmed, true);
         assert.equal(res.checkoutConfirmed, false, "HTTP 200 /checkout with login wall MUST NOT confirm checkout");
+        assert.equal(res.checkoutAttempted, true);
+        assert.equal(res.checkoutState, "blocked");
         assert.equal(res.checkoutGate, "otp_login_required");
-        assert.ok(!/FULL FUNNEL VERIFIED/i.test(evaluateResultCoverage(res).headline));
+        const cov = evaluateResultCoverage(res);
+        assert.equal(cov.verdict, "partial");
+        assert.match(cov.headline, /CHECKOUT BLOCKED BY LOGIN GATE/i);
+        assert.ok(!/wasn't tested automatically/i.test(cov.explanation), "Login-walled checkout MUST report blocked, NEVER 'wasn't tested automatically'");
+        assert.ok(!cov.missingSteps.some((s) => /wasn't tested automatically/i.test(s)));
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 22 (P0): HTTP 200 "Checkout temporarily unavailable" firing begin_checkout MUST NEVER earn Full Funnel Verified!
+    // -------------------------------------------------------------------------
+    await t.test("22. Seeded P0 fault: HTTP 200 'Checkout temporarily unavailable' firing begin_checkout MUST stay checkoutConfirmed=false & verdict=partial", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 221, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/checkout") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><head><title>Checkout</title></head><body>
+            <main>
+              <h1>Checkout temporarily unavailable</h1>
+              <p>Please try again in a few minutes.</p>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-UNAVAIL22&en=begin_checkout&epn.value=95&cu=USD&gcd=13r3r3r3r5');
+            </script>
+          </body></html>`);
+          return;
+        }
+        if (u.pathname === "/products/outage-co") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'outage.myshopify.com' };</script>
+            <main>
+              <form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form>
+              <a id="co-link" href="/checkout" style="display:none;">Proceed to Checkout</a>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-UNAVAIL22&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              fetch('/g/collect?v=2&tid=G-UNAVAIL22&en=view_item&epn.value=95&cu=USD&gcd=13r3r3r3r5');
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-UNAVAIL22&en=add_to_cart&epn.value=95&cu=USD&gcd=13r3r3r3r5');
+                document.getElementById('co-link').style.display = 'inline-block';
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'outage.myshopify.com' };</script>
+          <main><a href="/products/outage-co">Outage Checkout $95.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-UNAVAIL22&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture22", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.atcConfirmed, true);
+        assert.equal(res.checkoutAttempted, true);
+        assert.equal(res.checkoutConfirmed, false, "HTTP 200 'Checkout temporarily unavailable' MUST NOT confirm checkout even when begin_checkout fires");
+        assert.equal(res.checkoutState, "failed");
+        const cov = evaluateResultCoverage(res);
+        assert.equal(cov.verdict, "partial");
+        assert.match(cov.headline, /CHECKOUT FAILED TO LOAD/i);
+        assert.ok(!/FULL FUNNEL VERIFIED/i.test(cov.headline));
+        const pngHtml = buildProofCardHtml(res);
+        assert.ok(pngHtml.includes('<div class="warn-box">') && !pngHtml.includes('<div class="pass-box">'));
+        assert.ok(pngHtml.includes("Failed / Unavailable"));
       } finally {
         server.close();
       }

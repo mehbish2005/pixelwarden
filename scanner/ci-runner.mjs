@@ -187,6 +187,8 @@ async function deliverRecordForJob(job, rec) {
       secondaryPageVerified: Boolean(rec.secondaryPageVerified),
       atcConfirmed: Boolean(rec.atcConfirmed),
       atcMethod: rec.atcMethod || "Not confirmed",
+      checkoutAttempted: Boolean(rec.checkoutAttempted),
+      checkoutState: rec.checkoutState || (rec.checkoutConfirmed ? "verified" : "not_attempted"),
       checkoutConfirmed: Boolean(rec.checkoutConfirmed),
       checkoutBeaconObserved: Boolean(rec.checkoutBeaconObserved),
       checkoutHttpStatus:
@@ -255,6 +257,7 @@ async function executeSingleJob(job) {
               storeId: job.storeId || null,
               domain: job.domain,
               proofOnly: true,
+              completedAt: outcome.res?.completedAt || null,
               proofPngBase64: buf.toString("base64"),
             });
             console.log(`[ci-runner] Attached async Proof PNG (${safeId}) in ${Date.now() - tPng0}ms`);
@@ -350,6 +353,7 @@ async function executeBatchedSchedule(jobs) {
                       storeId: job.storeId || null,
                       domain: job.domain,
                       proofOnly: true,
+                      completedAt: outcome.res?.completedAt || null,
                       proofPngBase64: buf.toString("base64"),
                     });
                   }

@@ -10,6 +10,7 @@ import {
   commitStoreAlertDelivery,
   getMonitoredStoreById,
   getScanRecord,
+  isScanPrivateReport,
   persistProofPngFromBase64,
   updateScanRecord,
 } from "@/lib/data";
@@ -62,14 +63,51 @@ export async function POST(req: Request) {
   const storeId = payload.storeId ? String(payload.storeId) : existing?.store_id || null;
 
   // Phase 2 Async Proof PNG attachment (off the user's verdict critical path)
-  // PNG failures are tracked independently and NEVER fail or erase an accepted scan report!
+  // - Requires an already-accepted `completed` report revision (rejects orphan PNGs for unaccepted scans!)
+  // - Write-once idempotent: duplicate proof callbacks preserve the FIRST accepted proof PNG!
+  // - PNG failures are tracked independently and NEVER fail or erase an accepted scan report!
   if (payload.proofOnly === true) {
+    if (!existing || existing.status !== "completed") {
+      return NextResponse.json(
+        {
+          ok: false,
+          proofOnly: true,
+          proofAttached: false,
+          reason: "report_not_completed",
+        },
+        { status: 409 }
+      );
+    }
+    const expectedRevision = payload.completedAt ? String(payload.completedAt).trim() : "";
+    if (expectedRevision && existing.completed_at && expectedRevision !== existing.completed_at) {
+      return NextResponse.json(
+        {
+          ok: false,
+          proofOnly: true,
+          proofAttached: false,
+          reason: "revision_mismatch",
+          completedAt: existing.completed_at,
+        },
+        { status: 409 }
+      );
+    }
     if (payload.proofError) {
       return NextResponse.json({
         ok: true,
         proofOnly: true,
-        proofAttached: false,
+        proofAttached: Boolean(existing.proof_png_url),
         proofError: String(payload.proofError).slice(0, 200),
+      });
+    }
+    // Preserve already-attached proof PNG on duplicate callbacks without overwriting storage or DB!
+    if (existing.proof_png_url) {
+      return NextResponse.json({
+        ok: true,
+        proofOnly: true,
+        duplicate: true,
+        proofAttached: true,
+        proofPngUrl: `/api/proofs/${scanId}`,
+        completedAt: existing.completed_at,
       });
     }
     let attachedUrl = payload.proofPngUrl ? String(payload.proofPngUrl) : null;
@@ -78,12 +116,23 @@ export async function POST(req: Request) {
       typeof payload.proofPngBase64 === "string" &&
       payload.proofPngBase64.length > 0
     ) {
-      attachedUrl = await persistProofPngFromBase64(scanId, payload.proofPngBase64);
+      attachedUrl = await persistProofPngFromBase64(scanId, payload.proofPngBase64, {
+        isPrivate: isScanPrivateReport(existing),
+      });
     }
-    if (attachedUrl && existing) {
-      await attachScanProofPng(scanId, attachedUrl);
+    let attached = false;
+    if (attachedUrl) {
+      const res = await attachScanProofPng(scanId, attachedUrl);
+      attached = res.attached;
     }
-    return NextResponse.json({ ok: true, proofOnly: true, proofAttached: Boolean(attachedUrl), proofPngUrl: attachedUrl });
+    return NextResponse.json({
+      ok: true,
+      proofOnly: true,
+      duplicate: Boolean(attachedUrl && !attached),
+      proofAttached: Boolean(attachedUrl),
+      proofPngUrl: attachedUrl ? `/api/proofs/${scanId}` : null,
+      completedAt: existing.completed_at,
+    });
   }
 
   const incomingStatus = String(payload.status || "completed") as
@@ -111,7 +160,9 @@ export async function POST(req: Request) {
         typeof payload.proofPngBase64 === "string" &&
         payload.proofPngBase64.length > 0
       ) {
-        incomingProof = await persistProofPngFromBase64(scanId, payload.proofPngBase64);
+        incomingProof = await persistProofPngFromBase64(scanId, payload.proofPngBase64, {
+          isPrivate: isScanPrivateReport(existing),
+        });
       }
       if (incomingProof) {
         await attachScanProofPng(scanId, incomingProof);
@@ -151,7 +202,7 @@ export async function POST(req: Request) {
         detail: b.detail,
         url: b.url,
       })),
-      proofPngUrl: preservedProofUrl,
+      proofPngUrl: preservedProofUrl ? `/api/proofs/${scanId}` : null,
       completedAt: existing.completed_at,
       alertDecision: "none",
       alertSent: false,
@@ -172,12 +223,6 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: true, status: "failed" });
   }
 
-  // Persist Proof Card PNG if included by the remote GitHub Actions runner
-  let proofPngUrl = payload.proofPngUrl ? String(payload.proofPngUrl) : null;
-  if (!proofPngUrl && typeof payload.proofPngBase64 === "string" && payload.proofPngBase64.length > 0) {
-    proofPngUrl = await persistProofPngFromBase64(scanId, payload.proofPngBase64);
-  }
-
   const rawBugs = Array.isArray(payload.bugs) ? (payload.bugs as TelemetryBug[]) : [];
   const rawWarnings = Array.isArray(payload.warnings)
     ? (payload.warnings as Array<string | TelemetryBug>)
@@ -192,6 +237,20 @@ export async function POST(req: Request) {
     if (existing.summary.isPreviewUrl && !summary.isPreviewUrl) {
       summary.isPreviewUrl = true;
     }
+  }
+
+  const isPrivateScan = isScanPrivateReport({
+    store_id: storeId,
+    user_id: existing?.user_id || null,
+    summary,
+  });
+
+  // Persist Proof Card PNG if included inline by the remote runner (routing private scans to private storage)
+  let proofPngUrl = payload.proofPngUrl ? String(payload.proofPngUrl) : null;
+  if (!proofPngUrl && typeof payload.proofPngBase64 === "string" && payload.proofPngBase64.length > 0) {
+    proofPngUrl = await persistProofPngFromBase64(scanId, payload.proofPngBase64, {
+      isPrivate: isPrivateScan,
+    });
   }
 
   // Evaluate store-specific expected pixel baseline drift if attached to a monitored store
@@ -327,7 +386,8 @@ export async function POST(req: Request) {
       detail: b.detail,
       url: b.url,
     })),
-    proofPngUrl,
+    proofPngUrl: proofPngUrl ? `/api/proofs/${scanId}` : null,
+    completedAt: updateMeta.completedAt,
     alertDecision: updateMeta.alertDecision,
     alertSent,
   });

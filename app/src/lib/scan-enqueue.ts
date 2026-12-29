@@ -17,6 +17,7 @@ export interface EnqueueScanParams {
   ip: string;
   domainInput?: string | null;
   storeId?: string | null;
+  pinnedProductUrl?: string | null;
   retestOfScanId?: string | null;
   allowReservedFixRetest?: boolean;
   skipBurstCheck?: boolean;
@@ -186,7 +187,7 @@ export async function enqueueLiveScan(
     domain: targetDomain,
     targetUrl: exactTargetUrl,
     storeId: ownedStore?.id || null,
-    pinnedProductUrl: ownedStore?.pinned_product_url || null,
+    pinnedProductUrl: params.pinnedProductUrl || ownedStore?.pinned_product_url || null,
     alertEmail: ownedStore
       ? ownedStore.alerts_enabled
         ? ownedStore.alert_email

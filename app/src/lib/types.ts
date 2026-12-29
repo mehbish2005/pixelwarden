@@ -143,6 +143,13 @@ export interface ScanSummary {
   secondaryPageVerified?: boolean;
   atcConfirmed: boolean;
   atcMethod: string;
+  checkoutAttempted?: boolean;
+  checkoutState?:
+    | "verified"
+    | "blocked"
+    | "failed"
+    | "attempted_not_reached"
+    | "not_attempted";
   checkoutConfirmed?: boolean;
   checkoutBeaconObserved?: boolean;
   checkoutHttpStatus?: number | null;
