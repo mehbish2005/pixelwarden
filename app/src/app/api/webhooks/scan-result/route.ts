@@ -62,7 +62,16 @@ export async function POST(req: Request) {
   const storeId = payload.storeId ? String(payload.storeId) : existing?.store_id || null;
 
   // Phase 2 Async Proof PNG attachment (off the user's verdict critical path)
+  // PNG failures are tracked independently and NEVER fail or erase an accepted scan report!
   if (payload.proofOnly === true) {
+    if (payload.proofError) {
+      return NextResponse.json({
+        ok: true,
+        proofOnly: true,
+        proofAttached: false,
+        proofError: String(payload.proofError).slice(0, 200),
+      });
+    }
     let attachedUrl = payload.proofPngUrl ? String(payload.proofPngUrl) : null;
     if (
       !attachedUrl &&
@@ -74,21 +83,92 @@ export async function POST(req: Request) {
     if (attachedUrl && existing) {
       await attachScanProofPng(scanId, attachedUrl);
     }
-    return NextResponse.json({ ok: true, proofOnly: true, proofPngUrl: attachedUrl });
+    return NextResponse.json({ ok: true, proofOnly: true, proofAttached: Boolean(attachedUrl), proofPngUrl: attachedUrl });
   }
 
   const incomingStatus = String(payload.status || "completed") as
     | "completed"
     | "failed";
 
+  // Atomic idempotency guard: once a scan is already `completed`, a late `failed` callback
+  // OR a duplicate `completed` delivery MUST leave the accepted report, proof PNG & completed_at intact!
+  if (existing?.status === "completed") {
+    if (incomingStatus === "failed") {
+      return NextResponse.json({
+        ok: true,
+        ignored: true,
+        reason: "already_completed",
+        status: "completed",
+        proofPngUrl: existing.proof_png_url,
+        completedAt: existing.completed_at,
+      });
+    }
+    let preservedProofUrl = existing.proof_png_url || null;
+    if (!preservedProofUrl) {
+      let incomingProof = payload.proofPngUrl ? String(payload.proofPngUrl) : null;
+      if (
+        !incomingProof &&
+        typeof payload.proofPngBase64 === "string" &&
+        payload.proofPngBase64.length > 0
+      ) {
+        incomingProof = await persistProofPngFromBase64(scanId, payload.proofPngBase64);
+      }
+      if (incomingProof) {
+        await attachScanProofPng(scanId, incomingProof);
+        preservedProofUrl = incomingProof;
+      }
+    }
+    const existingCov = existing.summary
+      ? evaluateScanCoverage({
+          domain: existing.domain,
+          status: "completed",
+          summary: existing.summary,
+          bugs: existing.bugs || [],
+          bug_count: existing.bug_count,
+        })
+      : null;
+    const existingCrit = (existing.bugs || []).filter((b) => b.severity !== "warning");
+    return NextResponse.json({
+      ok: true,
+      duplicate: true,
+      status: "completed",
+      criticalCount: existingCrit.length,
+      advisoryCount: (existing.bugs || []).length - existingCrit.length,
+      verdict: existing.summary?.verdict || existingCov?.verdict || null,
+      coverage: existingCov
+        ? {
+            verdict: existingCov.verdict,
+            headline: existingCov.headline,
+            explanation: existingCov.explanation,
+            missingSteps: existingCov.missingSteps,
+            checkoutInitiated: Boolean(existingCov.checkoutInitiated),
+          }
+        : null,
+      finalCriticalBugs: existingCrit.map((b) => ({
+        code: b.code,
+        stage: b.stage,
+        pixelId: b.pixelId || "",
+        detail: b.detail,
+        url: b.url,
+      })),
+      proofPngUrl: preservedProofUrl,
+      completedAt: existing.completed_at,
+      alertDecision: "none",
+      alertSent: false,
+    });
+  }
+
   if (incomingStatus === "failed") {
-    await updateScanRecord(scanId, {
+    const failMeta = await updateScanRecord(scanId, {
       status: "failed",
       errorMessage:
         String(payload.errorMessage || "") ||
         "Remote browser scan failed or timed out.",
       storeId,
     });
+    if (!failMeta.applied) {
+      return NextResponse.json({ ok: true, ignored: true, reason: "already_completed", status: "completed" });
+    }
     return NextResponse.json({ ok: true, status: "failed" });
   }
 
@@ -106,6 +186,13 @@ export async function POST(req: Request) {
       : [];
 
   const summary = (payload.summary as ScanSummary | null) || null;
+  // Preserve originally requested targetUrl / isPreviewUrl from scan creation if worker omitted it
+  if (summary && existing?.summary?.targetUrl && !summary.targetUrl) {
+    summary.targetUrl = existing.summary.targetUrl;
+    if (existing.summary.isPreviewUrl && !summary.isPreviewUrl) {
+      summary.isPreviewUrl = true;
+    }
+  }
 
   // Evaluate store-specific expected pixel baseline drift if attached to a monitored store
   const baselineDriftBugs: TelemetryBug[] = [];
@@ -155,6 +242,18 @@ export async function POST(req: Request) {
     storeId,
     domain,
   });
+
+  if (!updateMeta.applied) {
+    return NextResponse.json({
+      ok: true,
+      duplicate: true,
+      ignored: true,
+      reason: "already_completed",
+      status: "completed",
+      alertDecision: "none",
+      alertSent: false,
+    });
+  }
 
   // Smart alert deduplication with two-phase delivery commit:
   // ONLY commit `last_alerted_fingerprint` AFTER provider actually accepts delivery (`mailRes.sent === true`).
@@ -221,6 +320,13 @@ export async function POST(req: Request) {
           checkoutInitiated: Boolean(evaluatedCoverage.checkoutInitiated),
         }
       : null,
+    finalCriticalBugs: criticalBugs.map((b) => ({
+      code: b.code,
+      stage: b.stage,
+      pixelId: b.pixelId || "",
+      detail: b.detail,
+      url: b.url,
+    })),
     proofPngUrl,
     alertDecision: updateMeta.alertDecision,
     alertSent,

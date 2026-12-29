@@ -170,7 +170,7 @@ export async function enqueueLiveScan(
     };
   }
 
-  // 5. Create scan record with explicit on-demand lease & dispatch
+  // 5. Create scan record with explicit on-demand lease, persisted targetUrl & dispatch
   const scan = await createScanRecord({
     domain: targetDomain,
     userId: user?.id || null,
@@ -178,6 +178,7 @@ export async function enqueueLiveScan(
     requesterIp: ip,
     retestOfScanId: params.retestOfScanId || null,
     executionMode: "ondemand",
+    targetUrl: exactTargetUrl,
   });
 
   const dispatch = await dispatchLiveScan({

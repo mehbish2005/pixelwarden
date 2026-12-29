@@ -105,8 +105,14 @@ export function validateCartApiResponse({ url, status, text = "", isGraphql = fa
   }
   const trimmed = String(text || "").trim();
   if (!trimmed) {
-    // 204 No Content or empty 200 on non-GraphQL REST endpoint is ambiguous; let cart state verify
-    return { confirmed: !isGraphql, rejected: false, ambiguous: true, reason: "empty_body" };
+    // HTTP 204 No Content or empty 200 NEVER confirms a cart addition on its own!
+    // Require authoritative before/after `/cart.js` delta or verified non-empty cart state.
+    return {
+      confirmed: false,
+      rejected: isGraphql,
+      ambiguous: !isGraphql,
+      reason: status === 204 ? "HTTP 204 empty body" : "empty_body",
+    };
   }
 
   let json = null;
@@ -155,22 +161,34 @@ export function validateCartApiResponse({ url, status, text = "", isGraphql = fa
         }
         const totalQty = Number(val.cart.totalQuantity ?? val.cart.total_quantity ?? NaN);
         const linesEdges = val.cart.lines?.edges || val.cart.lines?.nodes || val.cart.items;
-        if (
-          (Number.isFinite(totalQty) && totalQty > 0) ||
-          (Array.isArray(linesEdges) && linesEdges.length > 0) ||
-          Boolean(val.cart.id)
-        ) {
+        // Strictly reject zero-item carts even when `cart.id` exists!
+        if (Number.isFinite(totalQty) && totalQty <= 0) {
+          return { confirmed: false, rejected: true, reason: "GraphQL cart has totalQuantity 0" };
+        }
+        if (Array.isArray(linesEdges) && linesEdges.length === 0) {
+          return { confirmed: false, rejected: true, reason: "GraphQL cart has 0 line items" };
+        }
+        const hasPositiveLine =
+          Array.isArray(linesEdges) &&
+          linesEdges.some((edge) => {
+            const node = edge?.node || edge;
+            const q = Number(node?.quantity ?? 1);
+            return !Number.isFinite(q) || q > 0;
+          });
+        if ((Number.isFinite(totalQty) && totalQty > 0) || hasPositiveLine) {
           foundConfirmedCart = true;
         } else {
-          return { confirmed: false, rejected: true, reason: "GraphQL cart has 0 items" };
+          return { confirmed: false, rejected: true, reason: "GraphQL cart has 0 verified items" };
         }
-      } else if (val.id || (Array.isArray(val.items) && val.items.length > 0)) {
-        foundConfirmedCart = true;
+      } else if (Array.isArray(val.items) && val.items.length > 0) {
+        const hasPositiveItem = val.items.some((it) => Number(it?.quantity ?? 1) > 0);
+        if (hasPositiveItem) foundConfirmedCart = true;
+        else return { confirmed: false, rejected: true, reason: "GraphQL items had quantity 0" };
       }
     }
     return foundConfirmedCart
       ? { confirmed: true, rejected: false, reason: "graphql_cart_confirmed" }
-      : { confirmed: false, rejected: true, reason: "GraphQL mutation returned no cart confirmation" };
+      : { confirmed: false, rejected: true, reason: "GraphQL mutation returned no cart item confirmation" };
   }
 
   // Non-GraphQL JSON (Shopify /cart/add.js, WooCommerce wc-ajax, BigCommerce, custom REST)
@@ -182,6 +200,32 @@ export function validateCartApiResponse({ url, status, text = "", isGraphql = fa
         reason: String(json.description || json.message || "Cart API returned error payload").slice(0, 120),
       };
     }
+    if (typeof json.quantity === "number" && json.quantity <= 0) {
+      return { confirmed: false, rejected: true, reason: "Cart API returned quantity 0" };
+    }
+    if (typeof json.item_count === "number" && json.item_count <= 0) {
+      return { confirmed: false, rejected: true, reason: "Cart API returned item_count 0" };
+    }
+    if (
+      Array.isArray(json.items) &&
+      json.items.length === 0 &&
+      !json.id &&
+      !json.variant_id &&
+      !json.key
+    ) {
+      return { confirmed: false, rejected: true, reason: "Cart API returned empty items array" };
+    }
+    const cartObj = json.cart && typeof json.cart === "object" ? json.cart : null;
+    if (cartObj) {
+      const cQty = Number(cartObj.item_count ?? cartObj.totalQuantity ?? cartObj.total_quantity ?? NaN);
+      const cLines = cartObj.items || cartObj.lines?.edges || cartObj.lines?.nodes;
+      if ((Number.isFinite(cQty) && cQty <= 0) || (Array.isArray(cLines) && cLines.length === 0)) {
+        return { confirmed: false, rejected: true, reason: "Cart API returned empty cart object" };
+      }
+      if ((Number.isFinite(cQty) && cQty > 0) || (Array.isArray(cLines) && cLines.length > 0)) {
+        return { confirmed: true, rejected: false, reason: "cart_api_json_confirmed" };
+      }
+    }
     if (
       json.id ||
       json.variant_id ||
@@ -191,7 +235,6 @@ export function validateCartApiResponse({ url, status, text = "", isGraphql = fa
       json.fragments ||
       (Array.isArray(json.items) && json.items.length > 0) ||
       (typeof json.item_count === "number" && json.item_count > 0) ||
-      (json.cart && typeof json.cart === "object") ||
       json.success === true
     ) {
       return { confirmed: true, rejected: false, reason: "cart_api_json_confirmed" };
@@ -199,9 +242,9 @@ export function validateCartApiResponse({ url, status, text = "", isGraphql = fa
     return { confirmed: false, rejected: false, ambiguous: true, reason: "ambiguous_cart_json" };
   }
 
-  // HTML or redirect response from non-AJAX form POST /cart/add
+  // HTML or redirect response from non-AJAX form POST /cart/add -> verify via cart state delta / cart page
   return {
-    confirmed: /\/cart\/add(?:\.js|\.json)?(?:\?|$)/i.test(url),
+    confirmed: false,
     rejected: false,
     ambiguous: true,
     reason: "non_json_2xx",
@@ -279,7 +322,7 @@ async function readShopifyCartItemCount(page) {
  * (OneTrust, Cookiebot, Usercentrics, Didomi, CookieYes, Borlabs, Complianz, Pandectes, Shopify, generic)
  */
 async function tryAcceptConsent(page) {
-  const selectors = [
+  const cssSelectors = [
     "#onetrust-accept-btn-handler",
     "#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll",
     'button[data-testid="uc-accept-all-button"]',
@@ -287,38 +330,71 @@ async function tryAcceptConsent(page) {
     "#didomi-notice-agree-button",
     "button.cky-btn-accept",
     "button.cmplz-accept",
-    'a[data-cookie-accept-all]',
+    "a[data-cookie-accept-all]",
     'a[data-testid="accept-all"]',
     'button[data-tid="banner-accept"]',
     ".cc-btn.cc-allow",
     "#shopify-pc__banner__btn-accept",
-    'button:has-text("Accept All")',
-    'button:has-text("Accept all")',
-    'button:has-text("Allow all")',
-    'button:has-text("Accept Cookies")',
-    // German & EU CMP labels
-    'button:has-text("Alle akzeptieren")',
-    'button:has-text("Alle Cookies akzeptieren")',
-    'button:has-text("Alle zulassen")',
-    'button:has-text("Akzeptieren")',
-    'button:has-text("Zustimmen")',
-    'button:has-text("Einverstanden")',
-    'button:has-text("Tout accepter")',
-    'button:has-text("Alles accepteren")',
-    'button:has-text("Aceptar todo")',
-    'button:has-text("Accetta tutto")',
+  ];
+  const textLabels = [
+    "Accept All",
+    "Accept all",
+    "Allow all",
+    "Accept Cookies",
+    "Alle akzeptieren",
+    "Alle Cookies akzeptieren",
+    "Alle zulassen",
+    "Akzeptieren",
+    "Zustimmen",
+    "Einverstanden",
+    "Tout accepter",
+    "Alles accepteren",
+    "Aceptar todo",
+    "Accetta tutto",
   ];
 
-  for (const sel of selectors) {
-    try {
-      const btn = page.locator(sel).first();
-      if (await btn.isVisible({ timeout: 220 })) {
-        await btn.click({ timeout: 2000 });
-        return sel;
-      }
-    } catch {
-      // ignore selector miss
+  // Single ~2ms DOM scan replaces 26 sequential Playwright IPC timeouts (~5s saved on stores with no CMP!)
+  try {
+    const matched = await page.evaluate(
+      ({ cssList, labels }) => {
+        const isVis = (el) => {
+          if (!el) return false;
+          const st = window.getComputedStyle(el);
+          if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") === 0) {
+            return false;
+          }
+          const r = el.getBoundingClientRect();
+          return r.width > 8 && r.height > 8;
+        };
+        for (const sel of cssList) {
+          const el = document.querySelector(sel);
+          if (isVis(el)) return { kind: "css", value: sel };
+        }
+        const btns = Array.from(document.querySelectorAll("button, a[role='button']"));
+        for (const label of labels) {
+          const low = label.toLowerCase();
+          for (const b of btns) {
+            if (!isVis(b)) continue;
+            const txt = (b.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+            if (txt.includes(low)) return { kind: "text", value: label };
+          }
+        }
+        return null;
+      },
+      { cssList: cssSelectors, labels: textLabels }
+    );
+    if (!matched) return null;
+    const sel =
+      matched.kind === "css"
+        ? matched.value
+        : `button:has-text("${matched.value}"), a[role="button"]:has-text("${matched.value}")`;
+    const btn = page.locator(sel).first();
+    if (await btn.isVisible({ timeout: 300 }).catch(() => false)) {
+      await btn.click({ timeout: 2000 });
+      return matched.kind === "css" ? matched.value : `button:has-text("${matched.value}")`;
     }
+  } catch {
+    // ignore CMP miss
   }
   return null;
 }
@@ -733,44 +809,118 @@ async function tryAddToCart(page, onCartApiHitRef) {
   // Snapshot authoritative Shopify /cart.js item_count BEFORE clicking Add to Cart
   const beforeCartCount = await readShopifyCartItemCount(page);
 
+  // Fast single-pass DOM pre-scan (~2ms) to locate the exact visible enabled ATC control
+  // instead of 26 sequential Playwright visibility timeouts!
+  const matchedAtcInfo = await page
+    .evaluate(() => {
+      const isVis = (el) => {
+        if (!el || el.disabled) return false;
+        const st = window.getComputedStyle(el);
+        if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") === 0) {
+          return false;
+        }
+        const r = el.getBoundingClientRect();
+        return r.width > 12 && r.height > 12;
+      };
+      const badRe = /sold out|out of stock|notify me|unavailable|select|ausverkauft|nicht verfügbar/i;
+      const cssList = [
+        'form[action*="/cart/add"] button[type="submit"]:not([disabled])',
+        'button[name="add"]:not([disabled])',
+        'button.single_add_to_cart_button:not([disabled])',
+        '#product-addtocart-button:not([disabled])',
+        'button.action.tocart:not([disabled])',
+        '#form-action-addToCart:not([disabled])',
+        'input#form-action-addToCart:not([disabled])',
+        '[data-node-type="commerce-add-to-cart-button"]:not([disabled])',
+        'button[data-testid*="add-to-cart" i]:not([disabled])',
+        '[data-action*="add-to-cart" i]:not([disabled])',
+        '.add-to-cart:not([disabled])',
+        '[class*="add-to-cart" i]:not([disabled])',
+        '[class*="addToCart" i]:not([disabled])',
+      ];
+      for (const sel of cssList) {
+        try {
+          const el = document.querySelector(sel);
+          if (isVis(el) && !badRe.test((el.textContent || el.value || "").trim())) {
+            return { kind: "css", value: sel };
+          }
+        } catch {}
+      }
+      const textLabels = [
+        "add to cart",
+        "add to bag",
+        "add to basket",
+        "in den warenkorb",
+        "in die einkaufstasche",
+        "zum warenkorb",
+        "ajouter au panier",
+        "toevoegen aan winkelwagen",
+        "añadir al carrito",
+        "aggiungi al carrello",
+      ];
+      const buttons = Array.from(document.querySelectorAll("button, [role='button'], input[type='submit']"));
+      for (const label of textLabels) {
+        for (const el of buttons) {
+          if (!isVis(el)) continue;
+          const txt = (el.textContent || el.value || "").replace(/\s+/g, " ").trim();
+          if (badRe.test(txt)) continue;
+          if (txt.toLowerCase().includes(label)) {
+            return { kind: "text", value: txt.slice(0, 60) };
+          }
+        }
+      }
+      for (const exactLabel of ["ADD", "Add", "+ ADD", "+ Add"]) {
+        for (const el of Array.from(document.querySelectorAll("button, [role='button'], div"))) {
+          if (!isVis(el)) continue;
+          const txt = (el.textContent || "").trim();
+          const r = el.getBoundingClientRect();
+          if (txt === exactLabel && r.width >= 36 && r.height >= 20) {
+            return { kind: "exact", value: exactLabel };
+          }
+        }
+      }
+      return null;
+    })
+    .catch(() => null);
+
   let clickedSelector = null;
   let clickStartedAt = 0;
-  for (const sel of atcSelectors) {
+  if (matchedAtcInfo) {
     try {
+      const sel =
+        matchedAtcInfo.kind === "css"
+          ? matchedAtcInfo.value
+          : matchedAtcInfo.kind === "exact"
+            ? `button:text-is("${matchedAtcInfo.value}"), [role="button"]:text-is("${matchedAtcInfo.value}"), div:text-is("${matchedAtcInfo.value}")`
+            : `button:has-text("${matchedAtcInfo.value.replace(/"/g, '\\"')}"), [role="button"]:has-text("${matchedAtcInfo.value.replace(/"/g, '\\"')}")`;
       const btn = page.locator(sel).first();
-      if (await btn.isVisible({ timeout: 300 })) {
-        const text = ((await btn.textContent()) || "").trim();
-        if (/sold out|out of stock|notify me|unavailable|select|ausverkauft|nicht verfügbar/i.test(text)) {
-          continue;
-        }
+      if (await btn.isVisible({ timeout: 350 }).catch(() => false)) {
         await btn.scrollIntoViewIfNeeded().catch(() => {});
         clickStartedAt = Date.now();
         await btn.click({ timeout: 4000 });
         clickedSelector = sel;
-        break;
       }
-    } catch {
-      // try next selector
-    }
+    } catch {}
   }
 
-  // Final SPA fallback: visible clickable control whose exact text is "ADD" or "+ ADD"
+  // Fallback selector loop only if fast DOM pre-scan missed shadow/custom controls
   if (!clickedSelector) {
-    for (const exactLabel of ["ADD", "Add", "+ ADD", "+ Add"]) {
+    for (const sel of atcSelectors) {
       try {
-        const el = page.locator(`button:text-is("${exactLabel}"), [role="button"]:text-is("${exactLabel}"), div:text-is("${exactLabel}")`).first();
-        if (await el.isVisible({ timeout: 250 })) {
-          const box = await el.boundingBox().catch(() => null);
-          if (box && box.width >= 36 && box.height >= 20) {
-            await el.scrollIntoViewIfNeeded().catch(() => {});
-            clickStartedAt = Date.now();
-            await el.click({ timeout: 4000 });
-            clickedSelector = `exact:${exactLabel}`;
-            break;
+        const btn = page.locator(sel).first();
+        if (await btn.isVisible({ timeout: 120 })) {
+          const text = ((await btn.textContent()) || "").trim();
+          if (/sold out|out of stock|notify me|unavailable|select|ausverkauft|nicht verfügbar/i.test(text)) {
+            continue;
           }
+          await btn.scrollIntoViewIfNeeded().catch(() => {});
+          clickStartedAt = Date.now();
+          await btn.click({ timeout: 4000 });
+          clickedSelector = sel;
+          break;
         }
       } catch {
-        // try next
+        // try next selector
       }
     }
   }
@@ -779,52 +929,92 @@ async function tryAddToCart(page, onCartApiHitRef) {
     return { attempted: false, confirmed: false, clickStartedAt: 0, method: "No Add-to-Cart button found" };
   }
 
-  // Event-driven wakeup: wake immediately once cart API response confirms/rejects OR URL redirects to /cart (no blind 3.5s sleep!)
+  // Event-driven wakeup: wake immediately once cart API response confirms/rejects OR URL redirects to /cart
   const waitStart = Date.now();
   while (Date.now() - waitStart < 3200) {
     if (Array.isArray(onCartApiHitRef.pendingChecks) && onCartApiHitRef.pendingChecks.length > 0) {
       await Promise.allSettled(onCartApiHitRef.pendingChecks.splice(0));
     }
-    if (onCartApiHitRef.hit || onCartApiHitRef.rejectedReason) break;
+    if (onCartApiHitRef.hit || onCartApiHitRef.rejectedReason || onCartApiHitRef.ambiguous) break;
     if (/\/cart(\b|\/|\?)|\/warenkorb(\b|\/|\?)/i.test(page.url())) break;
-    await page.waitForTimeout(100);
+    await page.waitForTimeout(90);
   }
   if (Array.isArray(onCartApiHitRef.pendingChecks) && onCartApiHitRef.pendingChecks.length > 0) {
     await Promise.allSettled(onCartApiHitRef.pendingChecks.splice(0));
   }
 
-  // Authoritative before/after Shopify /cart.js delta verification ONLY when response alone didn't confirm or reject
+  // Authoritative before/after Shopify /cart.js delta check whenever response didn't already confirm or reject
+  // (Crucial for HTTP 204 empty-body responses: proves an item was ACTUALLY added rather than empty cart!)
   let cartDeltaConfirmed = false;
+  let cartVerifiedEmpty = false;
   let afterCartCount = null;
   if (!onCartApiHitRef.hit && !onCartApiHitRef.rejectedReason && beforeCartCount !== null) {
     afterCartCount = await readShopifyCartItemCount(page);
-    cartDeltaConfirmed = afterCartCount !== null && afterCartCount > beforeCartCount;
+    if (afterCartCount !== null) {
+      if (afterCartCount > beforeCartCount) {
+        cartDeltaConfirmed = true;
+      } else {
+        cartVerifiedEmpty = afterCartCount === 0 || afterCartCount <= beforeCartCount;
+      }
+    }
   }
 
-  // Confirm cart mutation via validated network response OR cart.js item_count delta OR cart redirect OR drawer checkout (unless explicitly rejected by GraphQL/API error!)
+  // Confirm cart mutation via validated network response OR cart.js item_count delta OR non-empty cart redirect/drawer
+  // NEVER confirm an empty cart (e.g. HTTP 204 with afterCartCount === 0 or GraphQL totalQuantity === 0)!
   const urlNow = page.url();
   const redirectedToCart = /\/cart(\b|\/|\?)|\/warenkorb(\b|\/|\?)/i.test(urlNow);
   let drawerOpened = false;
-  if (!onCartApiHitRef.hit && !cartDeltaConfirmed && !redirectedToCart && !onCartApiHitRef.rejectedReason) {
+  if (
+    !onCartApiHitRef.hit &&
+    !cartDeltaConfirmed &&
+    !cartVerifiedEmpty &&
+    !redirectedToCart &&
+    !onCartApiHitRef.rejectedReason
+  ) {
     try {
-      const drawerCheckout = page.locator(
-        'cart-drawer button[name="checkout"], [id*="CartDrawer" i] button[name="checkout"], [class*="cart-drawer" i] button[name="checkout"], [class*="cart-drawer" i] a[href*="/checkout"], [id*="cart-drawer" i] a[href*="/checkout"]'
-      ).first();
-      drawerOpened = await drawerCheckout.isVisible({ timeout: 300 }).catch(() => false);
+      const drawerCheck = await page.evaluate(() => {
+        const drawer = document.querySelector(
+          'cart-drawer, [id*="CartDrawer" i], [class*="cart-drawer" i]'
+        );
+        if (!drawer) return { open: false, empty: false };
+        const st = window.getComputedStyle(drawer);
+        const r = drawer.getBoundingClientRect();
+        const visible = st.display !== "none" && st.visibility !== "hidden" && r.width > 120 && r.height > 120;
+        if (!visible) return { open: false, empty: false };
+        const txt = (drawer.innerText || "").replace(/\s+/g, " ");
+        const looksEmpty = /\b(your cart is empty|cart is empty|0 items|bag is empty|warenkorb ist leer)\b/i.test(txt);
+        const hasCo = Boolean(drawer.querySelector('button[name="checkout"], a[href*="/checkout"]'));
+        return { open: hasCo && !looksEmpty, empty: looksEmpty };
+      });
+      drawerOpened = Boolean(drawerCheck?.open);
+      if (drawerCheck?.empty) cartVerifiedEmpty = true;
     } catch {}
   }
 
   const confirmed = Boolean(
     onCartApiHitRef.hit ||
       cartDeltaConfirmed ||
-      (!onCartApiHitRef.rejectedReason && (redirectedToCart || drawerOpened))
+      (!onCartApiHitRef.rejectedReason &&
+        !cartVerifiedEmpty &&
+        !onCartApiHitRef.ambiguous &&
+        (redirectedToCart || drawerOpened))
   );
+
+  const rejectedOrEmptyReason =
+    onCartApiHitRef.rejectedReason ||
+    (cartVerifiedEmpty
+      ? onCartApiHitRef.ambiguous
+        ? `Cart remained empty after ${onCartApiHitRef.ambiguousReason || "ambiguous response"} (${beforeCartCount}->${afterCartCount})`
+        : `Cart item count unchanged (${beforeCartCount}->${afterCartCount})`
+      : onCartApiHitRef.ambiguous
+        ? `Ambiguous cart response (${onCartApiHitRef.ambiguousReason || "empty_body"}) without verified cart line`
+        : "");
 
   return {
     attempted: true,
     confirmed,
     clickStartedAt,
-    rejectedReason: onCartApiHitRef.rejectedReason || "",
+    rejectedReason: rejectedOrEmptyReason,
     method: onCartApiHitRef.hit
       ? `network:${onCartApiHitRef.url}`
       : cartDeltaConfirmed
@@ -833,8 +1023,8 @@ async function tryAddToCart(page, onCartApiHitRef) {
       ? "redirect:/cart"
       : confirmed && drawerOpened
       ? "drawer:cart-opened"
-      : onCartApiHitRef.rejectedReason
-      ? `rejected:${onCartApiHitRef.rejectedReason}`
+      : rejectedOrEmptyReason
+      ? `rejected:${rejectedOrEmptyReason}`
       : "unconfirmed",
   };
 }
@@ -889,28 +1079,86 @@ async function tryCheckoutInitiation(page) {
 
   page.on("response", onCheckoutNavResponse);
 
-  try {
-    let clicked = false;
-    for (const sel of checkoutSelectors) {
-      try {
-        const el = page.locator(sel).first();
-        if (await el.isVisible({ timeout: 450 })) {
-          const txt = ((await el.textContent()) || "").trim();
-          if (/paypal|apple\s*pay|shop\s*pay|google\s*pay|klarna|afterpay/i.test(txt)) {
-            continue;
+  // Fast 2ms DOM scan helper to find the first visible non-express checkout control
+  const findVisibleCheckoutControl = async () => {
+    try {
+      return await page.evaluate(() => {
+        const isVis = (el) => {
+          if (!el || el.disabled) return false;
+          const st = window.getComputedStyle(el);
+          if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") === 0) {
+            return false;
           }
-          await el.scrollIntoViewIfNeeded().catch(() => {});
-          trackingCheckoutNav = true;
-          checkoutNavTerminalStatus = null;
-          checkoutNavAnyStatus = null;
-          await el.click({ timeout: 4000 }).catch(() => {});
-          clicked = true;
-          break;
+          const r = el.getBoundingClientRect();
+          return r.width > 12 && r.height > 12;
+        };
+        const expressRe = /paypal|apple\s*pay|shop\s*pay|google\s*pay|klarna|afterpay/i;
+        const cssList = [
+          'button[name="checkout"]:not([disabled])',
+          'a[href*="/checkout"]',
+          '.cart__checkout-button:not([disabled])',
+          '.checkout-button:not([disabled])',
+        ];
+        for (const sel of cssList) {
+          for (const el of Array.from(document.querySelectorAll(sel))) {
+            if (!isVis(el)) continue;
+            if (expressRe.test((el.textContent || "").trim())) continue;
+            return { kind: "css", value: sel };
+          }
         }
-      } catch {
-        trackingCheckoutNav = false;
-      }
+        const labels = [
+          "proceed to checkout",
+          "go to checkout",
+          "check out",
+          "checkout",
+          "zur kasse",
+          "weiter zur kasse",
+          "jetzt bezahlen",
+          "commander",
+          "afrekenen",
+          "finalizar compra",
+        ];
+        const controls = Array.from(document.querySelectorAll("button:not([disabled]), a"));
+        for (const label of labels) {
+          for (const el of controls) {
+            if (!isVis(el)) continue;
+            const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+            if (expressRe.test(txt)) continue;
+            if (txt.toLowerCase().includes(label)) {
+              return { kind: "text", value: txt.slice(0, 60) };
+            }
+          }
+        }
+        return null;
+      });
+    } catch {
+      return null;
     }
+  };
+
+  const clickMatchedCheckout = async (matched) => {
+    if (!matched) return false;
+    try {
+      const sel =
+        matched.kind === "css"
+          ? matched.value
+          : `button:has-text("${matched.value.replace(/"/g, '\\"')}"), a:has-text("${matched.value.replace(/"/g, '\\"')}")`;
+      const el = page.locator(sel).first();
+      if (!(await el.isVisible({ timeout: 350 }).catch(() => false))) return false;
+      await el.scrollIntoViewIfNeeded().catch(() => {});
+      trackingCheckoutNav = true;
+      checkoutNavTerminalStatus = null;
+      checkoutNavAnyStatus = null;
+      await el.click({ timeout: 4000 }).catch(() => {});
+      return true;
+    } catch {
+      trackingCheckoutNav = false;
+      return false;
+    }
+  };
+
+  try {
+    let clicked = await clickMatchedCheckout(await findVisibleCheckoutControl());
 
     // Fallback: if ATC left a drawer closed and didn't navigate, try visible cart trigger first, then /cart
     if (!clicked && !/\/cart(\b|\/|\?)/i.test(page.url())) {
@@ -924,32 +1172,20 @@ async function tryCheckoutInitiation(page) {
       for (const csel of cartTriggers) {
         try {
           const cEl = page.locator(csel).first();
-          if (await cEl.isVisible({ timeout: 350 })) {
+          if (await cEl.isVisible({ timeout: 150 })) {
             await cEl.click({ timeout: 2500 }).catch(() => {});
-            await page.waitForTimeout(1200);
+            const dStart = Date.now();
+            while (Date.now() - dStart < 900) {
+              const found = await findVisibleCheckoutControl();
+              if (found) {
+                clicked = await clickMatchedCheckout(found);
+                break;
+              }
+              await page.waitForTimeout(120);
+            }
             break;
           }
         } catch {}
-      }
-
-      for (const sel of checkoutSelectors) {
-        try {
-          const el = page.locator(sel).first();
-          if (await el.isVisible({ timeout: 400 })) {
-            const txt = ((await el.textContent()) || "").trim();
-            if (/paypal|apple\s*pay|shop\s*pay|google\s*pay|klarna|afterpay/i.test(txt)) {
-              continue;
-            }
-            trackingCheckoutNav = true;
-            checkoutNavTerminalStatus = null;
-            checkoutNavAnyStatus = null;
-            await el.click({ timeout: 4000 }).catch(() => {});
-            clicked = true;
-            break;
-          }
-        } catch {
-          trackingCheckoutNav = false;
-        }
       }
     }
 
@@ -958,21 +1194,14 @@ async function tryCheckoutInitiation(page) {
         const origin = new URL(page.url()).origin;
         trackingCheckoutNav = false;
         await page.goto(`${origin}/cart`, { waitUntil: "domcontentloaded", timeout: 15000 });
-        await page.waitForTimeout(1500);
-        for (const sel of checkoutSelectors) {
-          const el = page.locator(sel).first();
-          if (await el.isVisible({ timeout: 450 })) {
-            const txt = ((await el.textContent()) || "").trim();
-            if (/paypal|apple\s*pay|shop\s*pay|google\s*pay|klarna|afterpay/i.test(txt)) {
-              continue;
-            }
-            trackingCheckoutNav = true;
-            checkoutNavTerminalStatus = null;
-            checkoutNavAnyStatus = null;
-            await el.click({ timeout: 4000 }).catch(() => {});
-            clicked = true;
+        const cStart = Date.now();
+        while (Date.now() - cStart < 1000) {
+          const found = await findVisibleCheckoutControl();
+          if (found) {
+            clicked = await clickMatchedCheckout(found);
             break;
           }
+          await page.waitForTimeout(120);
         }
       } catch {
         trackingCheckoutNav = false;
@@ -986,6 +1215,7 @@ async function tryCheckoutInitiation(page) {
           return "otp_login_required";
         }
         const hasGate = await page.evaluate(() => {
+          // 1. Visible login/OTP modal overlays
           const modals = Array.from(
             document.querySelectorAll('[role="dialog"], .modal, [class*="modal" i], [class*="login" i], [class*="otp" i]')
           ).filter((el) => {
@@ -995,7 +1225,28 @@ async function tryCheckoutInitiation(page) {
           });
           for (const m of modals) {
             const txt = (m.innerText || "").replace(/\s+/g, " ");
-            if (/login first|get otp|send otp|enter (?:your )?(?:mobile|phone)|sign in to (?:continue|checkout)|log in to (?:continue|checkout)/i.test(txt)) {
+            if (/login first|get otp|send otp|enter (?:your )?(?:mobile|phone|otp)|sign in to (?:continue|checkout)|log in to (?:continue|checkout)/i.test(txt)) {
+              return true;
+            }
+          }
+          // 2. Full-page HTTP 200 login / OTP wall rendered directly on /checkout (no shipping/payment checkout form!)
+          const hasCheckoutFields = Boolean(
+            document.querySelector(
+              'input[autocomplete*="shipping" i], input[name*="checkout[shipping" i], input[name*="address" i], #checkout-main, [data-testid*="checkout-form" i], [name*="payment" i], [id*="payment" i], iframe[src*="card" i], iframe[title*="card" i]'
+            )
+          );
+          if (!hasCheckoutFields) {
+            const hasPasswordOrOtp = Boolean(
+              document.querySelector(
+                'input[type="password"], input[autocomplete="one-time-code"], input[name*="otp" i], input[id*="otp" i]'
+              )
+            );
+            const bodyTxt = (document.body?.innerText || "").replace(/\s+/g, " ");
+            const hasLoginWallText =
+              /\b(?:sign in to (?:continue|checkout)|log in to (?:continue|checkout)|login required|please log in|please sign in|customer login|login first|get otp|send otp|enter (?:your )?(?:mobile|phone|otp)|verify otp)\b/i.test(
+                bodyTxt
+              );
+            if (hasPasswordOrOtp || hasLoginWallText) {
               return true;
             }
           }
@@ -1033,11 +1284,11 @@ async function tryCheckoutInitiation(page) {
       if (cur !== preCheckoutUrl && /\/(?:login|signin|sign-in|account\/login|auth)\b/i.test(cur)) {
         break;
       }
-      await page.waitForTimeout(120);
+      await page.waitForTimeout(100);
     }
+
     if (reachedCheckoutUrl) {
       await page.waitForLoadState("domcontentloaded", { timeout: 3000 }).catch(() => {});
-      // If navigation saw an intermediate 3xx redirect, allow brief settle for terminal status
       if (
         checkoutNavTerminalStatus === null &&
         checkoutNavAnyStatus !== null &&
@@ -1057,14 +1308,66 @@ async function tryCheckoutInitiation(page) {
           method: `Checkout route returned HTTP ${checkoutNavTerminalStatus}`,
         };
       }
+      // STRICT DOM VERIFICATION: a URL change to /checkout that left the product Add-to-Cart form visibly
+      // on screen (e.g. fake history.pushState) MUST NOT confirm checkout!
+      const productStillOnScreen = await page
+        .evaluate(() => {
+          const prodForms = Array.from(
+            document.querySelectorAll(
+              'form[action*="/cart/add"], button[name="add"], button.single_add_to_cart_button'
+            )
+          );
+          const hasVisibleProductForm = prodForms.some((el) => {
+            const st = window.getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            return st.display !== "none" && st.visibility !== "hidden" && r.width > 12 && r.height > 12;
+          });
+          const hasExplicitCheckoutForm = Boolean(
+            document.querySelector(
+              '#checkout-main, [data-testid*="checkout-form" i], input[autocomplete*="shipping" i], input[name*="checkout[email]"]'
+            )
+          );
+          return hasVisibleProductForm && !hasExplicitCheckoutForm;
+        })
+        .catch(() => false);
+      if (productStillOnScreen) {
+        return {
+          attempted: true,
+          confirmed: false,
+          httpStatus: checkoutNavTerminalStatus,
+          gate: "",
+          url: "",
+          method: "Not reached (URL changed to /checkout but product page remained on screen)",
+        };
+      }
+      // ALWAYS check for Login / OTP gates EVEN on HTTP 200 /checkout!
+      const checkoutPageGate = await detectOtpOrLoginGate();
+      if (checkoutPageGate) {
+        return {
+          attempted: true,
+          confirmed: false,
+          httpStatus: checkoutNavTerminalStatus,
+          gate: checkoutPageGate,
+          url: "",
+          method: "OTP / Login gate on checkout route",
+        };
+      }
     } else {
       // Check if an unmistakable embedded checkout shell opened (never confuse a product page for checkout!)
       try {
         reachedCheckoutComponent = await page.evaluate(() => {
-          const hasProductForm = Boolean(document.querySelector('form[action*="/cart/add"], button[name="add"]'));
+          const hasProductForm = Array.from(
+            document.querySelectorAll('form[action*="/cart/add"], button[name="add"]')
+          ).some((el) => {
+            const st = window.getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            return st.display !== "none" && st.visibility !== "hidden" && r.width > 12 && r.height > 12;
+          });
           if (hasProductForm) return false;
           return Boolean(
-            document.querySelector('#checkout-main, [data-testid*="checkout-form" i], input[autocomplete="shipping street-address"], input[name*="checkout[email]"]')
+            document.querySelector(
+              '#checkout-main, [data-testid*="checkout-form" i], input[autocomplete="shipping street-address"], input[name*="checkout[email]"]'
+            )
           );
         });
       } catch {}
@@ -1268,12 +1571,23 @@ export async function scanDomain(browser, target, opts = {}) {
   await context.route("**/*", async (route) => {
     const req = route.request();
     const rType = req.resourceType();
-    // Skip heavy non-tracking font/video streams to speed up storefront render without ever touching pixels or DOM layout
+    const reqUrl = req.url();
+    // Skip heavy non-tracking font/video streams AND static product hero photos (.jpg/.webp/.avif)
+    // to dramatically accelerate storefront loads while NEVER touching tracking pixels (1x1 .gif, /tr, /collect, etc.)!
     if (rType === "font" || rType === "media") {
       await route.abort().catch(() => {});
       return;
     }
-    const reqUrl = req.url();
+    if (
+      rType === "image" &&
+      /\.(?:jpe?g|webp|avif)(?:\?|$)/i.test(reqUrl) &&
+      !/(?:google-analytics|googletagmanager|doubleclick|facebook|tiktok|pinterest|snapchat|klaviyo|linkedin|\/collect|\/tr\b|\/g\/c)/i.test(
+        reqUrl
+      )
+    ) {
+      await route.abort().catch(() => {});
+      return;
+    }
     if (allowLocalhost) {
       try {
         const u = new URL(reqUrl);
@@ -1324,7 +1638,14 @@ export async function scanDomain(browser, target, opts = {}) {
   let checkoutHttpStatus = null;
   let lastAnalyticsEventAt = 0;
   const reqToEvents = new WeakMap();
-  const cartApiHitRef = { hit: false, url: "", rejectedReason: "", pendingChecks: [] };
+  const cartApiHitRef = {
+    hit: false,
+    url: "",
+    rejectedReason: "",
+    ambiguous: false,
+    ambiguousReason: "",
+    pendingChecks: [],
+  };
 
   // Context-level listeners catch main frame, sandboxed iframes, AND Web Workers!
   context.on("request", (req) => {
@@ -1534,8 +1855,13 @@ export async function scanDomain(browser, target, opts = {}) {
           cartApiHitRef.hit = true;
           cartApiHitRef.url = url.slice(0, 120);
           cartApiHitRef.rejectedReason = "";
+          cartApiHitRef.ambiguous = false;
+          cartApiHitRef.ambiguousReason = "";
         } else if (verdict.rejected && !cartApiHitRef.hit) {
           cartApiHitRef.rejectedReason = verdict.reason || `HTTP ${status}`;
+        } else if (verdict.ambiguous && !cartApiHitRef.hit && !cartApiHitRef.rejectedReason) {
+          cartApiHitRef.ambiguous = true;
+          cartApiHitRef.ambiguousReason = verdict.reason || `HTTP ${status}`;
         }
       })();
       cartApiHitRef.pendingChecks.push(checkPromise);
@@ -1895,6 +2221,8 @@ export async function scanDomain(browser, target, opts = {}) {
       cartApiHitRef.hit = false;
       cartApiHitRef.url = "";
       cartApiHitRef.rejectedReason = "";
+      cartApiHitRef.ambiguous = false;
+      cartApiHitRef.ambiguousReason = "";
       cartApiHitRef.pendingChecks = [];
 
       let atc = await tryAddToCart(page, cartApiHitRef);
@@ -1944,6 +2272,8 @@ export async function scanDomain(browser, target, opts = {}) {
           cartApiHitRef.hit = false;
           cartApiHitRef.url = "";
           cartApiHitRef.rejectedReason = "";
+          cartApiHitRef.ambiguous = false;
+          cartApiHitRef.ambiguousReason = "";
           cartApiHitRef.pendingChecks = [];
           atc = await tryAddToCart(page, cartApiHitRef);
         }
@@ -2333,10 +2663,12 @@ export async function scanDomain(browser, target, opts = {}) {
 
   if (status === "OK" && !skipProof && !SKIP_PROOF_CLI) {
     const tPng0 = Date.now();
-    const imgPath = path.join(
-      SCREENSHOTS_DIR,
-      `${domain.replace(/[^a-z0-9.-]/gi, "_")}_proof.png`
-    );
+    // Key every Proof PNG artifact by unique scanId (`notes`) so concurrent or repeat scans
+    // for the same domain NEVER overwrite each other's image!
+    const uniqueKey = String(notes || `${domain}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`)
+      .replace(/[^a-z0-9._-]/gi, "_")
+      .slice(0, 96);
+    const imgPath = path.join(SCREENSHOTS_DIR, `${uniqueKey}_proof.png`);
     await renderProofCard(browser, result, imgPath);
     timingMs.pngMs = Date.now() - tPng0;
     result.proofImage = imgPath;

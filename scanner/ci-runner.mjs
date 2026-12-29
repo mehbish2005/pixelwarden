@@ -237,12 +237,16 @@ async function executeSingleJob(job) {
     );
     const outcome = await deliverRecordForJob(job, rec);
 
-    // Phase 2: Render & upload Proof Card PNG AFTER user already sees the live report (off the critical path!)
-    // Pass the web app's exact evaluated coverage so the PNG verdict & reasons ALWAYS match the web report!
+    // Phase 2: Render & upload Proof Card PNG AFTER server saves final verdict + baseline findings!
+    // Every PNG is keyed strictly by scanId and rendered with server-authoritative `finalCriticalBugs` + `coverage`.
     if (outcome.ok && rec && rec.status === "OK") {
       try {
         const tPng0 = Date.now();
-        await renderProofCard(browser, rec, pngOut, outcome.res?.coverage || null);
+        const serverAwareRec =
+          Array.isArray(outcome.res?.finalCriticalBugs)
+            ? { ...rec, criticalBugs: outcome.res.finalCriticalBugs }
+            : rec;
+        await renderProofCard(browser, serverAwareRec, pngOut, outcome.res?.coverage || null);
         if (fs.existsSync(pngOut)) {
           const buf = fs.readFileSync(pngOut);
           if (buf.length >= 32 && buf.length <= 2_500_000) {
@@ -253,11 +257,20 @@ async function executeSingleJob(job) {
               proofOnly: true,
               proofPngBase64: buf.toString("base64"),
             });
-            console.log(`[ci-runner] Attached async Proof PNG in ${Date.now() - tPng0}ms`);
+            console.log(`[ci-runner] Attached async Proof PNG (${safeId}) in ${Date.now() - tPng0}ms`);
           }
         }
       } catch (pngErr) {
-        console.warn("[ci-runner] Non-fatal async Proof PNG error:", pngErr?.message || pngErr);
+        const pngMsg = pngErr instanceof Error ? pngErr.message : String(pngErr);
+        console.warn("[ci-runner] Non-fatal async Proof PNG error:", pngMsg);
+        // Report PNG failure independently — NEVER overwrite or fail the completed scan!
+        await signedPostJson("/api/webhooks/scan-result", {
+          scanId: job.scanId,
+          storeId: job.storeId || null,
+          domain: job.domain,
+          proofOnly: true,
+          proofError: pngMsg,
+        }).catch(() => {});
       }
     }
     return outcome;
@@ -282,86 +295,99 @@ async function executeSingleJob(job) {
 }
 
 /**
- * Chunked Concurrent Scheduled Sweep:
- * Runs due stores in mini-batches of 3 (`--concurrency=3`) inside a shared Chromium
- * instance and flushes each mini-batch's signed results + Proof PNGs immediately
- * (~30–45s per chunk) so dashboards update continuously and leases never drift.
+ * Unified Server-Authoritative Concurrent Scheduled Sweep:
+ * Uses the EXACT same 2-phase pipeline as on-demand and warm-worker scans:
+ *   1. Runs up to 3 concurrent stores inside ONE shared warm Chromium instance (`skipProof: true`)
+ *   2. Posts Phase 1 findings so the server evaluates store-specific expected-pixel baselines & saves final verdict
+ *   3. Renders each store's scanId-keyed Proof PNG (`${scanId}_proof.png`) AFTER the server returns
+ *      authoritative `finalCriticalBugs` + `coverage`, eliminating both PNG filename collisions
+ *      and baseline-verdict mismatches!
  */
 async function executeBatchedSchedule(jobs) {
-  const CHUNK_SIZE = 3;
+  const CONCURRENCY = Math.min(3, Math.max(1, jobs.length));
+  fs.mkdirSync(path.join(REPORTS_DIR, "screenshots"), { recursive: true });
   let totalOk = 0;
+  let browser = null;
 
-  for (let offset = 0; offset < jobs.length; offset += CHUNK_SIZE) {
-    const chunk = jobs.slice(offset, offset + CHUNK_SIZE);
-    const batchId = `batch_${Date.now()}_${offset}`;
-    const csvPath = path.join(__dirname, `ci_${batchId}.csv`);
-    const outPrefix = `gh_${batchId}`;
-    const jsonOut = path.join(REPORTS_DIR, `${outPrefix}.json`);
-    const csvOut = path.join(REPORTS_DIR, `${outPrefix}.csv`);
+  try {
+    browser = await launchScannerBrowser();
+    let cursor = 0;
 
-    const lines = ["domain,notes,product_url,target_url"];
-    for (const job of chunk) {
-      lines.push(
-        `${csvSafeCell(job.domain)},${csvSafeCell(job.scanId)},${csvSafeCell(job.pinnedProductUrl || "")},${csvSafeCell(job.targetUrl || "")}`
-      );
-    }
-    fs.writeFileSync(csvPath, lines.join("\n") + "\n", "utf8");
-
-    const concurrency = Math.min(3, Math.max(1, chunk.length));
-    const timeoutMs = 180_000;
-
-    try {
-      console.log(
-        `[ci-runner] Launching chunk ${Math.floor(offset / CHUNK_SIZE) + 1}/${Math.ceil(jobs.length / CHUNK_SIZE)} (${chunk.length} store(s), concurrency=${concurrency})`
-      );
-      const run = await runScanSubprocess(csvPath, outPrefix, concurrency, timeoutMs);
-
-      if (run.code !== 0 || !fs.existsSync(jsonOut)) {
-        const msg =
-          run.error ||
-          `Batched Chromium chunk exited with code ${run.code} without JSON output.`;
-        for (const job of chunk) {
-          try {
-            await signedPostJson("/api/webhooks/scan-result", {
-              scanId: job.scanId,
-              storeId: job.storeId,
+    async function worker() {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= jobs.length) break;
+        const job = jobs[idx];
+        const safeId = String(job.scanId).replace(/[^a-zA-Z0-9_-]/g, "");
+        const pngOut = path.join(REPORTS_DIR, "screenshots", `${safeId}_proof.png`);
+        try {
+          console.log(`[ci-runner] Scheduled scan (${idx + 1}/${jobs.length}): ${job.domain} (scanId=${job.scanId})`);
+          const rec = await scanDomain(
+            browser,
+            {
               domain: job.domain,
-              status: "failed",
-              errorMessage: msg,
-            });
+              notes: job.scanId,
+              pinnedProductUrl: job.pinnedProductUrl || "",
+              targetUrl: job.targetUrl || "",
+            },
+            { skipProof: true }
+          );
+          const outcome = await deliverRecordForJob(job, rec);
+          if (outcome.ok) {
+            totalOk += 1;
+            if (rec && rec.status === "OK") {
+              try {
+                const serverAwareRec =
+                  Array.isArray(outcome.res?.finalCriticalBugs)
+                    ? { ...rec, criticalBugs: outcome.res.finalCriticalBugs }
+                    : rec;
+                await renderProofCard(browser, serverAwareRec, pngOut, outcome.res?.coverage || null);
+                if (fs.existsSync(pngOut)) {
+                  const buf = fs.readFileSync(pngOut);
+                  if (buf.length >= 32 && buf.length <= 2_500_000) {
+                    await signedPostJson("/api/webhooks/scan-result", {
+                      scanId: job.scanId,
+                      storeId: job.storeId || null,
+                      domain: job.domain,
+                      proofOnly: true,
+                      proofPngBase64: buf.toString("base64"),
+                    });
+                  }
+                }
+              } catch (pngErr) {
+                const pngMsg = pngErr instanceof Error ? pngErr.message : String(pngErr);
+                console.warn(`[ci-runner] Non-fatal scheduled Proof PNG error for ${job.domain}:`, pngMsg);
+                await signedPostJson("/api/webhooks/scan-result", {
+                  scanId: job.scanId,
+                  storeId: job.storeId || null,
+                  domain: job.domain,
+                  proofOnly: true,
+                  proofError: pngMsg,
+                }).catch(() => {});
+              }
+            }
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.error(`[ci-runner] Scheduled job failed for ${job.domain}:`, msg);
+          await signedPostJson("/api/webhooks/scan-result", {
+            scanId: job.scanId,
+            storeId: job.storeId || null,
+            domain: job.domain,
+            status: "failed",
+            errorMessage: msg,
+          }).catch(() => {});
+        } finally {
+          try {
+            if (fs.existsSync(pngOut)) fs.unlinkSync(pngOut);
           } catch {}
         }
-        continue;
-      }
-
-      const rawList = JSON.parse(fs.readFileSync(jsonOut, "utf8"));
-      const records = Array.isArray(rawList) ? rawList : [rawList];
-      const byScanId = new Map();
-      const byDomain = new Map();
-      for (const r of records) {
-        if (r?.notes) byScanId.set(String(r.notes), r);
-        if (r?.domain) byDomain.set(String(r.domain).toLowerCase(), r);
-      }
-
-      for (const job of chunk) {
-        const rec =
-          byScanId.get(String(job.scanId)) ||
-          byDomain.get(String(job.domain).toLowerCase()) ||
-          null;
-        try {
-          const outcome = await deliverRecordForJob(job, rec);
-          if (outcome.ok) totalOk += 1;
-        } catch (err) {
-          console.error(`[ci-runner] Failed delivering ${job.domain}:`, err);
-        }
-      }
-    } finally {
-      for (const f of [csvPath, jsonOut, csvOut]) {
-        try {
-          if (fs.existsSync(f)) fs.unlinkSync(f);
-        } catch {}
       }
     }
+
+    await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
+  } finally {
+    if (browser) await browser.close().catch(() => {});
   }
 
   return { okCount: totalOk, total: jobs.length };

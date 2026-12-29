@@ -1112,6 +1112,262 @@ test("Enterprise Real-Chromium E2E Audit: 7 production & planted-fault storefron
         server.close();
       }
     });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 18 (P0): Empty cart after HTTP 204 on /cart/add.js MUST NOT confirm cart!
+    // -------------------------------------------------------------------------
+    await t.test("18. Seeded P0 fault: Empty cart after HTTP 204 /cart/add.js MUST keep atcConfirmed=false", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart.js") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ item_count: 0, items: [] }));
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          // Returns 204 No Content without actually adding anything to cart!
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/products/empty-204") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'empty204.myshopify.com' };</script>
+            <main><form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form></main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-EMPTY2040&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              fetch('/g/collect?v=2&tid=G-EMPTY2040&en=view_item&epn.value=50&cu=USD&gcd=13r3r3r3r5');
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-EMPTY2040&en=add_to_cart&epn.value=50&cu=USD&gcd=13r3r3r3r5');
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'empty204.myshopify.com' };</script>
+          <main><a href="/products/empty-204">Empty 204 $50.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-EMPTY2040&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture18", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.atcConfirmed, false, "Empty cart after HTTP 204 MUST NOT confirm cart");
+        assert.equal(evaluateResultCoverage(res).verdict, "partial");
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 19 (P0): GraphQL cart with totalQuantity=0 MUST NOT confirm cart!
+    // -------------------------------------------------------------------------
+    await t.test("19. Seeded P0 fault: GraphQL HTTP 200 cart with totalQuantity=0 MUST keep atcConfirmed=false", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/api/2024-07/graphql.json" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              data: {
+                cartLinesAdd: {
+                  cart: { id: "gid://shopify/Cart/zero99", totalQuantity: 0, lines: { edges: [] } },
+                  userErrors: [],
+                },
+              },
+            })
+          );
+          return;
+        }
+        if (u.pathname === "/products/gql-zero") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'gqlzero.myshopify.com' };</script>
+            <main><button id="atc" class="add-to-cart">Add to Cart</button></main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-GQLZERO00&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              document.getElementById('atc').addEventListener('click', () => {
+                fetch('/api/2024-07/graphql.json', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ query: 'mutation cartLinesAdd { cartLinesAdd { cart { id totalQuantity } } }' })
+                });
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'gqlzero.myshopify.com' };</script>
+          <main><a href="/products/gql-zero">GQL Zero $60.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-GQLZERO00&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture19", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.atcConfirmed, false, "GraphQL cart with 0 items MUST NOT confirm cart");
+        assert.match(res.atcMethod, /totalQuantity 0|0 line items|0 items/i);
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 20 (P0): URL change to /checkout leaving product page visibly on screen MUST NOT confirm checkout!
+    // -------------------------------------------------------------------------
+    await t.test("20. Seeded P0 fault: pushState('/checkout') leaving product page on screen MUST keep checkoutConfirmed=false", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 201, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/products/fake-co-url") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'fakeco.myshopify.com' };</script>
+            <main>
+              <form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form>
+              <button id="co-btn" name="checkout" style="display:none;">Proceed to Checkout</button>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-FAKECO000&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              fetch('/g/collect?v=2&tid=G-FAKECO000&en=view_item&epn.value=45&cu=USD&gcd=13r3r3r3r5');
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-FAKECO000&en=add_to_cart&epn.value=45&cu=USD&gcd=13r3r3r3r5');
+                document.getElementById('co-btn').style.display = 'inline-block';
+              });
+              document.getElementById('co-btn').addEventListener('click', () => {
+                // Changes URL to /checkout via pushState WITHOUT leaving the product page!
+                history.pushState({}, '', '/checkout');
+                fetch('/g/collect?v=2&tid=G-FAKECO000&en=begin_checkout&epn.value=45&cu=USD&gcd=13r3r3r3r5');
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'fakeco.myshopify.com' };</script>
+          <main><a href="/products/fake-co-url">Fake Checkout URL $45.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-FAKECO000&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture20", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.atcConfirmed, true);
+        assert.equal(res.checkoutConfirmed, false, "pushState('/checkout') leaving product page on screen MUST NOT confirm checkout");
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 21 (P0): HTTP 200 /checkout displaying a Login Gate MUST NOT confirm checkout!
+    // -------------------------------------------------------------------------
+    await t.test("21. Seeded P0 fault: HTTP 200 /checkout displaying a login gate MUST keep checkoutConfirmed=false", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 211, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/checkout") {
+          // Returns HTTP 200 OK, but renders a customer login wall instead of checkout!
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><head><title>Sign in to checkout</title></head><body>
+            <h1>Sign in to continue</h1>
+            <form><input type="email" name="email"/><input type="password" name="password"/><button type="submit">Log in</button></form>
+          </body></html>`);
+          return;
+        }
+        if (u.pathname === "/products/login-gate-co") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'logingate.myshopify.com' };</script>
+            <main>
+              <form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form>
+              <a id="co-link" href="/checkout" style="display:none;">Proceed to Checkout</a>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-LOGINGATE&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              fetch('/g/collect?v=2&tid=G-LOGINGATE&en=view_item&epn.value=70&cu=USD&gcd=13r3r3r3r5');
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-LOGINGATE&en=add_to_cart&epn.value=70&cu=USD&gcd=13r3r3r3r5');
+                document.getElementById('co-link').style.display = 'inline-block';
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'logingate.myshopify.com' };</script>
+          <main><a href="/products/login-gate-co">Login Gate $70.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-LOGINGATE&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture21", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.atcConfirmed, true);
+        assert.equal(res.checkoutConfirmed, false, "HTTP 200 /checkout with login wall MUST NOT confirm checkout");
+        assert.equal(res.checkoutGate, "otp_login_required");
+        assert.ok(!/FULL FUNNEL VERIFIED/i.test(evaluateResultCoverage(res).headline));
+      } finally {
+        server.close();
+      }
+    });
   } finally {
     await browser.close();
   }

@@ -772,4 +772,65 @@ test("evaluateResultCoverage & buildProofCardHtml NEVER render green VERIFIED PA
   const htmlProd = buildProofCardHtml(missingProdRes);
   assert.ok(htmlProd.includes('<div class="warn-box">') && !htmlProd.includes('<div class="pass-box">'));
   assert.ok(htmlProd.includes("PRODUCT SIGNAL UNCONFIRMED"));
+
+  // 4. Server-authoritative baseline failure (`EXPECTED_GA4_PIXEL_MISSING`) overrides clean scanner output on PNG!
+  const baselineFailHtml = buildProofCardHtml(
+    {
+      ...baseResult,
+      criticalBugs: [
+        {
+          code: "EXPECTED_GA4_PIXEL_MISSING",
+          stage: "baseline_check",
+          pixelId: "G-MISSING99",
+          detail: "Expected GA4 property (G-MISSING99) fired ZERO requests",
+          url: "https://proof-parity.example.com",
+        },
+      ],
+    },
+    {
+      verdict: "fail",
+      headline: "FAIL · 1 CRITICAL ISSUE",
+      explanation: "Confirmed high-impact tracking defects were captured.",
+      missingSteps: [],
+      checkoutInitiated: true,
+    }
+  );
+  assert.ok(baselineFailHtml.includes("EXPECTED_GA4_PIXEL_MISSING"));
+  assert.ok(!baselineFailHtml.includes('<div class="pass-box">'));
+});
+
+test("validateCartApiResponse strictly rejects empty HTTP 204, zero-item GraphQL cart, and zero-quantity REST payloads", () => {
+  const empty204 = validateCartApiResponse({
+    url: "https://store.example.com/cart/add.js",
+    status: 204,
+    text: "",
+    isGraphql: false,
+  });
+  assert.equal(empty204.confirmed, false, "Empty HTTP 204 MUST NOT confirm cart without before/after cart delta");
+  assert.equal(empty204.ambiguous, true);
+
+  const gqlEmptyCart = validateCartApiResponse({
+    url: "https://store.example.com/api/2024-07/graphql.json",
+    status: 200,
+    text: JSON.stringify({
+      data: {
+        cartLinesAdd: {
+          cart: { id: "gid://shopify/Cart/empty1", totalQuantity: 0, lines: { edges: [] } },
+          userErrors: [],
+        },
+      },
+    }),
+    isGraphql: true,
+  });
+  assert.equal(gqlEmptyCart.confirmed, false, "GraphQL cart with totalQuantity 0 MUST be rejected even if cart.id exists");
+  assert.equal(gqlEmptyCart.rejected, true);
+
+  const restZeroQty = validateCartApiResponse({
+    url: "https://store.example.com/cart/add.js",
+    status: 200,
+    text: JSON.stringify({ id: 123, quantity: 0 }),
+    isGraphql: false,
+  });
+  assert.equal(restZeroQty.confirmed, false);
+  assert.equal(restZeroQty.rejected, true);
 });

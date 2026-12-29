@@ -100,17 +100,26 @@ export function ReportClient({
   const isRunning = scan.status === "queued" || scan.status === "running";
 
   useEffect(() => {
-    // Poll compact status every 1.2s while running, then fetch full report ONCE when finished
+    const shareParam =
+      typeof window !== "undefined"
+        ? new URLSearchParams(window.location.search).get("share")
+        : null;
+    const shareSuffix = shareParam ? `&share=${encodeURIComponent(shareParam)}` : "";
+    const shareQuery = shareParam ? `?share=${encodeURIComponent(shareParam)}` : "";
+
+    // Fast 800ms compact poll while running, then fetch full report immediately when finished
     if (isRunning) {
       const interval = setInterval(async () => {
         try {
-          const compactRes = await fetch(`/api/scans/${scan.id}?compact=1`, {
+          const compactRes = await fetch(`/api/scans/${scan.id}?compact=1${shareSuffix}`, {
             cache: "no-store",
           });
           if (!compactRes.ok) return;
           const compact = await compactRes.json();
           if (compact.status === "completed" || compact.status === "failed") {
-            const fullRes = await fetch(`/api/scans/${scan.id}`, { cache: "no-store" });
+            const fullRes = await fetch(`/api/scans/${scan.id}${shareQuery}`, {
+              cache: "no-store",
+            });
             if (!fullRes.ok) return;
             const data = await fullRes.json();
             if (data.scan) setScan(data.scan);
@@ -119,21 +128,21 @@ export function ReportClient({
         } catch {
           // Retry on next tick
         }
-      }, 1200);
+      }, 800);
       return () => clearInterval(interval);
     }
 
-    // Phase 2 async Proof PNG pickup (lightweight compact poll for up to 14s after verdict is live)
+    // Phase 2 async Proof PNG pickup (fast 1s poll for up to 16s after verdict is live)
     if (scan.status === "completed" && !scan.proof_png_url) {
       let checks = 0;
       const pngTimer = setInterval(async () => {
         checks += 1;
-        if (checks > 7) {
+        if (checks > 16) {
           clearInterval(pngTimer);
           return;
         }
         try {
-          const compactRes = await fetch(`/api/scans/${scan.id}?compact=1`, {
+          const compactRes = await fetch(`/api/scans/${scan.id}?compact=1${shareSuffix}`, {
             cache: "no-store",
           });
           if (!compactRes.ok) return;
@@ -143,7 +152,7 @@ export function ReportClient({
             clearInterval(pngTimer);
           }
         } catch {}
-      }, 2000);
+      }, 1000);
       return () => clearInterval(pngTimer);
     }
   }, [isRunning, scan.id, scan.status, scan.proof_png_url]);

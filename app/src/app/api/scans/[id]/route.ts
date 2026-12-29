@@ -1,5 +1,10 @@
 import { NextResponse } from "next/server";
-import { getCurrentUser, getScanRecord, toPublicScanDto } from "@/lib/data";
+import {
+  canAccessScanReport,
+  getCurrentUser,
+  getScanRecord,
+  toPublicScanDto,
+} from "@/lib/data";
 import { compareRetestAgainstBaseline } from "@/lib/diagnostics";
 
 export async function GET(
@@ -9,12 +14,20 @@ export async function GET(
   const { id } = await context.params;
   const url = new URL(req.url);
   const isCompact = url.searchParams.get("compact") === "1";
+  const shareToken = url.searchParams.get("share") || null;
+
+  const [scan, user] = await Promise.all([getScanRecord(id), getCurrentUser()]);
+  if (!scan) {
+    return NextResponse.json({ error: "Audit report not found." }, { status: 404 });
+  }
+  if (!canAccessScanReport(scan, user?.id, shareToken)) {
+    return NextResponse.json(
+      { error: "This report is private. Sign in as the owner or request a share link." },
+      { status: 403 }
+    );
+  }
 
   if (isCompact) {
-    const scan = await getScanRecord(id);
-    if (!scan) {
-      return NextResponse.json({ error: "Audit report not found." }, { status: 404 });
-    }
     return NextResponse.json(
       {
         id: scan.id,
@@ -25,11 +38,6 @@ export async function GET(
       },
       { headers: { "Cache-Control": "no-store" } }
     );
-  }
-
-  const [scan, user] = await Promise.all([getScanRecord(id), getCurrentUser()]);
-  if (!scan) {
-    return NextResponse.json({ error: "Audit report not found." }, { status: 404 });
   }
 
   const baselineScan = scan.retest_of_scan_id

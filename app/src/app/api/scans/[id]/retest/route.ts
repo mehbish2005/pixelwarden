@@ -1,5 +1,10 @@
 import { NextResponse } from "next/server";
-import { getCurrentUser, getMonitoredStoreById, getScanRecord } from "@/lib/data";
+import {
+  canAccessScanReport,
+  getCurrentUser,
+  getMonitoredStoreById,
+  getScanRecord,
+} from "@/lib/data";
 import { enqueueLiveScan } from "@/lib/scan-enqueue";
 import { getClientIp } from "@/lib/security";
 
@@ -28,6 +33,45 @@ export async function POST(
 
     const user = await getCurrentUser();
     const ip = getClientIp(req);
+    const reqUrl = new URL(req.url);
+    const shareToken = reqUrl.searchParams.get("share") || null;
+
+    if (!canAccessScanReport(original, user?.id, shareToken)) {
+      return NextResponse.json(
+        { error: "This report is private. Sign in as the report owner or use an authorized share link." },
+        { status: 403 }
+      );
+    }
+
+    // Optional fresh preview targetUrl override from caller body (e.g. when a 48h Shopify preview expired)
+    let overrideTargetUrl = "";
+    try {
+      const body = await req.json();
+      if (body && typeof body.targetUrl === "string" && body.targetUrl.trim()) {
+        overrideTargetUrl = body.targetUrl.trim();
+      }
+    } catch {
+      // Empty POST body is normal for 1-click Retest
+    }
+
+    // Shopify visitor preview links expire after 48 hours -> ask for a fresh preview link instead of silently testing live!
+    const SHOPIFY_PREVIEW_TTL_MS = 48 * 60 * 60 * 1000;
+    const originalAgeMs = Date.now() - Date.parse(original.created_at);
+    if (
+      original.summary?.isPreviewUrl &&
+      !overrideTargetUrl &&
+      Number.isFinite(originalAgeMs) &&
+      originalAgeMs > SHOPIFY_PREVIEW_TTL_MS
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            "This Shopify visitor preview link is older than 48 hours and has expired. Paste a fresh preview URL from Shopify Admin to run a comparable Fix Receipt retest.",
+          code: "PREVIEW_LINK_EXPIRED",
+        },
+        { status: 400 }
+      );
+    }
 
     // Attach monitored store only if caller owns it AND has an active paid plan
     let linkedStoreId: string | null = null;
@@ -41,11 +85,14 @@ export async function POST(
     const rootIncidentId = original.retest_of_scan_id || original.id;
     const hasReportedIssue =
       original.bug_count > 0 || (Array.isArray(original.bugs) && original.bugs.length > 0);
+    // Preserve exact product path & Shopify `?preview_theme_id=...` parameters across 1-click Retests!
+    const preservedTargetInput =
+      overrideTargetUrl || original.summary?.targetUrl || original.domain;
 
     const outcome = await enqueueLiveScan({
       user,
       ip,
-      domainInput: linkedStoreId ? null : original.domain,
+      domainInput: preservedTargetInput,
       storeId: linkedStoreId,
       retestOfScanId: rootIncidentId,
       allowReservedFixRetest: hasReportedIssue,

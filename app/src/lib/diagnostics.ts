@@ -274,7 +274,13 @@ export function evaluateBaselineDrift(params: {
 export function computeCriticalFingerprint(bugs: TelemetryBug[]): string {
   const keys = bugs
     .filter((b) => b.severity !== "warning")
-    .map((b) => `${b.code}:${b.pixelId || "global"}`)
+    .map((b) => {
+      const stageSuffix =
+        b.code === "COLLECTOR_HTTP_ERROR" && b.stage
+          ? `@${String(b.stage).toLowerCase().trim()}`
+          : "";
+      return `${b.code}:${b.pixelId || "global"}${stageSuffix}`;
+    })
     .sort();
   return [...new Set(keys)].join("|");
 }
@@ -288,6 +294,7 @@ export interface RetestReceiptComparison {
   baselineCriticalCount: number;
   retestCriticalCount: number;
   durationLabel: string;
+  incomparableReason?: string;
 }
 
 function getMatchingMatrixRows(
@@ -368,28 +375,67 @@ export function didRetestVerifyBugStage(
     return summary.metaHitCount > 0 && summary.metaIds.includes(bug.pixelId);
   }
 
-  // Collector HTTP errors -> must have 0 failed collector hits and verified terminal 2xx hits
+  // Collector HTTP errors -> MUST have 0 failed collector hits AND verify the exact failed stage (e.g. checkout!)
   if (code === "COLLECTOR_HTTP_ERROR") {
     if ((summary.failedCollectorHitCount || 0) !== 0) return false;
+    const targetStage = stage.includes("checkout")
+      ? "checkout"
+      : stage.includes("add_to_cart") || stage.includes("cart")
+        ? "add_to_cart"
+        : stage.includes("product")
+          ? "product_page"
+          : stage.includes("homepage")
+            ? "homepage"
+            : "";
+
+    if (targetStage === "checkout") {
+      if (!summary.checkoutConfirmed) return false;
+      if (typeof summary.checkoutHttpStatus === "number" && summary.checkoutHttpStatus >= 400) {
+        return false;
+      }
+    } else if (targetStage === "add_to_cart") {
+      if (!cov.productPageVerified || !cov.cartMutationVerified) return false;
+    } else if (targetStage === "product_page") {
+      if (!cov.productPageVerified) return false;
+    }
+
     if (hasMatrix) {
       const relevant = matrix.filter(
         (r) =>
           (r.destination === "GA4" || r.destination === "Meta Pixel") &&
+          (!targetStage || r.stage === targetStage) &&
           (!bug.pixelId || r.pixelId.toUpperCase() === bug.pixelId.toUpperCase())
       );
       if (relevant.length === 0) return false;
       return (
         relevant.every((r) => r.status !== "failed") &&
-        relevant.some((r) => r.status === "verified")
+        (targetStage
+          ? relevant.every((r) => r.status === "verified")
+          : relevant.some((r) => r.status === "verified"))
       );
     }
     return cov.primaryPixelsDetected;
   }
 
-  // Consent Mode v2 / pre-consent bugs -> must actually detect & evaluate a CMP banner
+  // Consent Mode v2 / pre-consent bugs -> require CMP banner evaluation AND fresh `granted` consent state
+  // for that specific GA4 property (never clearing just because a banner was clicked with no updated state!)
   if (code.startsWith("CONSENT_") || code.startsWith("GA4_CONSENT_")) {
     const cmp = String(summary.consentAccepted || "").trim();
-    return Boolean(cmp && !/no blocking cmp/i.test(cmp));
+    if (!cmp || /no blocking cmp/i.test(cmp)) return false;
+
+    if (code === "CONSENT_PRE_ACCEPT_META_FIRED") {
+      return summary.metaHitCount > 0;
+    }
+
+    const states = Array.isArray(summary.propertyConsentStates)
+      ? summary.propertyConsentStates
+      : [];
+    if (bug.pixelId) {
+      const upper = bug.pixelId.toUpperCase();
+      const match = states.find((s) => String(s.pixelId || "").toUpperCase() === upper);
+      return Boolean(match && match.status === "granted");
+    }
+    return states.length > 0 && states.every((s) => s.status === "granted");
   }
 
   // Checkout bugs -> MUST have actually confirmed checkout load (HTTP 2xx) AND verified checkout event!
@@ -475,6 +521,32 @@ function formatDurationBetween(startIso: string | null, endIso: string | null): 
   return remHrs > 0 ? `${days}d ${remHrs}h` : `${days}d`;
 }
 
+function extractTargetComparisonKey(scan: ScanRecord): {
+  domain: string;
+  isPreview: boolean;
+  previewThemeId: string;
+  explicitPath: string;
+} {
+  const domain = String(scan.domain || "").replace(/^www\./i, "").toLowerCase();
+  const rawTarget = String(scan.summary?.targetUrl || "").trim();
+  let previewThemeId = "";
+  let explicitPath = "";
+  if (rawTarget) {
+    try {
+      const u = new URL(rawTarget.startsWith("http") ? rawTarget : `https://${rawTarget}`);
+      previewThemeId = (
+        u.searchParams.get("preview_theme_id") ||
+        u.searchParams.get("pb") ||
+        ""
+      ).trim();
+      const p = u.pathname.replace(/\/+$/, "");
+      if (p && p !== "") explicitPath = p.toLowerCase();
+    } catch {}
+  }
+  const isPreview = Boolean(scan.summary?.isPreviewUrl || previewThemeId);
+  return { domain, isPreview, previewThemeId, explicitPath };
+}
+
 /**
  * "Find It, Explain It, Prove The Fix" — Stage-Verified Before/After Client Resolution Receipt Diff
  */
@@ -484,6 +556,50 @@ export function compareRetestAgainstBaseline(
 ): RetestReceiptComparison {
   const baseCrit = (baseline.bugs || []).filter((b) => b.severity !== "warning");
   const retestCrit = (retest.bugs || []).filter((b) => b.severity !== "warning");
+
+  // Target comparability gate: a retest of a different storefront version (e.g. live homepage
+  // vs Shopify draft preview_theme_id, or different explicit product target) MUST NOT issue a Resolved receipt!
+  const baseTarget = extractTargetComparisonKey(baseline);
+  const retestTarget = extractTargetComparisonKey(retest);
+  let incomparableReason = "";
+  if (baseTarget.domain && retestTarget.domain && baseTarget.domain !== retestTarget.domain) {
+    incomparableReason = `Retest targeted "${retestTarget.domain}" instead of baseline domain "${baseTarget.domain}".`;
+  } else if (baseTarget.isPreview !== retestTarget.isPreview) {
+    incomparableReason = baseTarget.isPreview
+      ? "Baseline audited a Shopify draft theme preview, but the retest ran against the live storefront."
+      : "Baseline audited the live storefront, but the retest targeted a draft preview theme.";
+  } else if (
+    baseTarget.previewThemeId &&
+    retestTarget.previewThemeId &&
+    baseTarget.previewThemeId !== retestTarget.previewThemeId
+  ) {
+    incomparableReason = "Retest targeted a different Shopify preview theme ID than the baseline scan.";
+  } else if (
+    baseTarget.explicitPath &&
+    retestTarget.explicitPath &&
+    baseTarget.explicitPath !== retestTarget.explicitPath
+  ) {
+    incomparableReason = `Retest targeted "${retestTarget.explicitPath}" instead of baseline path "${baseTarget.explicitPath}".`;
+  } else if (baseTarget.explicitPath && !retestTarget.explicitPath && baseTarget.isPreview) {
+    incomparableReason = `Retest dropped the baseline target path "${baseTarget.explicitPath}".`;
+  }
+
+  if (incomparableReason) {
+    return {
+      status: "inconclusive",
+      resolvedBugs: [],
+      remainingBugs: [],
+      unverifiedBugs: baseCrit,
+      newBugs: retestCrit,
+      baselineCriticalCount: baseCrit.length,
+      retestCriticalCount: retestCrit.length,
+      durationLabel: formatDurationBetween(
+        baseline.completed_at || baseline.created_at,
+        retest.completed_at || retest.created_at
+      ),
+      incomparableReason,
+    };
+  }
 
   const baseMap = new Map(baseCrit.map((b) => [bugIdentity(b), b]));
   const retestMap = new Map(retestCrit.map((b) => [bugIdentity(b), b]));

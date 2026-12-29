@@ -111,19 +111,33 @@ async function runJob(job) {
       },
     });
 
-    // Phase 2: Async Proof Card PNG off the user's critical wait (reusing exact web coverage!)
-    await renderProofCard(browser, rec, pngOut, phase1?.data?.coverage || null);
-    if (fs.existsSync(pngOut)) {
-      const buf = fs.readFileSync(pngOut);
-      if (buf.length >= 32 && buf.length <= 2_500_000) {
-        await postWebhook({
-          scanId: job.scanId,
-          storeId: job.storeId || null,
-          domain: job.domain,
-          proofOnly: true,
-          proofPngBase64: buf.toString("base64"),
-        });
+    // Phase 2: Async Proof Card PNG off the user's critical wait (using server-authoritative baseline bugs + coverage!)
+    // Isolate PNG rendering failures from scan completion so an image error never fails an accepted report!
+    try {
+      const serverAwareRec = Array.isArray(phase1?.data?.finalCriticalBugs)
+        ? { ...rec, criticalBugs: phase1.data.finalCriticalBugs }
+        : rec;
+      await renderProofCard(browser, serverAwareRec, pngOut, phase1?.data?.coverage || null);
+      if (fs.existsSync(pngOut)) {
+        const buf = fs.readFileSync(pngOut);
+        if (buf.length >= 32 && buf.length <= 2_500_000) {
+          await postWebhook({
+            scanId: job.scanId,
+            storeId: job.storeId || null,
+            domain: job.domain,
+            proofOnly: true,
+            proofPngBase64: buf.toString("base64"),
+          });
+        }
       }
+    } catch (pngErr) {
+      await postWebhook({
+        scanId: job.scanId,
+        storeId: job.storeId || null,
+        domain: job.domain,
+        proofOnly: true,
+        proofError: pngErr instanceof Error ? pngErr.message : String(pngErr),
+      }).catch(() => {});
     }
   } catch (err) {
     await postWebhook({

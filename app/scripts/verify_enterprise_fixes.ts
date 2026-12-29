@@ -10,14 +10,18 @@ import path from "node:path";
 import {
   classifyBugSeverity,
   compareRetestAgainstBaseline,
+  computeCriticalFingerprint,
+  didRetestVerifyBugStage,
   evaluateScanCoverage,
 } from "../src/lib/diagnostics";
 import {
   addMonitoredStore,
   applyPlanUpgrade,
   attachScanProofPng,
+  canAccessScanReport,
   claimBillingWebhookEvent,
   createBillingCheckout,
+  createReportShareToken,
   createScanRecord,
   extractExactTargetUrl,
   getPartnerPortalData,
@@ -26,6 +30,7 @@ import {
   grantCreatorAccessByUserId,
   lookupUserIdByPaymentId,
   releaseBillingWebhookClaim,
+  toPublicScanDto,
   updateBillingEntitlementStatus,
   updateScanRecord,
 } from "../src/lib/data";
@@ -770,7 +775,195 @@ async function main() {
     db.prepare("DELETE FROM scans WHERE store_id = ?").run(monStore.id);
     db.prepare("DELETE FROM stores WHERE id = ?").run(monStore.id);
 
-    console.log("✔ 5. Billing, Partner Ledger, Creator Grant, Proof PNG preservation & Monitoring Incident History gating all verified!");
+    // 5h. P0 Idempotent Completion Guard: late failed callback OR duplicate completed callback MUST preserve report, PNG & completed_at!
+    const idempScan = await createScanRecord({
+      domain: "idemp.example.com",
+      userId: uid,
+      targetUrl: "https://idemp.example.com/products/mug?preview_theme_id=987654",
+    });
+    assert.equal(
+      idempScan.summary?.targetUrl,
+      "https://idemp.example.com/products/mug?preview_theme_id=987654",
+      "createScanRecord MUST persist exact targetUrl at creation"
+    );
+    assert.equal(idempScan.summary?.isPreviewUrl, true);
+
+    const firstComplete = await updateScanRecord(idempScan.id, {
+      status: "completed",
+      bugCount: 1,
+      summary: {
+        ...fullSummary,
+        targetUrl: "https://idemp.example.com/products/mug?preview_theme_id=987654",
+        isPreviewUrl: true,
+        productUrl: "https://idemp.example.com/products/mug?preview_theme_id=987654",
+      },
+      bugs: [
+        {
+          ...criticalBug,
+          url: "https://idemp.example.com/products/mug?preview_theme_id=987654",
+        },
+      ],
+      proofPngUrl: `/api/proof/${idempScan.id}.png`,
+      domain: "idemp.example.com",
+    });
+    assert.equal(firstComplete.applied, true);
+    const accepted = await getScanRecord(idempScan.id);
+    assert.ok(accepted && accepted.completed_at);
+
+    // Late `failed` callback -> MUST NOT overwrite completed report!
+    const lateFail = await updateScanRecord(idempScan.id, {
+      status: "failed",
+      errorMessage: "Delayed timeout",
+      domain: "idemp.example.com",
+    });
+    assert.equal(lateFail.applied, false);
+    // Duplicate `completed` callback with null proofPngUrl -> MUST NOT erase proof_png_url or change completed_at!
+    const dupComplete = await updateScanRecord(idempScan.id, {
+      status: "completed",
+      bugCount: 0,
+      summary: null,
+      bugs: [],
+      proofPngUrl: null,
+      domain: "idemp.example.com",
+    });
+    assert.equal(dupComplete.applied, false);
+    const afterLate = await getScanRecord(idempScan.id);
+    assert.equal(afterLate?.status, "completed");
+    assert.equal(afterLate?.bug_count, 1);
+    assert.equal(afterLate?.proof_png_url, `/api/proof/${idempScan.id}.png`);
+    assert.equal(afterLate?.completed_at, accepted.completed_at);
+    assert.equal(afterLate?.summary?.eventMatrix?.length, 4);
+
+    // 5i. P1 Private Preview Access, Redaction & Target Comparability Gate
+    assert.equal(canAccessScanReport(accepted, null, null), false, "Owner draft preview report MUST be private by default");
+    assert.equal(canAccessScanReport(accepted, uid, null), true);
+    assert.equal(canAccessScanReport(accepted, null, createReportShareToken(accepted.id)), true);
+    const pubDto = toPublicScanDto(accepted, null);
+    assert.ok(
+      !String(pubDto.summary?.targetUrl || "").includes("preview_theme_id"),
+      "Non-owner DTO MUST redact preview_theme_id query param"
+    );
+    assert.ok(!String(pubDto.bugs[0]?.url || "").includes("preview_theme_id"));
+
+    const liveRetestMismatch: ScanRecord = {
+      ...accepted,
+      id: "rpt_live_mismatch",
+      bug_count: 0,
+      bugs: [],
+      summary: {
+        ...fullSummary,
+        targetUrl: "https://idemp.example.com/",
+        isPreviewUrl: false,
+      },
+    };
+    const cmpIncomp = compareRetestAgainstBaseline(accepted, liveRetestMismatch);
+    assert.equal(cmpIncomp.status, "inconclusive", "Retesting live homepage against draft preview MUST NOT resolve Fix Receipt");
+    assert.ok(cmpIncomp.incomparableReason);
+    db.prepare("DELETE FROM scans WHERE id = ?").run(idempScan.id);
+
+    // 5j. P1 Recovery Gates: checkout COLLECTOR_HTTP_ERROR & per-property GA4_CONSENT_STUCK_DENIED + Weekly Cart-Only Separation
+    const fpWithStage = computeCriticalFingerprint([
+      {
+        code: "COLLECTOR_HTTP_ERROR",
+        stage: "checkout",
+        pixelId: "G-CO50200",
+        url: "https://shop.example.com/checkout",
+        severity: "critical",
+        detail: "502 on checkout",
+      },
+    ]);
+    assert.ok(fpWithStage.includes("@checkout"));
+    assert.equal(
+      didRetestVerifyBugStage(retestSkippedCheckout, {
+        code: "COLLECTOR_HTTP_ERROR",
+        stage: "checkout",
+        pixelId: "G-TEST1234",
+        url: "",
+        severity: "critical",
+        detail: "502 on checkout",
+      }),
+      false,
+      "Checkout COLLECTOR_HTTP_ERROR MUST NOT resolve when checkout was skipped!"
+    );
+
+    const consentNoStateScan: ScanRecord = {
+      ...retestWithCheckout,
+      id: "rpt_cmp_nostate",
+      summary: {
+        ...missingMetaAtcScan.summary!,
+        consentAccepted: "#onetrust-accept-btn-handler",
+        propertyConsentStates: [],
+      },
+    };
+    assert.equal(
+      didRetestVerifyBugStage(consentNoStateScan, {
+        code: "GA4_CONSENT_STUCK_DENIED",
+        stage: "homepage",
+        pixelId: "G-TEST1234",
+        url: "",
+        severity: "critical",
+        detail: "stuck denied",
+      }),
+      false,
+      "GA4_CONSENT_STUCK_DENIED MUST NOT resolve without fresh `granted` consent state for that GA4 property!"
+    );
+    const consentGrantedScan: ScanRecord = {
+      ...consentNoStateScan,
+      summary: {
+        ...consentNoStateScan.summary!,
+        propertyConsentStates: [
+          { pixelId: "G-TEST1234", preState: null, postState: null, status: "granted" },
+        ],
+      },
+    };
+    assert.equal(
+      didRetestVerifyBugStage(consentGrantedScan, {
+        code: "GA4_CONSENT_STUCK_DENIED",
+        stage: "homepage",
+        pixelId: "G-TEST1234",
+        url: "",
+        severity: "critical",
+        detail: "stuck denied",
+      }),
+      true
+    );
+
+    // Weekly summary MUST count cart-only pass separately from full-journey passes
+    const weeklyStoreRes = await addMonitoredStore({
+      user: creator,
+      domain: "weekly-cart.example.com",
+      alertEmail: "qa@example.test",
+    });
+    const weeklyStore = weeklyStoreRes.store!;
+    const cartOnlyScan = await createScanRecord({
+      domain: "weekly-cart.example.com",
+      userId: creatorUid,
+      storeId: weeklyStore.id,
+    });
+    await updateScanRecord(cartOnlyScan.id, {
+      status: "completed",
+      bugCount: 0,
+      summary: {
+        ...missingMetaAtcScan.summary!,
+        checkoutConfirmed: false,
+        eventMatrix: [
+          { stage: "homepage", action: "Page load", destination: "GA4", pixelId: "G-TEST1234", expectedEvent: "page_view", status: "verified", httpStatus: 204, deliveryState: "endpoint_accepted", evidence: "ok" },
+          { stage: "product_page", action: "Product", destination: "GA4", pixelId: "G-TEST1234", expectedEvent: "view_item", status: "verified", httpStatus: 204, deliveryState: "endpoint_accepted", evidence: "ok" },
+          { stage: "add_to_cart", action: "Cart", destination: "GA4", pixelId: "G-TEST1234", expectedEvent: "add_to_cart", status: "verified", httpStatus: 204, deliveryState: "endpoint_accepted", evidence: "ok" },
+        ],
+      },
+      bugs: [],
+      storeId: weeklyStore.id,
+      domain: "weekly-cart.example.com",
+    });
+    const weeklyHist = await getStoreHealthHistory(creatorUid, weeklyStore.id);
+    assert.equal(weeklyHist?.metrics7d.fullFunnelPasses, 0, "Cart-only pass MUST NOT count as full-journey pass");
+    assert.equal(weeklyHist?.metrics7d.cartOnlyPasses, 1);
+    assert.ok(!String(weeklyHist?.weeklySummaryText || "").includes("4/4 funnel passes: 1/1"));
+    db.prepare("DELETE FROM scans WHERE store_id = ?").run(weeklyStore.id);
+    db.prepare("DELETE FROM stores WHERE id = ?").run(weeklyStore.id);
+
+    console.log("✔ 5. Billing, Idempotent Webhooks, Preview Redaction/Retest, Recovery Gates & Weekly Summary all verified!");
   } finally {
     // Clean up temporary QA test rows cleanly
     db.prepare("DELETE FROM partner_referrals WHERE partner_code = ?").run(partnerCode);

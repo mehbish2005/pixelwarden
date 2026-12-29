@@ -228,9 +228,97 @@ function rowToScan(row: Record<string, unknown>): ScanRecord {
   };
 }
 
+const SENSITIVE_PREVIEW_PARAMS = [
+  "preview_theme_id",
+  "pb",
+  "key",
+  "token",
+  "_ab",
+  "_fd",
+  "_sc",
+];
+
 /**
- * Redacts internal owner/store identifiers from shareable public report payloads
- * whenever the viewer is not the authenticated owner of the scan.
+ * Strips sensitive draft preview query tokens (e.g. Shopify `preview_theme_id`, `pb`, `key`)
+ * from URLs before exposing them to non-owner viewers.
+ */
+export function redactPreviewUrlParams(rawUrl: string): string {
+  const input = String(rawUrl || "");
+  if (!input || !input.includes("?")) return input;
+  try {
+    const hasProto = /^https?:\/\//i.test(input);
+    const u = new URL(hasProto ? input : `https://${input}`);
+    let mutated = false;
+    for (const p of SENSITIVE_PREVIEW_PARAMS) {
+      if (u.searchParams.has(p)) {
+        u.searchParams.delete(p);
+        mutated = true;
+      }
+    }
+    if (!mutated) return input;
+    return hasProto ? u.toString() : `${u.host}${u.pathname}${u.search}`;
+  } catch {
+    return input.replace(
+      /([?&](?:preview_theme_id|pb|key|token|_ab|_fd|_sc)=)[^&\s]+/gi,
+      "$1[redacted]"
+    );
+  }
+}
+
+function getShareSigningSecret(): string {
+  return (
+    process.env.SCANNER_WEBHOOK_SECRET ||
+    process.env.SESSION_SECRET ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    "pixelwarden-dev-share-secret"
+  );
+}
+
+/**
+ * Generates an explicit signed share token for sharing a private monitored or draft preview report.
+ */
+export function createReportShareToken(scanId: string): string {
+  return crypto
+    .createHmac("sha256", getShareSigningSecret())
+    .update(`pw_share_v1:${scanId}`)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+export function verifyReportShareToken(scanId: string, token?: string | null): boolean {
+  if (!token || !scanId) return false;
+  const expected = createReportShareToken(scanId);
+  const a = Buffer.from(String(token).trim());
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * Private-by-default report access gate:
+ * - Monitored store scans (`store_id !== null`) and authenticated draft preview scans
+ *   (`user_id !== null && isPreviewUrl`) require either the authenticated owner OR an
+ *   explicit signed share token (`?share=...`).
+ * - Anonymous public homepage checks remain accessible via their scan ID, with preview
+ *   tokens redacted for non-owners.
+ */
+export function canAccessScanReport(
+  scan: ScanRecord,
+  viewerUserId?: string | null,
+  shareToken?: string | null
+): boolean {
+  if (viewerUserId && scan.user_id && viewerUserId === scan.user_id) {
+    return true;
+  }
+  const requiresExplicitShare = Boolean(
+    scan.store_id || (scan.user_id && scan.summary?.isPreviewUrl)
+  );
+  if (!requiresExplicitShare) return true;
+  return verifyReportShareToken(scan.id, shareToken);
+}
+
+/**
+ * Redacts internal owner/store identifiers AND sensitive Shopify draft preview query tokens
+ * from shareable public report payloads whenever the viewer is not the authenticated owner.
  */
 export function toPublicScanDto(
   scan: ScanRecord,
@@ -238,10 +326,39 @@ export function toPublicScanDto(
 ): ScanRecord {
   const isOwner = Boolean(viewerUserId && scan.user_id && viewerUserId === scan.user_id);
   if (isOwner) return scan;
+
+  const summary = scan.summary
+    ? {
+        ...scan.summary,
+        targetUrl: scan.summary.targetUrl
+          ? redactPreviewUrlParams(scan.summary.targetUrl)
+          : scan.summary.targetUrl,
+        productUrl: scan.summary.productUrl
+          ? redactPreviewUrlParams(scan.summary.productUrl)
+          : scan.summary.productUrl,
+        checkoutUrl: scan.summary.checkoutUrl
+          ? redactPreviewUrlParams(scan.summary.checkoutUrl)
+          : scan.summary.checkoutUrl,
+        secondaryPageUrl: scan.summary.secondaryPageUrl
+          ? redactPreviewUrlParams(scan.summary.secondaryPageUrl)
+          : scan.summary.secondaryPageUrl,
+        ga4SampleHits: (scan.summary.ga4SampleHits || []).map(redactPreviewUrlParams),
+        metaSampleHits: (scan.summary.metaSampleHits || []).map(redactPreviewUrlParams),
+        extraSampleHits: (scan.summary.extraSampleHits || []).map(redactPreviewUrlParams),
+      }
+    : null;
+
+  const bugs = (scan.bugs || []).map((b) => ({
+    ...b,
+    url: b.url ? redactPreviewUrlParams(b.url) : b.url,
+  }));
+
   return {
     ...scan,
     user_id: null,
     store_id: null,
+    summary,
+    bugs,
   };
 }
 
@@ -913,6 +1030,7 @@ export async function createScanRecord(params: {
   retestOfScanId?: string | null;
   executionMode?: "ondemand" | "scheduled";
   initialStatus?: ScanRecord["status"];
+  targetUrl?: string | null;
 }): Promise<ScanRecord> {
   const id = generateId("rpt");
   const domain = normalizeDomain(params.domain);
@@ -923,6 +1041,34 @@ export async function createScanRecord(params: {
   const leaseExpiresAt = new Date(
     nowMs + (executionMode === "scheduled" ? SCHEDULED_LEASE_MS : ON_DEMAND_LEASE_MS)
   ).toISOString();
+
+  // Persist initial exact targetUrl & preview flag inside summary_json right at creation
+  // so 1-click Retest and comparability checks always know the exact target even before completion!
+  let initialSummary: Partial<ScanSummary> | null = null;
+  if (params.targetUrl) {
+    let isPreviewUrl = false;
+    try {
+      const u = new URL(params.targetUrl);
+      isPreviewUrl = Boolean(u.searchParams.get("preview_theme_id") || u.searchParams.get("pb"));
+    } catch {}
+    initialSummary = {
+      targetUrl: params.targetUrl,
+      isPreviewUrl,
+      ga4Ids: [],
+      metaIds: [],
+      tiktokIds: [],
+      ga4HitCount: 0,
+      metaHitCount: 0,
+      tiktokHitCount: 0,
+      atcConfirmed: false,
+      atcMethod: "Pending",
+      consentAccepted: "",
+      productUrl: "",
+      ga4SampleHits: [],
+      metaSampleHits: [],
+      warnings: [],
+    };
+  }
 
   if (isSupabaseServerConfigured()) {
     const admin = requireCloudAdmin();
@@ -939,6 +1085,7 @@ export async function createScanRecord(params: {
         lease_expires_at: leaseExpiresAt,
         status: initialStatus,
         bug_count: 0,
+        summary_json: initialSummary,
         bugs_json: [],
       })
       .select("*")
@@ -953,8 +1100,8 @@ export async function createScanRecord(params: {
 
   const db = getLocalSqlite();
   db.prepare(
-    `INSERT INTO scans (id, store_id, user_id, requester_ip, retest_of_scan_id, execution_mode, lease_expires_at, domain, status, bug_count, bugs_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '[]', ?)`
+    `INSERT INTO scans (id, store_id, user_id, requester_ip, retest_of_scan_id, execution_mode, lease_expires_at, domain, status, bug_count, summary_json, bugs_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '[]', ?)`
   ).run(
     id,
     params.storeId || null,
@@ -965,6 +1112,7 @@ export async function createScanRecord(params: {
     leaseExpiresAt,
     domain,
     initialStatus,
+    initialSummary ? JSON.stringify(initialSummary) : null,
     now
   );
 
@@ -1128,6 +1276,7 @@ export async function updateScanRecord(
     domain?: string | null;
   }
 ): Promise<{
+  applied: boolean;
   alertEmail: string | null;
   alertsEnabled: boolean;
   alertDecision: AlertDecision;
@@ -1198,12 +1347,13 @@ export async function updateScanRecord(
           bug_count: resolvedCriticalCount,
         };
         const allPriorStagesVerified = priorTokens.every((tok) => {
-          const [rawCode, rawPixel] = tok.split(":");
+          const [codeAndPixel, stageHint = ""] = tok.split("@");
+          const [rawCode, rawPixel] = codeAndPixel.split(":");
           const code = (rawCode || "").toUpperCase();
           const pixelId = rawPixel && rawPixel !== "global" ? rawPixel : undefined;
           return didRetestVerifyBugStage(retestCandidate, {
             code,
-            stage: "",
+            stage: stageHint,
             url: "",
             detail: "",
             pixelId,
@@ -1278,19 +1428,35 @@ export async function updateScanRecord(
 
   if (isSupabaseServerConfigured()) {
     const admin = requireCloudAdmin();
-    const { error: scanErr } = await admin
+    // Atomic idempotency guard: once a scan is `completed`, NEVER overwrite it with a late `failed`
+    // callback or a duplicate `completed` delivery (preserving summary, findings, proof_png_url & completed_at)!
+    const updatePayload: Record<string, unknown> = {
+      status: patch.status,
+      bug_count: resolvedCriticalCount,
+      summary_json: patch.summary ?? null,
+      bugs_json: patch.bugs ?? [],
+      error_message: patch.errorMessage ?? null,
+      completed_at: completedAt,
+    };
+    if (patch.proofPngUrl) {
+      updatePayload.proof_png_url = patch.proofPngUrl;
+    }
+    const { data: updatedRows, error: scanErr } = await admin
       .from("scans")
-      .update({
-        status: patch.status,
-        bug_count: resolvedCriticalCount,
-        summary_json: patch.summary ?? null,
-        bugs_json: patch.bugs ?? [],
-        proof_png_url: patch.proofPngUrl ?? null,
-        error_message: patch.errorMessage ?? null,
-        completed_at: completedAt,
-      })
-      .eq("id", scanId);
+      .update(updatePayload)
+      .eq("id", scanId)
+      .neq("status", "completed")
+      .select("id");
     if (scanErr) throw new Error(`Cloud scan update failed: ${scanErr.message}`);
+    if (!updatedRows || updatedRows.length === 0) {
+      return {
+        applied: false,
+        alertEmail: null,
+        alertsEnabled: false,
+        alertDecision: "none",
+        pendingFingerprint: null,
+      };
+    }
 
     if (patch.storeId) {
       const { data: st } = await admin
@@ -1320,6 +1486,7 @@ export async function updateScanRecord(
         if (stErr) throw new Error(`Cloud store update failed: ${stErr.message}`);
       }
       return {
+        applied: true,
         alertEmail: meta.alertEmail,
         alertsEnabled: meta.alertsEnabled,
         alertDecision: meta.alertDecision,
@@ -1327,6 +1494,7 @@ export async function updateScanRecord(
       };
     }
     return {
+      applied: true,
       alertEmail: null,
       alertsEnabled: false,
       alertDecision: "none",
@@ -1335,20 +1503,39 @@ export async function updateScanRecord(
   }
 
   const db = getLocalSqlite();
-  db.prepare(
-    `UPDATE scans
-     SET status = ?, bug_count = ?, summary_json = ?, bugs_json = ?, proof_png_url = ?, error_message = ?, completed_at = ?
-     WHERE id = ?`
-  ).run(
-    patch.status,
-    resolvedCriticalCount,
-    patch.summary ? JSON.stringify(patch.summary) : null,
-    JSON.stringify(patch.bugs ?? []),
-    patch.proofPngUrl ?? null,
-    patch.errorMessage ?? null,
-    completedAt,
-    scanId
-  );
+  // Atomic SQLite guard: never overwrite an already-completed scan or erase an existing proof_png_url!
+  const updateRes = db
+    .prepare(
+      `UPDATE scans
+       SET status = ?,
+           bug_count = ?,
+           summary_json = COALESCE(?, summary_json),
+           bugs_json = ?,
+           proof_png_url = COALESCE(?, proof_png_url),
+           error_message = ?,
+           completed_at = ?
+       WHERE id = ? AND status != 'completed'`
+    )
+    .run(
+      patch.status,
+      resolvedCriticalCount,
+      patch.summary ? JSON.stringify(patch.summary) : null,
+      JSON.stringify(patch.bugs ?? []),
+      patch.proofPngUrl ?? null,
+      patch.errorMessage ?? null,
+      completedAt,
+      scanId
+    );
+
+  if (!updateRes.changes) {
+    return {
+      applied: false,
+      alertEmail: null,
+      alertsEnabled: false,
+      alertDecision: "none",
+      pendingFingerprint: null,
+    };
+  }
 
   if (patch.storeId) {
     const st = db
@@ -1378,6 +1565,7 @@ export async function updateScanRecord(
     }
 
     return {
+      applied: true,
       alertEmail: meta.alertEmail,
       alertsEnabled: meta.alertsEnabled,
       alertDecision: meta.alertDecision,
@@ -1385,6 +1573,7 @@ export async function updateScanRecord(
     };
   }
   return {
+    applied: true,
     alertEmail: null,
     alertsEnabled: false,
     alertDecision: "none",
@@ -1644,22 +1833,61 @@ export async function listDueMonitoredStoresAndCreateScans(
       if (dueJobs.length >= maxBatch) break;
       if (inFlightStoreIds.has(st.id) || !isStoreDue(st)) continue;
 
-      const scan = await createScanRecord({
-        domain: st.domain,
-        userId: st.user_id,
-        storeId: st.id,
-        executionMode: "scheduled",
-        initialStatus: "running",
-      });
-      dueJobs.push({
-        scanId: scan.id,
-        storeId: st.id,
-        domain: st.domain,
-        pinnedProductUrl: st.pinned_product_url,
-        alertEmail: st.alerts_enabled ? st.alert_email : null,
-        alertsEnabled: st.alerts_enabled,
-        planTier: st.plan_tier,
-      });
+      // Guard against a fresh in-flight lease claimed moments ago via `last_attempt_at`
+      if (st.last_attempt_at) {
+        const attemptMs = Date.parse(st.last_attempt_at);
+        const scannedMs = st.last_scanned_at ? Date.parse(st.last_scanned_at) : 0;
+        if (
+          Number.isFinite(attemptMs) &&
+          nowMs - attemptMs < SCHEDULED_LEASE_MS &&
+          (!Number.isFinite(scannedMs) || attemptMs > scannedMs)
+        ) {
+          continue;
+        }
+      }
+
+      // Atomic per-store Compare-And-Swap claim on `stores.last_attempt_at` inside Postgres:
+      // Guarantees two overlapping cloud cron workers NEVER claim the same store!
+      let claimQuery = admin
+        .from("stores")
+        .update({ last_attempt_at: nowIso })
+        .eq("id", st.id);
+      if (st.last_attempt_at) {
+        claimQuery = claimQuery.eq("last_attempt_at", st.last_attempt_at);
+      } else {
+        claimQuery = claimQuery.is("last_attempt_at", null);
+      }
+      const { data: claimedRows, error: claimErr } = await claimQuery.select("id");
+      if (claimErr || !claimedRows || claimedRows.length === 0) {
+        continue;
+      }
+
+      try {
+        const scan = await createScanRecord({
+          domain: st.domain,
+          userId: st.user_id,
+          storeId: st.id,
+          executionMode: "scheduled",
+          initialStatus: "running",
+        });
+        dueJobs.push({
+          scanId: scan.id,
+          storeId: st.id,
+          domain: st.domain,
+          pinnedProductUrl: st.pinned_product_url,
+          alertEmail: st.alerts_enabled ? st.alert_email : null,
+          alertsEnabled: st.alerts_enabled,
+          planTier: st.plan_tier,
+        });
+      } catch (createErr) {
+        // Release lease safely if scan insert failed so the next retry can pick it up
+        await admin
+          .from("stores")
+          .update({ last_attempt_at: st.last_attempt_at })
+          .eq("id", st.id)
+          .eq("last_attempt_at", nowIso);
+        throw createErr;
+      }
     }
     return dueJobs;
   }
@@ -1764,6 +1992,8 @@ export interface StoreHealthHistory {
   metrics7d: {
     totalChecks: number;
     verifiedPasses: number;
+    fullFunnelPasses: number;
+    cartOnlyPasses: number;
     criticalFailures: number;
     partialOrFailed: number;
     cleanRatePct: number;
@@ -1846,6 +2076,8 @@ export async function getStoreHealthHistory(
   );
 
   let verifiedPasses = 0;
+  let fullFunnelPasses = 0;
+  let cartOnlyPasses = 0;
   let criticalFailures = 0;
   let partialOrFailed = 0;
 
@@ -1855,9 +2087,18 @@ export async function getStoreHealthHistory(
       continue;
     }
     const cov = evaluateScanCoverage(sc);
-    if (cov.verdict === "pass") verifiedPasses += 1;
-    else if (cov.verdict === "fail") criticalFailures += 1;
-    else partialOrFailed += 1;
+    if (cov.verdict === "pass") {
+      verifiedPasses += 1;
+      if (cov.siteType === "website" || Boolean(cov.checkoutInitiated)) {
+        fullFunnelPasses += 1;
+      } else {
+        cartOnlyPasses += 1;
+      }
+    } else if (cov.verdict === "fail") {
+      criticalFailures += 1;
+    } else {
+      partialOrFailed += 1;
+    }
   }
 
   const totalChecks = scans7d.length;
@@ -1938,7 +2179,7 @@ export async function getStoreHealthHistory(
     year: "numeric",
   });
 
-  // Honest Weekly Status Line — NEVER claims "ALL CLEAR" without recent 4/4 verified coverage!
+  // Honest Weekly Status Line — separates full-journey (incl. checkout) vs cart-only passes!
   let statusLine: string;
   if (activeIncidents.length > 0) {
     statusLine = `Status: ACTION REQUIRED — Active critical issue(s): ${activeIncidents
@@ -1948,11 +2189,13 @@ export async function getStoreHealthHistory(
     statusLine =
       "Status: NO CHECKS RECORDED — No completed browser funnel checks ran in the last 7 days.";
   } else if (verifiedPasses === 0) {
-    statusLine = `Status: COVERAGE INCOMPLETE — 0 full 4/4 funnel passes completed in the last 7 days (${partialOrFailed} partial or failed run${partialOrFailed === 1 ? "" : "s"}). Pin an in-stock product URL to verify Add-to-Cart tracking.`;
+    statusLine = `Status: COVERAGE INCOMPLETE — 0 verified funnel passes completed in the last 7 days (${partialOrFailed} partial or failed run${partialOrFailed === 1 ? "" : "s"}). Pin an in-stock product URL to verify Add-to-Cart tracking.`;
   } else if (partialOrFailed > 0 || criticalFailures > 0) {
-    statusLine = `Status: PARTIAL COVERAGE — ${verifiedPasses}/${totalChecks} checks verified clean (${cleanRatePct}%), with ${partialOrFailed} partial/failed run${partialOrFailed === 1 ? "" : "s"} and ${criticalFailures} earlier critical alert${criticalFailures === 1 ? "" : "s"} resolved.`;
+    statusLine = `Status: PARTIAL COVERAGE — ${verifiedPasses}/${totalChecks} checks verified clean (${fullFunnelPasses} full-journey, ${cartOnlyPasses} cart-only; ${cleanRatePct}%), with ${partialOrFailed} partial/failed run${partialOrFailed === 1 ? "" : "s"} and ${criticalFailures} earlier critical alert${criticalFailures === 1 ? "" : "s"} resolved.`;
+  } else if (fullFunnelPasses === totalChecks) {
+    statusLine = `Status: ALL CLEAR — ${fullFunnelPasses}/${totalChecks} automated full-journey checks verified clean across Homepage, CMP, Product, Cart & Checkout.`;
   } else {
-    statusLine = `Status: ALL CLEAR — ${verifiedPasses}/${totalChecks} automated browser funnel checks verified clean across Homepage, CMP, Product Page & Add-to-Cart.`;
+    statusLine = `Status: CART FUNNEL CLEAR (CHECKOUT NOT VERIFIED ON ALL RUNS) — ${fullFunnelPasses} full-journey pass${fullFunnelPasses === 1 ? "" : "es"} and ${cartOnlyPasses} cart-only pass${cartOnlyPasses === 1 ? "" : "es"} across ${totalChecks} checks.`;
   }
 
   const weeklySummaryText = [
@@ -1960,7 +2203,8 @@ export async function getStoreHealthHistory(
     `Report Date: ${dateLabel}`,
     `--------------------------------------------------`,
     `• Automated browser checks (last 7 days): ${totalChecks} (Window since ${sevenDaysAgoIso.slice(0, 10)})`,
-    `• Verified clean 4/4 funnel passes: ${verifiedPasses}/${totalChecks}${totalChecks > 0 ? ` (${cleanRatePct}%)` : ""}`,
+    `• Full-journey verified passes (incl. checkout): ${fullFunnelPasses}/${totalChecks}`,
+    `• Cart-only verified passes (checkout not tested): ${cartOnlyPasses}/${totalChecks}`,
     `• Partial or failed check runs: ${partialOrFailed}`,
     `• Active critical tracking issues: ${activeIncidents.length}`,
     `• Issues caught & verified resolved this week: ${resolved7d.length}`,
@@ -1985,6 +2229,8 @@ export async function getStoreHealthHistory(
     metrics7d: {
       totalChecks,
       verifiedPasses,
+      fullFunnelPasses,
+      cartOnlyPasses,
       criticalFailures,
       partialOrFailed,
       cleanRatePct,
