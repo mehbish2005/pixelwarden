@@ -7,10 +7,18 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
+import vm from "node:vm";
 import { GET as getProofRoute } from "../src/app/api/proofs/[id]/route";
 import { GET as getScanRoute } from "../src/app/api/scans/[id]/route";
+import { POST as postRetestRoute } from "../src/app/api/scans/[id]/retest/route";
+import { POST as postTelemetryCollect } from "../src/app/api/telemetry/collect/route";
 import { POST as postScanResultWebhook } from "../src/app/api/webhooks/scan-result/route";
+import {
+  runLegacyProofInventory,
+  verifyPublicUrlInaccessible,
+} from "./migrate_private_proofs";
 import {
   classifyBugSeverity,
   compareRetestAgainstBaseline,
@@ -29,6 +37,7 @@ import {
   createBillingCheckout,
   createReportShareToken,
   createScanRecord,
+  deriveStoreIngestToken,
   extractExactTargetUrl,
   getPartnerPortalData,
   getScanRecord,
@@ -1665,12 +1674,431 @@ async function main() {
         "Matching browser + server Meta event IDs for the exact order MUST verify CAPI dedup"
       );
       assert.equal(reconPaired?.recentOrders[0]?.hasMetaEventId, true);
+
+      // 5w. P1 Purchase Reconciliation HTTP 500 rejection, opaque separation, late-arriving evidence & 301-order full-window DB aggregation!
+      const ingestToken = deriveStoreIngestToken(reconStore.id);
+      const collectUrl = "http://localhost/api/telemetry/collect";
+
+      // (a) HTTP 500 failed GA4 & Meta hits MUST NOT count as accepted purchases or browser event IDs
+      const failed500Res = await postTelemetryCollect(
+        new Request(collectUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.50.1" },
+          body: JSON.stringify({
+            storeId: reconStore.id,
+            token: ingestToken,
+            orderRef: "990001",
+            value: 199,
+            currency: "USD",
+            ga4DeliveryStatus: "failed",
+            metaDeliveryStatus: "failed",
+            hasGa4Purchase: true,
+            hasMetaPurchase: true,
+            metaBrowserEventId: "eid_http_500_must_reject",
+          }),
+        })
+      );
+      assert.equal(failed500Res.status, 201);
+
+      // (b) Opaque `observed` requests (responseStatus === 0) MUST NOT count as accepted delivery
+      const observedOnlyRes = await postTelemetryCollect(
+        new Request(collectUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.50.2" },
+          body: JSON.stringify({
+            storeId: reconStore.id,
+            token: ingestToken,
+            orderRef: "990002",
+            value: 89,
+            currency: "USD",
+            ga4DeliveryStatus: "observed",
+            metaDeliveryStatus: "observed",
+            hasGa4Purchase: true,
+            hasMetaPurchase: true,
+            metaBrowserEventId: "eid_opaque_must_not_certify",
+          }),
+        })
+      );
+      assert.equal(observedOnlyRes.status, 201);
+
+      const reconAfterFailed = await getStorePurchaseReconciliation(creatorUid, reconStore.id);
+      const row990001 = reconAfterFailed?.recentOrders.find((r) => r.orderRef === "990001");
+      const row990002 = reconAfterFailed?.recentOrders.find((r) => r.orderRef === "990002");
+      assert.equal(row990001?.hasGa4Purchase, false, "HTTP 500 GA4 request MUST NOT count as purchase");
+      assert.equal(row990001?.hasMetaPurchase, false, "HTTP 500 Meta request MUST NOT count as purchase");
+      assert.equal(row990001?.metaBrowserEventId, null, "HTTP 500 Meta request MUST NOT store browser event_id");
+      assert.equal(row990002?.hasGa4Purchase, false, "Opaque observed GA4 request MUST stay separated from accepted");
+      assert.equal(row990002?.hasMetaPurchase, false, "Opaque observed Meta request MUST stay separated from accepted");
+      assert.equal(row990002?.metaBrowserEventId, null);
+
+      // (c) Late-arriving accepted GA4 & Meta hits AFTER initial checkout_completed flush MUST merge cleanly!
+      const lateAcceptRes = await postTelemetryCollect(
+        new Request(collectUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": "10.0.50.3" },
+          body: JSON.stringify({
+            storeId: reconStore.id,
+            token: ingestToken,
+            orderRef: "990001",
+            value: 199,
+            currency: "USD",
+            ga4DeliveryStatus: "accepted",
+            metaDeliveryStatus: "accepted",
+            hasGa4Purchase: true,
+            hasMetaPurchase: true,
+            metaBrowserEventId: "eid_late_990001",
+          }),
+        })
+      );
+      assert.equal(lateAcceptRes.status, 201);
+      const reconAfterLate = await getStorePurchaseReconciliation(creatorUid, reconStore.id);
+      const row990001Late = reconAfterLate?.recentOrders.find((r) => r.orderRef === "990001");
+      assert.equal(row990001Late?.hasGa4Purchase, true, "Late-arriving accepted GA4 purchase MUST update order");
+      assert.equal(row990001Late?.hasMetaPurchase, true, "Late-arriving accepted Meta purchase MUST update order");
+      assert.equal(row990001Late?.metaBrowserEventId, "eid_late_990001");
+
+      // (d) Verify the generated Custom Pixel snippet in a live VM:
+      //     - Rejects HTTP 500 resource entries
+      //     - Captures late-arriving HTTP 204 entries via PerformanceObserver AFTER checkout_completed!
+      const reconRouteSrc = fs.readFileSync(
+        path.resolve(process.cwd(), "src/app/api/stores/[id]/reconciliation/route.ts"),
+        "utf8"
+      );
+      const snippetMatch = reconRouteSrc.match(/const customPixelSnippet = `([\s\S]*?)`;/);
+      assert.ok(snippetMatch, "Custom pixel snippet template must exist");
+      const renderedSnippet = snippetMatch[1]
+        .replace(/\\\\/g, "\\")
+        .replace(/\$\{collectUrl\}/g, collectUrl)
+        .replace(/\$\{stats\.storeId\}/g, reconStore.id)
+        .replace(/\$\{stats\.ingestToken\}/g, ingestToken);
+      type MockPerfObserverCb = (list: {
+        getEntries: () => Array<{ name: string; responseStatus: number }>;
+      }) => void;
+      const sentPayloads: Array<Record<string, unknown>> = [];
+      let subscribedCb: ((ev: unknown) => void) | null = null;
+      let observerCb: MockPerfObserverCb | null = null;
+      const initialPerfEntries = [
+        {
+          name: "https://www.google-analytics.com/g/collect?v=2&en=purchase&ep.transaction_id=777123",
+          responseStatus: 500,
+        },
+        {
+          name: "https://www.facebook.com/tr?ev=Purchase&cd[order_id]=777123&eid=eid_fail_500",
+          responseStatus: 500,
+        },
+      ];
+      class MockPerformanceObserver {
+        cb: MockPerfObserverCb;
+        constructor(cb: MockPerfObserverCb) {
+          this.cb = cb;
+          observerCb = cb;
+        }
+        observe() {}
+        disconnect() {}
+      }
+      vm.runInNewContext(renderedSnippet, {
+        URL,
+        analytics: {
+          subscribe: (_evt: string, cb: (ev: unknown) => void) => {
+            subscribedCb = cb;
+          },
+        },
+        performance: {
+          getEntriesByType: () => initialPerfEntries,
+        },
+        PerformanceObserver: MockPerformanceObserver,
+        setTimeout: () => 0,
+        fetch: async (_u: string, init: { body?: string }) => {
+          sentPayloads.push(JSON.parse(String(init?.body || "{}")));
+          return { ok: true };
+        },
+      });
+      assert.ok(subscribedCb);
+      (subscribedCb as (ev: unknown) => void)({
+        data: { checkout: { order: { id: "gid://shopify/Order/777123" }, totalPrice: { amount: 250, currencyCode: "USD" } } },
+      });
+      assert.equal(sentPayloads.length, 1);
+      assert.equal(sentPayloads[0].ga4DeliveryStatus, "failed");
+      assert.equal(sentPayloads[0].metaDeliveryStatus, "failed");
+      assert.equal(sentPayloads[0].hasGa4Purchase, false, "Snippet MUST NOT count HTTP 500 GA4 hit");
+      assert.equal(sentPayloads[0].hasMetaPurchase, false, "Snippet MUST NOT count HTTP 500 Meta hit");
+      assert.equal(sentPayloads[0].metaBrowserEventId, null);
+
+      // Simulate late-arriving HTTP 204 purchase beacons AFTER checkout_completed!
+      const activeObserver = observerCb as MockPerfObserverCb | null;
+      assert.ok(activeObserver);
+      activeObserver({
+        getEntries: () => [
+          {
+            name: "https://www.google-analytics.com/g/collect?v=2&en=purchase&ep.transaction_id=777123",
+            responseStatus: 204,
+          },
+          {
+            name: "https://www.facebook.com/tr?ev=Purchase&cd[order_id]=777123&eid=eid_late_204",
+            responseStatus: 200,
+          },
+        ],
+      });
+      assert.equal(sentPayloads.length, 2, "Snippet MUST flush late-arriving accepted evidence");
+      assert.equal(sentPayloads[1].ga4DeliveryStatus, "accepted");
+      assert.equal(sentPayloads[1].metaDeliveryStatus, "accepted");
+      assert.equal(sentPayloads[1].hasGa4Purchase, true);
+      assert.equal(sentPayloads[1].hasMetaPurchase, true);
+      assert.equal(sentPayloads[1].metaBrowserEventId, "eid_late_204");
+
+      // (e) Full-window DB aggregation: 301 orders + 250 pixels = 551 rows (> old 500-row limit!)
+      //     MUST report 301 orders, 250 matched (83%), NEVER 250/250 (100%)!
+      db.prepare("DELETE FROM telemetry_events WHERE store_id = ?").run(reconStore.id);
+      const bulkInsert = db.prepare(
+        `INSERT INTO telemetry_events
+          (id, store_id, user_id, event_kind, order_ref, value_amount, currency, has_ga4_purchase, has_meta_purchase, has_meta_event_id, meta_browser_event_id, meta_server_event_id, recorded_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      const bulkNow = new Date().toISOString();
+      db.exec("BEGIN");
+      try {
+        for (let i = 1; i <= 301; i++) {
+          const ref = `bulk_${String(i).padStart(4, "0")}`;
+          bulkInsert.run(`tel_o_${i}`, reconStore.id, creatorUid, "shopify_order", ref, 50, "USD", 0, 0, 0, null, null, bulkNow);
+          if (i <= 250) {
+            bulkInsert.run(`tel_p_${i}`, reconStore.id, creatorUid, "checkout_pixel", ref, 50, "USD", 1, 1, 0, null, null, bulkNow);
+          }
+        }
+        db.exec("COMMIT");
+      } catch (bulkErr) {
+        db.exec("ROLLBACK");
+        throw bulkErr;
+      }
+      const recon301 = await getStorePurchaseReconciliation(creatorUid, reconStore.id);
+      assert.equal(recon301?.shopifyOrdersCount, 301, "Full-window aggregation MUST count all 301 orders (never capped at 500 rows!)");
+      assert.equal(recon301?.checkoutPixelsCount, 250);
+      assert.equal(recon301?.matchedOrdersCount, 250);
+      assert.equal(recon301?.matchRatePct, 83, "250/301 orders MUST be 83%, NEVER truncated to 100%!");
+      assert.equal(recon301?.recentOrders.length, 12);
     } finally {
       db.prepare("DELETE FROM telemetry_events WHERE store_id = ?").run(reconStore.id);
       db.prepare("DELETE FROM stores WHERE id = ?").run(reconStore.id);
     }
 
-    console.log("✔ 5. Billing, Webhooks, TZ Revisions, Cloud Failure Privacy, Legacy Cleanup Retries, Strict Recon & Retest Ownership all verified!");
+    // 5u. P0 Shared Retest Response Redaction: BOTH 201 success AND 503 error responses MUST redact preview_theme_id & owner user_id!
+    const privPreviewOrig = await createScanRecord({
+      domain: "example.com",
+      userId: creatorUid,
+      isPrivate: true,
+      targetUrl: "https://example.com/products/widget?preview_theme_id=987654321&key=supersecret_token",
+    });
+    await updateScanRecord(privPreviewOrig.id, {
+      status: "completed",
+      bugCount: 1,
+      summary: {
+        ...fullSummary,
+        isPrivate: true,
+        isPreviewUrl: true,
+        targetUrl:
+          "https://example.com/products/widget?preview_theme_id=987654321&key=supersecret_token",
+        productUrl:
+          "https://example.com/products/widget?preview_theme_id=987654321&key=supersecret_token",
+      },
+      bugs: [criticalBug],
+      domain: "example.com",
+    });
+    const createdRetestIds: string[] = [];
+    const prevWarmUrl = process.env.SCANNER_WORKER_URL;
+    const prevWarmSecret = process.env.SCANNER_WEBHOOK_SECRET;
+    const prevGhToken = process.env.GITHUB_ACTIONS_TOKEN;
+    const prevGhRepo = process.env.GITHUB_REPO;
+
+    // Spin up a tiny mock warm worker so we test BOTH the real 201 success path AND the real 503 error path (with ZERO stray Chromium!)
+    const mockWorker = http.createServer((_req, res) => {
+      res.writeHead(202, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ queued: true }));
+    });
+    await new Promise<void>((resolve) => mockWorker.listen(0, "127.0.0.1", () => resolve()));
+    const workerPort = (mockWorker.address() as { port: number }).port;
+
+    try {
+      // Case A: Real HTTP 201 retest launched via shared link while signed out!
+      process.env.SCANNER_WORKER_URL = `http://127.0.0.1:${workerPort}`;
+      process.env.SCANNER_WEBHOOK_SECRET = "qa_retest_secret";
+      delete process.env.GITHUB_ACTIONS_TOKEN;
+      delete process.env.GITHUB_REPO;
+      const previewShare = createReportShareToken(privPreviewOrig.id);
+
+      const okRetestRes = await postRetestRoute(
+        new Request(
+          `http://localhost/api/scans/${privPreviewOrig.id}/retest?share=${previewShare}`,
+          { method: "POST", headers: { "x-forwarded-for": "10.0.60.1" } }
+        ),
+        { params: Promise.resolve({ id: privPreviewOrig.id }) }
+      );
+      assert.equal(okRetestRes.status, 201, "Authorized shared retest MUST return 201");
+      const okRetestJson = await okRetestRes.json();
+      assert.equal(okRetestJson.runnerMode, "warm-worker");
+      const okRaw = JSON.stringify(okRetestJson);
+      if (okRetestJson.scan?.id) createdRetestIds.push(okRetestJson.scan.id);
+      assert.ok(!okRaw.includes("987654321"), "201 shared retest response MUST redact preview_theme_id");
+      assert.ok(!okRaw.includes("supersecret_token"), "201 shared retest response MUST redact preview key");
+      assert.ok(!okRaw.includes(creatorUid), "201 shared retest response MUST NEVER leak original owner user_id");
+      assert.equal(okRetestJson.scan?.user_id, null);
+      assert.ok(okRetestJson.shareToken, "Client MUST receive scoped shareToken for the new private retest");
+
+      // Case B: Real HTTP 503 dispatch-failure error response (with populated `scan` object!) MUST ALSO redact preview_theme_id & owner user_id!
+      delete process.env.SCANNER_WORKER_URL;
+      process.env.GITHUB_ACTIONS_TOKEN = "invalid_qa_token_for_503_check";
+      process.env.GITHUB_REPO = "invalid-owner-qa/invalid-repo-qa";
+      const errRetestRes = await postRetestRoute(
+        new Request(
+          `http://localhost/api/scans/${privPreviewOrig.id}/retest?share=${previewShare}`,
+          { method: "POST", headers: { "x-forwarded-for": "10.0.60.2" } }
+        ),
+        { params: Promise.resolve({ id: privPreviewOrig.id }) }
+      );
+      assert.equal(errRetestRes.status, 503, "Failed dispatch MUST return 503 error with redacted scan payload");
+      const errRetestJson = await errRetestRes.json();
+      const errRaw = JSON.stringify(errRetestJson);
+      if (errRetestJson.scan?.id) createdRetestIds.push(errRetestJson.scan.id);
+      assert.ok(errRetestJson.scan?.id, "Error response includes failed scan reference");
+      assert.ok(!errRaw.includes("987654321"), "Error retest response MUST redact preview_theme_id");
+      assert.ok(!errRaw.includes("supersecret_token"), "Error retest response MUST redact preview key");
+      assert.ok(!errRaw.includes(creatorUid), "Error retest response MUST NEVER leak original owner user_id");
+      assert.equal(errRetestJson.scan?.user_id, null);
+    } finally {
+      mockWorker.close();
+      if (prevWarmUrl === undefined) delete process.env.SCANNER_WORKER_URL;
+      else process.env.SCANNER_WORKER_URL = prevWarmUrl;
+      if (prevWarmSecret === undefined) delete process.env.SCANNER_WEBHOOK_SECRET;
+      else process.env.SCANNER_WEBHOOK_SECRET = prevWarmSecret;
+      if (prevGhToken === undefined) delete process.env.GITHUB_ACTIONS_TOKEN;
+      else process.env.GITHUB_ACTIONS_TOKEN = prevGhToken;
+      if (prevGhRepo === undefined) delete process.env.GITHUB_REPO;
+      else process.env.GITHUB_REPO = prevGhRepo;
+      for (const rid of createdRetestIds) {
+        db.prepare("DELETE FROM scans WHERE id = ?").run(rid);
+      }
+      db.prepare("DELETE FROM scans WHERE id = ?").run(privPreviewOrig.id);
+    }
+
+    // 5v. P0 Legacy Proof Inventory: Paginates 1,001+ rows AND NEVER certifies cleanup on HTTP 503 outage!
+    const chk503 = await verifyPublicUrlInaccessible(
+      "https://proj.supabase.co/storage/v1/object/public/pixelwarden-proofs/x.png",
+      (async () => new Response("", { status: 503 })) as unknown as typeof fetch
+    );
+    assert.equal(chk503.verifiedInaccessible, false, "HTTP 503 MUST keep cleanup UNVERIFIED");
+    const chk200 = await verifyPublicUrlInaccessible(
+      "https://proj.supabase.co/storage/v1/object/public/pixelwarden-proofs/x.png",
+      (async () => new Response("", { status: 200 })) as unknown as typeof fetch
+    );
+    assert.equal(chk200.verifiedInaccessible, false, "HTTP 200 MUST keep cleanup UNVERIFIED");
+    const chk404 = await verifyPublicUrlInaccessible(
+      "https://proj.supabase.co/storage/v1/object/public/pixelwarden-proofs/x.png",
+      (async () => new Response("", { status: 404 })) as unknown as typeof fetch
+    );
+    assert.equal(chk404.verifiedInaccessible, true, "HTTP 404 MUST certify object inaccessible");
+    const chk403 = await verifyPublicUrlInaccessible(
+      "https://proj.supabase.co/storage/v1/object/public/pixelwarden-proofs/x.png",
+      (async () => new Response("", { status: 403 })) as unknown as typeof fetch
+    );
+    assert.equal(chk403.verifiedInaccessible, true, "HTTP 403 MUST certify object inaccessible");
+
+    // Simulate 1,001 records across 2 pages where record #1,001 (index 1000) is a private legacy proof!
+    const simRows: Array<Record<string, unknown>> = [];
+    for (let i = 1; i <= 1000; i++) {
+      simRows.push({
+        id: `rpt_pub_${String(i).padStart(4, "0")}`,
+        store_id: null,
+        user_id: null,
+        is_private: false,
+        domain: `pub-${i}.example.com`,
+        status: "completed",
+        bug_count: 0,
+        summary_json: { isPrivate: false },
+        bugs_json: [],
+        proof_png_url: null,
+        error_message: null,
+        created_at: now,
+        completed_at: now,
+      });
+    }
+    simRows.push({
+      id: "rpt_priv_1001",
+      store_id: "st_page2",
+      user_id: creatorUid,
+      is_private: true,
+      domain: "page2-private.example.com",
+      status: "completed",
+      bug_count: 0,
+      summary_json: { isPrivate: true },
+      bugs_json: [],
+      proof_png_url:
+        "https://proj.supabase.co/storage/v1/object/public/pixelwarden-proofs/rpt_priv_1001.png",
+      error_message: null,
+      created_at: now,
+      completed_at: now,
+    });
+
+    const markedPending = new Map<string, string>();
+    // Run 1: HEAD check returns HTTP 503 outage -> MUST fetch page 2, process #1,001, and KEEP cleanup unverified!
+    const inv503 = await runLegacyProofInventory({
+      supabaseUrl: "https://proj.supabase.co",
+      pageSize: 1000,
+      fetchPage: async (from, to) => simRows.slice(from, to + 1),
+      backfillPrivateFlag: async () => {},
+      migrateScan: async () => ({
+        migrated: true,
+        publicDeleted: true,
+        pendingCleanup: null,
+        locator: "private:pixelwarden-private-proofs/rpt_priv_1001.png",
+      }),
+      markPendingCleanup: async (scanId, objPath) => {
+        markedPending.set(scanId, objPath);
+        simRows[1000].proof_png_url = "private:pixelwarden-private-proofs/rpt_priv_1001.png";
+        simRows[1000].summary_json = { isPrivate: true, pendingPublicProofCleanup: objPath };
+      },
+      verifyPublicUrl: async () => ({
+        verifiedInaccessible: false,
+        status: 503,
+        reason: "Non-definitive HTTP 503",
+      }),
+      log: () => {},
+      logError: () => {},
+    });
+    assert.equal(inv503.pagesFetched, 2, "Inventory MUST paginate past Supabase's 1,000-row limit");
+    assert.equal(inv503.totalScannedRows, 1001, "Inventory MUST scan record #1,001 on page 2");
+    assert.equal(inv503.privateScans, 1);
+    assert.equal(inv503.migrated, 1);
+    assert.equal(inv503.remainingCleanupFailures, 1, "HTTP 503 MUST fail cleanup certification");
+    assert.deepEqual(inv503.failedScanIds, ["rpt_priv_1001"]);
+    assert.equal(markedPending.get("rpt_priv_1001"), "rpt_priv_1001.png");
+
+    // Run 2: Outage clears (HEAD returns definitive HTTP 404) -> retries tombstone & certifies cleanup!
+    const inv404 = await runLegacyProofInventory({
+      supabaseUrl: "https://proj.supabase.co",
+      pageSize: 1000,
+      fetchPage: async (from, to) => simRows.slice(from, to + 1),
+      backfillPrivateFlag: async () => {},
+      migrateScan: async () => ({
+        migrated: false,
+        publicDeleted: true,
+        pendingCleanup: null,
+        locator: "private:pixelwarden-private-proofs/rpt_priv_1001.png",
+      }),
+      verifyPublicUrl: async () => ({
+        verifiedInaccessible: true,
+        status: 404,
+        reason: "HTTP 404",
+      }),
+      log: () => {},
+      logError: () => {},
+    });
+    assert.equal(inv404.pagesFetched, 2);
+    assert.equal(inv404.totalScannedRows, 1001);
+    assert.equal(inv404.cleanupRetriesSucceeded, 1);
+    assert.equal(inv404.remainingCleanupFailures, 0);
+    assert.deepEqual(inv404.failedScanIds, []);
+
+    console.log(
+      "✔ 5. Billing, Webhooks, TZ Revisions, Cloud Failure Privacy, Paginated/503-Safe Proof Inventory, Retest Redaction, Strict Recon (500/Late/301-Order) & Retest Ownership all verified!"
+    );
   } finally {
     // Clean up temporary QA test rows cleanly
     db.prepare("DELETE FROM partner_referrals WHERE partner_code = ?").run(partnerCode);

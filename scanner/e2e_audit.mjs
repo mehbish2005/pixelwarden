@@ -42,7 +42,7 @@ async function launchBrowser() {
   }
 }
 
-test("Enterprise Real-Chromium E2E Audit: 30 production & planted-fault storefront fixtures", { timeout: 420_000 }, async (t) => {
+test("Enterprise Real-Chromium E2E Audit: 34 production & planted-fault storefront fixtures", { timeout: 540_000 }, async (t) => {
   const browser = await launchBrowser();
 
   try {
@@ -2094,6 +2094,346 @@ test("Enterprise Real-Chromium E2E Audit: 30 production & planted-fault storefro
           { allowLocalhost: true, skipProof: true }
         );
         assert.equal(res.checkoutConfirmed, true, `Checkout hydrating at 2.1s MUST pass; got method=${res.checkoutMethod}`);
+        assert.equal(res.checkoutState, "verified");
+        const cov = evaluateResultCoverage(res);
+        assert.equal(cov.verdict, "pass");
+        assert.match(cov.headline, /FULL FUNNEL VERIFIED/i);
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 31 (P0): Lone postal-code estimator on /checkout MUST NOT earn Full Funnel Verified!
+    // -------------------------------------------------------------------------
+    await t.test("31. Lone postal-code estimator on /checkout MUST NOT earn Full Funnel Verified", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 311, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/checkout") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><head><title>Checkout</title></head><body>
+            <main id="checkout-main">
+              <h1>Shipping Estimator</h1>
+              <form class="shipping-estimator" action="/estimate">
+                <label for="zip">Postal code</label>
+                <input id="zip" type="text" name="postal_code" autocomplete="shipping postal-code" style="width:200px;height:36px;" />
+                <button type="submit">Estimate shipping</button>
+              </form>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-POSTAL31&en=begin_checkout&epn.value=64&cu=USD&gcd=13r3r3r3r5');
+            </script>
+          </body></html>`);
+          return;
+        }
+        if (u.pathname === "/products/postal-only") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'postal31.myshopify.com' };</script>
+            <main>
+              <form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form>
+              <a id="co-link" href="/checkout" style="display:none;">Proceed to Checkout</a>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-POSTAL31&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              fetch('/g/collect?v=2&tid=G-POSTAL31&en=view_item&epn.value=64&cu=USD&gcd=13r3r3r3r5');
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-POSTAL31&en=add_to_cart&epn.value=64&cu=USD&gcd=13r3r3r3r5');
+                document.getElementById('co-link').style.display = 'inline-block';
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'postal31.myshopify.com' };</script>
+          <main><a href="/products/postal-only">Postal Estimator $64.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-POSTAL31&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture31", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.atcConfirmed, true);
+        assert.equal(res.checkoutConfirmed, false, "Lone postal-code estimator MUST NOT verify checkout");
+        assert.equal(res.checkoutState, "failed");
+        const cov = evaluateResultCoverage(res);
+        assert.equal(cov.verdict, "partial");
+        assert.ok(!/FULL FUNNEL VERIFIED/i.test(cov.headline));
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 32 (P0): Payment iframe returning HTTP 503 MUST NOT earn Full Funnel Verified!
+    // -------------------------------------------------------------------------
+    await t.test("32. Payment iframe returning HTTP 503 on /checkout MUST fail checkout verification", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 321, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/card-fields/number") {
+          res.writeHead(503, { "Content-Type": "text/html" });
+          res.end("<!doctype html><html><body>503 Service Unavailable</body></html>");
+          return;
+        }
+        if (u.pathname === "/checkout") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><head><title>Checkout</title></head><body>
+            <main id="checkout-main">
+              <h1>Checkout</h1>
+              <form action="/checkout">
+                <input type="email" autocomplete="email" name="checkout[email]" style="width:260px;height:36px;" />
+                <input type="text" autocomplete="shipping street-address" name="checkout[shipping_address][address1]" style="width:260px;height:36px;" />
+                <iframe name="card-fields" src="/card-fields/number" title="Card number" style="width:320px;height:56px;border:1px solid #ccc;"></iframe>
+                <button type="submit">Pay now</button>
+              </form>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-PAY503&en=begin_checkout&epn.value=120&cu=USD&gcd=13r3r3r3r5');
+            </script>
+          </body></html>`);
+          return;
+        }
+        if (u.pathname === "/products/pay-503") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'pay503.myshopify.com' };</script>
+            <main>
+              <form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form>
+              <a id="co-link" href="/checkout" style="display:none;">Proceed to Checkout</a>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-PAY503&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              fetch('/g/collect?v=2&tid=G-PAY503&en=view_item&epn.value=120&cu=USD&gcd=13r3r3r3r5');
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-PAY503&en=add_to_cart&epn.value=120&cu=USD&gcd=13r3r3r3r5');
+                document.getElementById('co-link').style.display = 'inline-block';
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'pay503.myshopify.com' };</script>
+          <main><a href="/products/pay-503">Pay Frame 503 $120.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-PAY503&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture32", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.atcConfirmed, true);
+        assert.equal(res.checkoutConfirmed, false, "Payment iframe returning HTTP 503 MUST fail checkout");
+        assert.equal(res.checkoutState, "failed");
+        assert.match(res.checkoutMethod, /Payment iframe failed.*503/i);
+        const cov = evaluateResultCoverage(res);
+        assert.equal(cov.verdict, "partial");
+        assert.ok(!/FULL FUNNEL VERIFIED/i.test(cov.headline));
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 33 (P0): Blocking dialog containing its own postal input MUST return blocked, NEVER pass!
+    // -------------------------------------------------------------------------
+    await t.test("33. Blocking modal dialog containing its own postal input MUST return blocked", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 331, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/checkout") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><head><title>Checkout</title></head><body>
+            <main id="checkout-main">
+              <h1>Checkout</h1>
+              <form action="/checkout">
+                <input type="email" autocomplete="email" name="checkout[email]" style="width:260px;height:36px;" />
+                <input type="text" autocomplete="shipping street-address" name="checkout[shipping_address][address1]" style="width:260px;height:36px;" />
+                <button type="submit">Continue to shipping</button>
+              </form>
+            </main>
+            <div style="position:fixed;inset:0;background:rgba(0,0,0,0.65);z-index:999;display:flex;align-items:center;justify-content:center;">
+              <div role="dialog" aria-modal="true" style="width:420px;height:240px;background:#fff;padding:24px;">
+                <h2>Confirm your delivery ZIP</h2>
+                <input type="text" name="postal_code" style="width:220px;height:36px;" />
+                <button type="button">Check ZIP</button>
+              </div>
+            </div>
+            <script>
+              fetch('/g/collect?v=2&tid=G-DLGPOSTAL&en=begin_checkout&epn.value=78&cu=USD&gcd=13r3r3r3r5');
+            </script>
+          </body></html>`);
+          return;
+        }
+        if (u.pathname === "/products/dlg-postal") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'dlgpostal.myshopify.com' };</script>
+            <main>
+              <form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form>
+              <a id="co-link" href="/checkout" style="display:none;">Proceed to Checkout</a>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-DLGPOSTAL&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              fetch('/g/collect?v=2&tid=G-DLGPOSTAL&en=view_item&epn.value=78&cu=USD&gcd=13r3r3r3r5');
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-DLGPOSTAL&en=add_to_cart&epn.value=78&cu=USD&gcd=13r3r3r3r5');
+                document.getElementById('co-link').style.display = 'inline-block';
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'dlgpostal.myshopify.com' };</script>
+          <main><a href="/products/dlg-postal">Dialog Postal $78.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-DLGPOSTAL&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture33", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.atcConfirmed, true);
+        assert.equal(res.checkoutConfirmed, false, "Blocking dialog with its own postal field MUST NOT confirm checkout");
+        assert.equal(res.checkoutState, "blocked");
+        assert.equal(res.checkoutGate, "blocking_dialog");
+        const cov = evaluateResultCoverage(res);
+        assert.equal(cov.verdict, "partial");
+        assert.match(cov.headline, /CHECKOUT BLOCKED BY MODAL DIALOG/i);
+        assert.ok(!/FULL FUNNEL VERIFIED/i.test(cov.headline));
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 34 (P0 false-negative check): Healthy checkout + optional "store pickup unavailable" notice MUST PASS!
+    // -------------------------------------------------------------------------
+    await t.test("34. Healthy checkout with optional store pickup unavailable notice MUST pass as Full Funnel Verified", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 341, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/checkout") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><head><title>Checkout</title></head><body>
+            <main id="checkout-main">
+              <h1>Checkout</h1>
+              <section class="delivery-method">
+                <h3>Store pickup</h3>
+                <p role="alert" class="unavailable">Currently unavailable for items in your cart.</p>
+              </section>
+              <p role="alert">In-store pickup is temporarily unavailable at Downtown flagship.</p>
+              <form action="/checkout">
+                <input type="email" autocomplete="email" name="checkout[email]" style="width:260px;height:36px;" />
+                <input type="text" autocomplete="shipping street-address" name="checkout[shipping_address][address1]" style="width:260px;height:36px;" />
+                <button type="submit">Continue to shipping</button>
+              </form>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-PICKUP34&en=begin_checkout&epn.value=99&cu=USD&gcd=13r3r3r3r5');
+            </script>
+          </body></html>`);
+          return;
+        }
+        if (u.pathname === "/products/pickup-ok") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'pickup34.myshopify.com' };</script>
+            <main>
+              <form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form>
+              <a id="co-link" href="/checkout" style="display:none;">Proceed to Checkout</a>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-PICKUP34&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              fetch('/g/collect?v=2&tid=G-PICKUP34&en=view_item&epn.value=99&cu=USD&gcd=13r3r3r3r5');
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-PICKUP34&en=add_to_cart&epn.value=99&cu=USD&gcd=13r3r3r3r5');
+                document.getElementById('co-link').style.display = 'inline-block';
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'pickup34.myshopify.com' };</script>
+          <main><a href="/products/pickup-ok">Pickup Notice OK $99.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-PICKUP34&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture34", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(
+          res.checkoutConfirmed,
+          true,
+          `Optional store pickup unavailable notice MUST NOT fail healthy checkout; got method=${res.checkoutMethod}`
+        );
         assert.equal(res.checkoutState, "verified");
         const cov = evaluateResultCoverage(res);
         assert.equal(cov.verdict, "pass");

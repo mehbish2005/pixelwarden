@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { countRecentScans24h, getCurrentUser, listUserScans } from "@/lib/data";
+import { countRecentScans24h, getCurrentUser, listUserScans, toPublicScanDto } from "@/lib/data";
 import { enqueueLiveScan } from "@/lib/scan-enqueue";
 import { getClientIp } from "@/lib/security";
 import { PLAN_LIMITS } from "@/lib/types";
@@ -44,6 +44,8 @@ export async function POST(req: Request) {
       storeId: body.storeId ? String(body.storeId) : null,
     });
 
+    const safeScan = outcome.scan ? toPublicScanDto(outcome.scan, user?.id) : undefined;
+
     if (!outcome.ok) {
       const headers: Record<string, string> = {};
       if (outcome.retryAfterSeconds) {
@@ -53,7 +55,7 @@ export async function POST(req: Request) {
         {
           error: outcome.error,
           code: outcome.code,
-          scan: outcome.scan,
+          scan: safeScan,
           runnerMode: outcome.runnerMode,
         },
         { status: outcome.status, headers }
@@ -62,7 +64,7 @@ export async function POST(req: Request) {
 
     return NextResponse.json(
       {
-        scan: outcome.scan,
+        scan: safeScan,
         runnerMode: outcome.runnerMode,
         quota: outcome.quota,
       },

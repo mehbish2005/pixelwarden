@@ -16,12 +16,17 @@ import { DatabaseSync } from "node:sqlite";
 const DATA_DIR = path.resolve(process.cwd(), ".data");
 const DB_PATH = path.join(DATA_DIR, "pixelwarden-local.sqlite");
 
-let singletonDb: DatabaseSync | null = null;
+const globalForSqlite = globalThis as unknown as {
+  __pixelwardenLocalSqlite?: DatabaseSync;
+};
 
 export function getLocalSqlite(): DatabaseSync {
-  if (singletonDb) return singletonDb;
+  if (globalForSqlite.__pixelwardenLocalSqlite) {
+    return globalForSqlite.__pixelwardenLocalSqlite;
+  }
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const db = new DatabaseSync(DB_PATH);
+  db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA foreign_keys = ON;");
 
@@ -195,7 +200,7 @@ export function getLocalSqlite(): DatabaseSync {
     }
   }
 
-  singletonDb = db;
+  globalForSqlite.__pixelwardenLocalSqlite = db;
   return db;
 }
 

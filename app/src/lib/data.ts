@@ -3636,6 +3636,31 @@ export async function recordTelemetryEvent(params: {
     if (!admin) {
       return { ok: false, tableReady: false, error: "Supabase admin client unavailable." };
     }
+    // Monotonically merge with any existing row for (store_id, event_kind, order_ref)
+    // so late-arriving OR out-of-order telemetry flushes NEVER clobber accepted evidence!
+    const { data: existingRow } = await admin
+      .from("telemetry_events")
+      .select(
+        "has_ga4_purchase, has_meta_purchase, has_meta_event_id, meta_browser_event_id, meta_server_event_id"
+      )
+      .eq("store_id", params.storeId)
+      .eq("event_kind", params.eventKind)
+      .eq("order_ref", orderRef)
+      .maybeSingle();
+
+    const mergedGa4 = Boolean(existingRow?.has_ga4_purchase || hasGa4);
+    const mergedMeta = Boolean(existingRow?.has_meta_purchase || hasMeta);
+    const mergedBrowserEid =
+      metaBrowserEventId ||
+      (existingRow?.meta_browser_event_id ? String(existingRow.meta_browser_event_id) : null);
+    const mergedServerEid =
+      metaServerEventId ||
+      (existingRow?.meta_server_event_id ? String(existingRow.meta_server_event_id) : null);
+    const mergedHasEid = Boolean(
+      existingRow?.has_meta_event_id ||
+        (mergedBrowserEid && mergedServerEid && mergedBrowserEid === mergedServerEid)
+    );
+
     const baseRow = {
       id: generateId("tel"),
       store_id: params.storeId,
@@ -3644,16 +3669,16 @@ export async function recordTelemetryEvent(params: {
       order_ref: orderRef,
       value_amount: valueAmount,
       currency,
-      has_ga4_purchase: hasGa4,
-      has_meta_purchase: hasMeta,
-      has_meta_event_id: hasEid,
+      has_ga4_purchase: mergedGa4,
+      has_meta_purchase: mergedMeta,
+      has_meta_event_id: mergedHasEid,
       recorded_at: now,
     };
     let { error } = await admin.from("telemetry_events").upsert(
       {
         ...baseRow,
-        meta_browser_event_id: metaBrowserEventId,
-        meta_server_event_id: metaServerEventId,
+        meta_browser_event_id: mergedBrowserEid,
+        meta_server_event_id: mergedServerEid,
       },
       { onConflict: "store_id,event_kind,order_ref" }
     );
@@ -3720,31 +3745,123 @@ export async function getStorePurchaseReconciliation(
     const admin = createSupabaseAdminClient();
     const client = admin || (await createSupabaseServerClient());
     if (client) {
-      const { data, error } = await client
-        .from("telemetry_events")
-        .select("*")
-        .eq("store_id", store.id)
-        .gte("recorded_at", sinceIso)
-        .order("recorded_at", { ascending: false })
-        .limit(500);
-      if (error) {
-        if (isMissingTelemetryTable(error.message)) {
-          tableReady = false;
+      // Paginate across the ENTIRE reporting window (never capped at 500 or 1,000 rows!)
+      const pageSize = 1000;
+      let offset = 0;
+      while (true) {
+        const { data, error } = await client
+          .from("telemetry_events")
+          .select("*")
+          .eq("store_id", store.id)
+          .gte("recorded_at", sinceIso)
+          .order("id", { ascending: true })
+          .range(offset, offset + pageSize - 1);
+        if (error) {
+          if (isMissingTelemetryTable(error.message)) {
+            tableReady = false;
+          }
+          break;
         }
-      } else {
-        rows = (data || []) as Array<Record<string, unknown>>;
+        const batch = (data || []) as Array<Record<string, unknown>>;
+        rows.push(...batch);
+        if (batch.length < pageSize) break;
+        offset += pageSize;
       }
     }
   } else {
+    // Aggregate the ENTIRE reporting window directly in SQLite (ZERO 500-row truncation!)
     const db = getLocalSqlite();
-    rows = db
+    const aggRow = db
       .prepare(
-        `SELECT * FROM telemetry_events
+        `WITH per_order AS (
+           SELECT
+             order_ref,
+             MAX(CASE WHEN event_kind = 'shopify_order' THEN 1 ELSE 0 END) AS has_order,
+             MAX(CASE WHEN event_kind = 'checkout_pixel' THEN 1 ELSE 0 END) AS has_pixel,
+             MAX(CASE WHEN event_kind = 'checkout_pixel' AND has_ga4_purchase = 1 THEN 1 ELSE 0 END) AS has_ga4,
+             MAX(CASE WHEN event_kind = 'checkout_pixel' AND has_meta_purchase = 1 THEN 1 ELSE 0 END) AS has_meta,
+             MAX(meta_browser_event_id) AS browser_eid,
+             MAX(meta_server_event_id) AS server_eid
+           FROM telemetry_events
+           WHERE store_id = ? AND recorded_at >= ?
+           GROUP BY order_ref
+         )
+         SELECT
+           COALESCE(SUM(has_order), 0) AS shopifyOrdersCount,
+           COALESCE(SUM(has_pixel), 0) AS checkoutPixelsCount,
+           COALESCE(SUM(CASE WHEN has_order = 1 AND has_pixel = 1 THEN 1 ELSE 0 END), 0) AS matchedOrdersCount,
+           COALESCE(SUM(has_ga4), 0) AS ga4PurchaseCount,
+           COALESCE(SUM(has_meta), 0) AS metaPurchaseCount,
+           COALESCE(SUM(CASE WHEN browser_eid IS NOT NULL AND browser_eid != '' AND server_eid IS NOT NULL AND browser_eid = server_eid THEN 1 ELSE 0 END), 0) AS metaEventIdPairedCount
+         FROM per_order`
+      )
+      .get(store.id, sinceIso) as Record<string, unknown> | undefined;
+
+    const recentAggRows = db
+      .prepare(
+        `SELECT
+           order_ref,
+           MAX(value_amount) AS value_amount,
+           MAX(currency) AS currency,
+           MAX(CASE WHEN event_kind = 'shopify_order' THEN 1 ELSE 0 END) AS shopify_order_seen,
+           MAX(CASE WHEN event_kind = 'checkout_pixel' THEN 1 ELSE 0 END) AS checkout_pixel_seen,
+           MAX(CASE WHEN event_kind = 'checkout_pixel' AND has_ga4_purchase = 1 THEN 1 ELSE 0 END) AS has_ga4_purchase,
+           MAX(CASE WHEN event_kind = 'checkout_pixel' AND has_meta_purchase = 1 THEN 1 ELSE 0 END) AS has_meta_purchase,
+           MAX(meta_browser_event_id) AS meta_browser_event_id,
+           MAX(meta_server_event_id) AS meta_server_event_id,
+           MAX(recorded_at) AS recorded_at
+         FROM telemetry_events
          WHERE store_id = ? AND recorded_at >= ?
-         ORDER BY recorded_at DESC
-         LIMIT 500`
+         GROUP BY order_ref
+         ORDER BY MAX(recorded_at) DESC
+         LIMIT 12`
       )
       .all(store.id, sinceIso) as Array<Record<string, unknown>>;
+
+    const shopifyOrdersCount = Number(aggRow?.shopifyOrdersCount ?? 0);
+    const checkoutPixelsCount = Number(aggRow?.checkoutPixelsCount ?? 0);
+    const matchedOrdersCount = Number(aggRow?.matchedOrdersCount ?? 0);
+    const ga4PurchaseCount = Number(aggRow?.ga4PurchaseCount ?? 0);
+    const metaPurchaseCount = Number(aggRow?.metaPurchaseCount ?? 0);
+    const metaEventIdPairedCount = Number(aggRow?.metaEventIdPairedCount ?? 0);
+    const matchRatePct =
+      shopifyOrdersCount > 0
+        ? Math.round((matchedOrdersCount / shopifyOrdersCount) * 100)
+        : null;
+
+    const recentOrders: PurchaseReconciliationRow[] = recentAggRows.map((r) => {
+      const bEid = r.meta_browser_event_id ? String(r.meta_browser_event_id).trim() : null;
+      const sEid = r.meta_server_event_id ? String(r.meta_server_event_id).trim() : null;
+      return {
+        orderRef: String(r.order_ref),
+        valueAmount: Number(r.value_amount ?? 0),
+        currency: String(r.currency || "USD"),
+        shopifyOrderSeen: Boolean(r.shopify_order_seen),
+        checkoutPixelSeen: Boolean(r.checkout_pixel_seen),
+        hasGa4Purchase: Boolean(r.has_ga4_purchase),
+        hasMetaPurchase: Boolean(r.has_meta_purchase),
+        hasMetaEventId: Boolean(bEid && sEid && bEid === sEid),
+        metaBrowserEventId: bEid,
+        metaServerEventId: sEid,
+        recordedAt: String(r.recorded_at || new Date().toISOString()),
+      };
+    });
+
+    return {
+      storeId: store.id,
+      domain: store.domain,
+      tableReady,
+      ingestToken,
+      windowDays,
+      shopifyOrdersCount,
+      checkoutPixelsCount,
+      matchedOrdersCount,
+      matchRatePct,
+      ga4PurchaseCount,
+      metaPurchaseCount,
+      metaEventIdPairedCount,
+      recentOrders,
+    };
   }
 
   const byOrder = new Map<string, PurchaseReconciliationRow>();

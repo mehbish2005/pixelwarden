@@ -73,8 +73,25 @@ export async function POST(req: Request) {
       : "";
     const orderMatches = !observedOrderRef || observedOrderRef === orderRef;
 
+    const ga4DeliveryStatus = String(body.ga4DeliveryStatus || "").toLowerCase();
+    const metaDeliveryStatus = String(body.metaDeliveryStatus || "").toLowerCase();
+    // Separate observed/failed requests from accepted 2xx delivery:
+    // NEVER count `failed` (HTTP 4xx/5xx) or opaque `observed` requests as confirmed accepted purchases!
+    const ga4Accepted =
+      orderMatches &&
+      (ga4DeliveryStatus
+        ? ga4DeliveryStatus === "accepted"
+        : Boolean(body.hasGa4Purchase));
+    const metaAccepted =
+      orderMatches &&
+      (metaDeliveryStatus
+        ? metaDeliveryStatus === "accepted"
+        : Boolean(body.hasMetaPurchase));
+
     const metaBrowserEventId =
-      orderMatches && typeof body.metaBrowserEventId === "string"
+      orderMatches &&
+      (!metaDeliveryStatus || metaDeliveryStatus === "accepted") &&
+      typeof body.metaBrowserEventId === "string"
         ? body.metaBrowserEventId.trim().slice(0, 128)
         : null;
     const metaServerEventId =
@@ -91,8 +108,8 @@ export async function POST(req: Request) {
       orderRef,
       valueAmount: Number(body.value ?? 0),
       currency: String(body.currency || "USD"),
-      hasGa4Purchase: orderMatches && Boolean(body.hasGa4Purchase),
-      hasMetaPurchase: orderMatches && Boolean(body.hasMetaPurchase),
+      hasGa4Purchase: ga4Accepted,
+      hasMetaPurchase: metaAccepted,
       hasMetaEventId: Boolean(
         metaBrowserEventId && metaServerEventId && metaBrowserEventId === metaServerEventId
       ),

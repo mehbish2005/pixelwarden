@@ -6,6 +6,7 @@ import {
   getMonitoredStoreById,
   getScanRecord,
   isScanPrivateReport,
+  toPublicScanDto,
 } from "@/lib/data";
 import { enqueueLiveScan } from "@/lib/scan-enqueue";
 import { getClientIp } from "@/lib/security";
@@ -33,7 +34,7 @@ export async function POST(
       );
     }
 
-    const user = await getCurrentUser();
+    const user = await getCurrentUser().catch(() => null);
     const ip = getClientIp(req);
     const reqUrl = new URL(req.url);
     const shareToken = reqUrl.searchParams.get("share") || null;
@@ -110,6 +111,10 @@ export async function POST(
       allowReservedFixRetest: hasReportedIssue,
     });
 
+    const safeOutcomeScan = outcome.scan
+      ? toPublicScanDto(outcome.scan, user?.id)
+      : undefined;
+
     if (!outcome.ok) {
       const headers: Record<string, string> = {};
       if (outcome.retryAfterSeconds) {
@@ -119,7 +124,7 @@ export async function POST(
         {
           error: outcome.error,
           code: outcome.code,
-          scan: outcome.scan,
+          scan: safeOutcomeScan,
         },
         { status: outcome.status, headers }
       );
@@ -127,7 +132,7 @@ export async function POST(
 
     return NextResponse.json(
       {
-        scan: outcome.scan,
+        scan: safeOutcomeScan,
         baselineScanId: rootIncidentId,
         shareToken:
           inheritPrivate && outcome.scan
