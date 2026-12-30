@@ -33,29 +33,73 @@ export async function GET(
 
   const customPixelSnippet = `// PixelWarden Checkout Reconciliation Listener (Zero PII)
 // Shopify Admin -> Settings -> Customer events -> Add custom pixel
-// Records Shopify checkout_completed on the canonical numeric Shopify Order ID
-// so it matches your orders/create webhook 1:1 without overstating pixel delivery.
+// Matches the EXACT canonical Shopify Order ID and verifies destination-level
+// GA4 / Meta Purchase hits — NEVER infers destination delivery from dataLayer alone
+// and NEVER claims Meta CAPI deduplication without a matching server-side event_id.
 analytics.subscribe("checkout_completed", (event) => {
   const co = event?.data?.checkout || {};
   const ord = co.order || {};
-  const rawOrderId = String(ord.id || "").trim();
-  const orderRef = rawOrderId.replace(/^gid:\\/\\/shopify\\/Order\\//i, "").split("/").pop();
+  const normId = (v) =>
+    String(v || "")
+      .trim()
+      .replace(/^gid:\\/\\/shopify\\/Order\\//i, "")
+      .replace(/^#/, "")
+      .split("/")
+      .pop();
+  const orderRef = normId(ord.id);
   if (!orderRef) return;
 
-  // Strictly inspect purchase-specific dataLayer entries only (never infer from generic fbq or unrelated event IDs)
-  const dl = typeof window !== "undefined" && Array.isArray(window.dataLayer) ? window.dataLayer : [];
-  const purchaseEntries = dl.filter(
-    (e) => e && typeof e === "object" && (e.event === "purchase" || (e[0] === "event" && e[1] === "purchase"))
-  );
-  const hasGa4Purchase = purchaseEntries.length > 0;
-  const metaPurchaseEntries = dl.filter(
-    (e) => e && typeof e === "object" && (e.event === "meta_purchase" || e.event === "Purchase")
-  );
-  const hasMetaPurchase = metaPurchaseEntries.length > 0;
-  const hasMetaEventId = [...metaPurchaseEntries, ...purchaseEntries].some((e) => {
-    const payload = e[2] && typeof e[2] === "object" ? e[2] : e;
-    return Boolean(payload && (payload.event_id || payload.eventID));
-  });
+  // Inspect actual destination requests in the browser performance timeline (order-matched!)
+  const resources =
+    typeof performance !== "undefined" && typeof performance.getEntriesByType === "function"
+      ? performance.getEntriesByType("resource")
+      : [];
+
+  let hasGa4Purchase = false;
+  let hasMetaPurchase = false;
+  let metaBrowserEventId = "";
+
+  for (const r of resources) {
+    const rawUrl = String(r && r.name ? r.name : "");
+    if (!rawUrl) continue;
+    try {
+      const u = new URL(rawUrl);
+      const path = u.pathname.toLowerCase();
+      // 1. GA4 destination purchase hit matched to THIS exact orderRef
+      if (
+        (u.hostname.includes("google-analytics.com") ||
+          path.includes("/g/collect") ||
+          path === "/g/c") &&
+        u.searchParams.get("en") === "purchase"
+      ) {
+        const tx = normId(
+          u.searchParams.get("ep.transaction_id") ||
+            u.searchParams.get("ti") ||
+            u.searchParams.get("ep.order_id")
+        );
+        if (tx && tx === orderRef) {
+          hasGa4Purchase = true;
+        }
+      }
+      // 2. Meta Pixel destination Purchase hit matched to THIS exact orderRef
+      if (
+        u.hostname.includes("facebook.com") &&
+        path.includes("/tr") &&
+        u.searchParams.get("ev") === "Purchase"
+      ) {
+        const metaOrd = normId(
+          u.searchParams.get("cd[order_id]") ||
+            u.searchParams.get("order_id") ||
+            u.searchParams.get("cd[transaction_id]")
+        );
+        if (metaOrd && metaOrd === orderRef) {
+          hasMetaPurchase = true;
+          const eid = String(u.searchParams.get("eid") || "").trim();
+          if (eid) metaBrowserEventId = eid;
+        }
+      }
+    } catch {}
+  }
 
   fetch("${collectUrl}", {
     method: "POST",
@@ -70,7 +114,7 @@ analytics.subscribe("checkout_completed", (event) => {
       currency: String(co.currencyCode || co.totalPrice?.currencyCode || "USD"),
       hasGa4Purchase,
       hasMetaPurchase,
-      hasMetaEventId,
+      metaBrowserEventId: metaBrowserEventId || null,
     }),
   }).catch(() => {});
 });`;

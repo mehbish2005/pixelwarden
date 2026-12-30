@@ -90,10 +90,12 @@ export async function POST(
     // Preserve exact product path & Shopify `?preview_theme_id=...` parameters across 1-click Retests!
     const preservedTargetInput =
       overrideTargetUrl || original.summary?.targetUrl || original.domain;
-    // CRITICAL PRIVACY LIFECYCLE: A retest launched from ANY private report (including a signed-out
-    // visitor using a valid `?share=` link!) MUST inherit privacy & original ownership so it NEVER
-    // turns a private baseline into a public report!
+    // CRITICAL PRIVACY & OWNERSHIP LIFECYCLE:
+    // - A retest launched from ANY private report inherits privacy AND preserves the original
+    //   workspace owner (`original.user_id`) — even when a DIFFERENT signed-in client launches
+    //   the retest from a shared link! The launcher is tracked separately in `triggeredByUserId`.
     const inheritPrivate = isScanPrivateReport(original);
+    const preservedOwnerId = original.user_id || null;
 
     const outcome = await enqueueLiveScan({
       user,
@@ -101,7 +103,8 @@ export async function POST(
       domainInput: preservedTargetInput,
       storeId: linkedStoreId,
       isPrivate: inheritPrivate,
-      ownerUserId: inheritPrivate ? original.user_id : null,
+      ownerUserId: preservedOwnerId,
+      triggeredByUserId: user?.id || null,
       pinnedProductUrl: overrideTargetUrl ? null : original.summary?.productUrl || null,
       retestOfScanId: rootIncidentId,
       allowReservedFixRetest: hasReportedIssue,

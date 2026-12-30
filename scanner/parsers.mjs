@@ -1484,26 +1484,39 @@ export function buildEventVerificationMatrix({
   // Stage 4: Checkout Initiation
   if (!checkoutConfirmed) {
     const hasHttpErr = typeof checkoutHttpStatus === "number" && checkoutHttpStatus >= 400;
+    const isTimedOutCheckout =
+      !hasHttpErr &&
+      (checkoutState === "timed_out" || /timed out loading/i.test(String(checkoutMethod || "")));
     const isFailedCheckout =
       hasHttpErr ||
       checkoutState === "failed" ||
-      /unavailable|without a rendered checkout view|failed to load/i.test(String(checkoutMethod || ""));
+      /unavailable|without (?:a rendered checkout view|usable checkout controls|interactive checkout controls)|loading shell|failed to load/i.test(
+        String(checkoutMethod || "")
+      );
     const isBlockedCheckout =
       !isFailedCheckout &&
-      (checkoutState === "blocked" || checkoutGate === "otp_login_required");
+      !isTimedOutCheckout &&
+      (checkoutState === "blocked" ||
+        checkoutGate === "otp_login_required" ||
+        checkoutGate === "blocking_dialog");
     const isAttemptedNotReached =
       !isFailedCheckout &&
+      !isTimedOutCheckout &&
       !isBlockedCheckout &&
       (checkoutState === "attempted_not_reached" || checkoutAttempted || checkoutBeaconObserved);
     rows.push({
       stage: "checkout",
-      action: isBlockedCheckout
-        ? "Checkout blocked (Login / OTP gate)"
-        : isFailedCheckout
-          ? "Checkout failed / unavailable"
-          : isAttemptedNotReached
-            ? "Checkout attempted (not reached)"
-            : "Initiate checkout",
+      action: isTimedOutCheckout
+        ? "Checkout timed out loading"
+        : isBlockedCheckout
+          ? checkoutGate === "blocking_dialog"
+            ? "Checkout blocked (Modal dialog)"
+            : "Checkout blocked (Login / OTP gate)"
+          : isFailedCheckout
+            ? "Checkout failed / unavailable"
+            : isAttemptedNotReached
+              ? "Checkout attempted (not reached)"
+              : "Initiate checkout",
       destination: "Checkout Step",
       pixelId: "",
       expectedEvent: "begin_checkout / InitiateCheckout",
@@ -1512,17 +1525,21 @@ export function buildEventVerificationMatrix({
       deliveryState: isFailedCheckout ? "failed" : "not_observed",
       evidence: hasHttpErr
         ? `Checkout route failed with HTTP ${checkoutHttpStatus} (checkout page did not load).`
-        : isFailedCheckout
-          ? `${checkoutMethod || "Checkout page was unavailable or rendered without a checkout view."}${checkoutBeaconObserved ? " (A checkout beacon fired, but checkout was unavailable.)" : ""}`
-          : isBlockedCheckout
-            ? "Checkout attempted, but blocked by storefront login/OTP gate (browser checkout not reached)."
-            : !atcConfirmed
-              ? "Skipped because cart mutation was not confirmed."
-              : checkoutBeaconObserved
-                ? "Checkout attempted, but checkout page did not load (a checkout tag fired without navigating to checkout)."
-                : isAttemptedNotReached
-                  ? `Checkout attempted, but checkout view did not open (${checkoutMethod || "stayed on prior page"}).`
-                  : `Checkout wasn't tested (${checkoutMethod || "Not triggered"}).`,
+        : isTimedOutCheckout
+          ? `${checkoutMethod || "Checkout form remained in a loading state past the observation timeout."}${checkoutBeaconObserved ? " (A checkout beacon fired before the form finished loading.)" : ""}`
+          : isFailedCheckout
+            ? `${checkoutMethod || "Checkout page was unavailable or rendered without interactive checkout controls."}${checkoutBeaconObserved ? " (A checkout beacon fired, but checkout was unavailable.)" : ""}`
+            : isBlockedCheckout
+              ? checkoutGate === "blocking_dialog"
+                ? `${checkoutMethod || "Checkout controls were covered by a blocking modal dialog."}`
+                : "Checkout attempted, but blocked by storefront login/OTP gate (browser checkout not reached)."
+              : !atcConfirmed
+                ? "Skipped because cart mutation was not confirmed."
+                : checkoutBeaconObserved
+                  ? "Checkout attempted, but checkout page did not load (a checkout tag fired without navigating to checkout)."
+                  : isAttemptedNotReached
+                    ? `Checkout attempted, but checkout view did not open (${checkoutMethod || "stayed on prior page"}).`
+                    : `Checkout wasn't tested (${checkoutMethod || "Not triggered"}).`,
     });
   } else {
     for (const tid of ga4Ids) {
@@ -1662,25 +1679,35 @@ export function evaluateResultCoverage(result = {}) {
     (typeof result.checkoutHttpStatus === "number" && result.checkoutHttpStatus >= 400) ||
       /returned HTTP [45]\d\d/i.test(String(result.checkoutMethod || ""))
   );
+  const checkoutTimedOut = Boolean(
+    !checkoutHttpFailed &&
+      (result.checkoutState === "timed_out" ||
+        /timed out loading/i.test(String(result.checkoutMethod || "")))
+  );
   const checkoutUnavailableFailed = Boolean(
     result.checkoutState === "failed" ||
-      /unavailable|without (?:a rendered checkout view|usable checkout controls)|loading shell|verfügbar|failed to load/i.test(
+      /unavailable|without (?:a rendered checkout view|usable checkout controls|interactive checkout controls)|loading shell|verfügbar|failed to load/i.test(
         String(result.checkoutMethod || "")
       )
   );
   const checkoutFailed = checkoutHttpFailed || checkoutUnavailableFailed;
   const checkoutBlocked = Boolean(
     !checkoutFailed &&
+      !checkoutTimedOut &&
       (result.checkoutState === "blocked" ||
         result.checkoutGate === "otp_login_required" ||
-        /otp\s*\/\s*login\s*gate/i.test(String(result.checkoutMethod || "")))
+        result.checkoutGate === "blocking_dialog" ||
+        /otp\s*\/\s*login\s*gate|blocking_dialog|modal dialog covering/i.test(
+          String(result.checkoutMethod || "")
+        ))
   );
   const checkoutInitiated =
-    Boolean(result.checkoutConfirmed) && !checkoutFailed && !checkoutBlocked;
+    Boolean(result.checkoutConfirmed) && !checkoutFailed && !checkoutBlocked && !checkoutTimedOut;
   const checkoutAttemptedNotReached = Boolean(
     !checkoutInitiated &&
       !checkoutFailed &&
       !checkoutBlocked &&
+      !checkoutTimedOut &&
       (result.checkoutState === "attempted_not_reached" ||
         result.checkoutAttempted === true ||
         result.checkoutBeaconObserved === true ||
@@ -1759,9 +1786,16 @@ export function evaluateResultCoverage(result = {}) {
         result.checkoutMethod ||
           `Checkout failed to load (${result.checkoutHttpStatus ? `HTTP ${result.checkoutHttpStatus}` : "unavailable"})`
       );
+    } else if (checkoutTimedOut) {
+      missingSteps.push(
+        result.checkoutMethod ||
+          "Checkout form timed out while loading (still hydrating past observation window)"
+      );
     } else if (checkoutBlocked) {
       missingSteps.push(
-        "Checkout attempted, but blocked by storefront login / OTP gate (verify in Chrome Extension)"
+        result.checkoutGate === "blocking_dialog"
+          ? result.checkoutMethod || "Checkout controls were covered by a blocking modal dialog"
+          : "Checkout attempted, but blocked by storefront login / OTP gate (verify in Chrome Extension)"
       );
     } else if (checkoutAttemptedNotReached) {
       missingSteps.push(
@@ -1835,6 +1869,7 @@ export function evaluateResultCoverage(result = {}) {
     cartMutationVerified &&
     !hasMissingCartSignal &&
     !checkoutFailed &&
+    !checkoutTimedOut &&
     !checkoutBlocked &&
     !checkoutAttemptedNotReached &&
     !hasUnconfirmedCheckoutSignal
@@ -1855,27 +1890,35 @@ export function evaluateResultCoverage(result = {}) {
   if (pixelsDetected) {
     const headline = checkoutFailed
       ? "PARTIAL CHECK · CHECKOUT FAILED TO LOAD"
-      : checkoutBlocked
-        ? "PARTIAL CHECK · CHECKOUT BLOCKED BY LOGIN GATE"
-        : checkoutAttemptedNotReached
-          ? "PARTIAL CHECK · CHECKOUT ATTEMPTED BUT NOT REACHED"
-          : hasUnconfirmedCheckoutSignal
-            ? "PARTIAL CHECK · CHECKOUT SIGNAL UNCONFIRMED"
-            : hasMissingCartSignal
-              ? "PARTIAL CHECK · CART SIGNAL UNCONFIRMED"
-              : hasUnconfirmedHomepageSignal
-                ? "PARTIAL CHECK · HOMEPAGE SIGNAL UNCONFIRMED"
-                : hasUnconfirmedProductSignal
-                  ? "PARTIAL CHECK · PRODUCT SIGNAL UNCONFIRMED"
-                  : !primaryPixelsDetected
-                    ? "PARTIAL CHECK · UNCONFIRMED COLLECTOR OR SECONDARY TAGS"
-                    : "PARTIAL CHECK · INCOMPLETE FUNNEL COVERAGE";
+      : checkoutTimedOut
+        ? "PARTIAL CHECK · CHECKOUT TIMED OUT LOADING"
+        : checkoutBlocked
+          ? result.checkoutGate === "blocking_dialog"
+            ? "PARTIAL CHECK · CHECKOUT BLOCKED BY MODAL DIALOG"
+            : "PARTIAL CHECK · CHECKOUT BLOCKED BY LOGIN GATE"
+          : checkoutAttemptedNotReached
+            ? "PARTIAL CHECK · CHECKOUT ATTEMPTED BUT NOT REACHED"
+            : hasUnconfirmedCheckoutSignal
+              ? "PARTIAL CHECK · CHECKOUT SIGNAL UNCONFIRMED"
+              : hasMissingCartSignal
+                ? "PARTIAL CHECK · CART SIGNAL UNCONFIRMED"
+                : hasUnconfirmedHomepageSignal
+                  ? "PARTIAL CHECK · HOMEPAGE SIGNAL UNCONFIRMED"
+                  : hasUnconfirmedProductSignal
+                    ? "PARTIAL CHECK · PRODUCT SIGNAL UNCONFIRMED"
+                    : !primaryPixelsDetected
+                      ? "PARTIAL CHECK · UNCONFIRMED COLLECTOR OR SECONDARY TAGS"
+                      : "PARTIAL CHECK · INCOMPLETE FUNNEL COVERAGE";
 
     const explanation = checkoutFailed
-      ? `Checkout was attempted, but failed to render a usable checkout view (${result.checkoutMethod || `HTTP ${result.checkoutHttpStatus || "error"}`}), so checkout tracking could not be verified.`
-      : checkoutBlocked
-        ? "Homepage, consent banner, product page, and confirmed Add-to-Cart passed, but checkout was attempted and blocked by a storefront login/OTP gate. Use the Chrome Extension in a signed-in session to complete checkout verification."
-        : checkoutAttemptedNotReached
+      ? `Checkout was attempted, but failed to render interactive checkout controls (${result.checkoutMethod || `HTTP ${result.checkoutHttpStatus || "error"}`}), so checkout tracking could not be verified.`
+      : checkoutTimedOut
+        ? `Checkout was attempted, but the checkout form remained in a loading state past the observation timeout (${result.checkoutMethod || "still loading"}), so checkout tracking could not be confirmed.`
+        : checkoutBlocked
+          ? result.checkoutGate === "blocking_dialog"
+            ? `Checkout was attempted, but a blocking modal dialog covered the checkout controls (${result.checkoutMethod || "blocking overlay"}), preventing verified checkout interaction.`
+            : "Homepage, consent banner, product page, and confirmed Add-to-Cart passed, but checkout was attempted and blocked by a storefront login/OTP gate. Use the Chrome Extension in a signed-in session to complete checkout verification."
+          : checkoutAttemptedNotReached
           ? `Checkout was attempted, but the browser did not open a rendered checkout view (${result.checkoutMethod || "stayed on prior page"}), so checkout tracking could not be confirmed.`
           : hasUnconfirmedCheckoutSignal
             ? `Checkout was reached, but one or more expected checkout events were missing or lacked a confirmed terminal HTTP 2xx collector response (${

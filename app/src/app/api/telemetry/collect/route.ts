@@ -60,16 +60,44 @@ export async function POST(req: Request) {
       );
     }
 
+    const orderRef = String(body.orderRef || body.orderId || body.transactionId || "")
+      .trim()
+      .replace(/^gid:\/\/shopify\/Order\//i, "")
+      .replace(/^#/, "");
+    // Enforce order match if the caller also passed an observed event transaction/order ID
+    const observedOrderRef = body.eventOrderRef
+      ? String(body.eventOrderRef)
+          .trim()
+          .replace(/^gid:\/\/shopify\/Order\//i, "")
+          .replace(/^#/, "")
+      : "";
+    const orderMatches = !observedOrderRef || observedOrderRef === orderRef;
+
+    const metaBrowserEventId =
+      orderMatches && typeof body.metaBrowserEventId === "string"
+        ? body.metaBrowserEventId.trim().slice(0, 128)
+        : null;
+    const metaServerEventId =
+      orderMatches && typeof body.metaServerEventId === "string"
+        ? body.metaServerEventId.trim().slice(0, 128)
+        : null;
+
+    // Never count browser-only event_id as verified Meta CAPI deduplication!
+    // Deduplication is verified ONLY when both browser and server event IDs are observed and match.
     const res = await recordTelemetryEvent({
       storeId: store.id,
       userId: store.user_id,
       eventKind: "checkout_pixel",
-      orderRef: String(body.orderRef || body.orderId || body.transactionId || ""),
+      orderRef,
       valueAmount: Number(body.value ?? 0),
       currency: String(body.currency || "USD"),
-      hasGa4Purchase: Boolean(body.hasGa4Purchase),
-      hasMetaPurchase: Boolean(body.hasMetaPurchase),
-      hasMetaEventId: Boolean(body.hasMetaEventId),
+      hasGa4Purchase: orderMatches && Boolean(body.hasGa4Purchase),
+      hasMetaPurchase: orderMatches && Boolean(body.hasMetaPurchase),
+      hasMetaEventId: Boolean(
+        metaBrowserEventId && metaServerEventId && metaBrowserEventId === metaServerEventId
+      ),
+      metaBrowserEventId,
+      metaServerEventId,
     });
 
     if (!res.ok) {

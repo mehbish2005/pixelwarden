@@ -19,6 +19,7 @@ export interface EnqueueScanParams {
   storeId?: string | null;
   isPrivate?: boolean;
   ownerUserId?: string | null;
+  triggeredByUserId?: string | null;
   pinnedProductUrl?: string | null;
   retestOfScanId?: string | null;
   allowReservedFixRetest?: boolean;
@@ -173,10 +174,14 @@ export async function enqueueLiveScan(
     };
   }
 
-  // 5. Create scan record with explicit on-demand lease, persisted targetUrl, independent privacy & dispatch
+  // 5. Create scan record preserving workspace ownership (`ownerUserId` ALWAYS takes precedence over a
+  //    signed-in share-link recipient!) and recording `triggeredByUserId` separately!
   const scan = await createScanRecord({
     domain: targetDomain,
-    userId: user?.id || params.ownerUserId || null,
+    userId: params.ownerUserId || user?.id || null,
+    triggeredByUserId:
+      params.triggeredByUserId ||
+      (params.ownerUserId && user?.id && user.id !== params.ownerUserId ? user.id : null),
     storeId: ownedStore?.id || null,
     isPrivate: Boolean(params.isPrivate || ownedStore?.id),
     requesterIp: ip,

@@ -114,6 +114,8 @@ export interface ScanSummary {
   targetUrl?: string;
   isPreviewUrl?: boolean;
   isPrivate?: boolean;
+  triggeredByUserId?: string | null;
+  pendingPublicProofCleanup?: string | null;
   proofStatus?: "pending" | "attached" | "failed";
   proofError?: string | null;
   previewCoverageNote?: string;
@@ -151,6 +153,7 @@ export interface ScanSummary {
     | "verified"
     | "blocked"
     | "failed"
+    | "timed_out"
     | "attempted_not_reached"
     | "not_attempted";
   checkoutConfirmed?: boolean;
@@ -182,6 +185,8 @@ export interface PurchaseReconciliationRow {
   hasGa4Purchase: boolean;
   hasMetaPurchase: boolean;
   hasMetaEventId: boolean;
+  metaBrowserEventId?: string | null;
+  metaServerEventId?: string | null;
   recordedAt: string;
 }
 

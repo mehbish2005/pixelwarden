@@ -33,10 +33,13 @@ import {
   getPartnerPortalData,
   getScanRecord,
   getStoreHealthHistory,
+  getStorePurchaseReconciliation,
   grantCreatorAccessByUserId,
   isScanPrivateReport,
   lookupUserIdByPaymentId,
+  migrateLegacyPrivateProofWithAdapter,
   normalizeIsoTimestamp,
+  recordTelemetryEvent,
   releaseBillingWebhookClaim,
   removeMonitoredStore,
   toPublicScanDto,
@@ -1496,7 +1499,178 @@ async function main() {
       db.prepare("DELETE FROM stores WHERE id = ?").run(delStore.id);
     }
 
-    console.log("✔ 5. Billing, Idempotent Webhooks, TZ Revision Normalization, Private Lifecycle (Store Delete + Retest + Baseline Auth) & Checkout States all verified!");
+    // 5q. P0 Regression Gate: Failed private retest MUST stay strictly private (403 signed-out) — failure NEVER clears privacy!
+    const failedPrivRetest = await createScanRecord({
+      domain: "fail-priv.example.com",
+      userId: creatorUid,
+      triggeredByUserId: uid,
+      storeId: null,
+      isPrivate: true,
+    });
+    await updateScanRecord(failedPrivRetest.id, {
+      status: "failed",
+      errorMessage: "Simulated scanner timeout",
+      domain: "fail-priv.example.com",
+    });
+    const failedAfter = await getScanRecord(failedPrivRetest.id);
+    assert.ok(failedAfter);
+    assert.equal(failedAfter.status, "failed");
+    assert.equal(failedAfter.is_private, true, "Failed private retest MUST preserve is_private=true");
+    assert.equal(failedAfter.summary?.isPrivate, true, "Failure callback MUST NOT clear summary.isPrivate");
+    const unauthFailedRes = await getScanRoute(
+      new Request(`http://localhost/api/scans/${failedPrivRetest.id}`),
+      { params: Promise.resolve({ id: failedPrivRetest.id }) }
+    );
+    assert.equal(
+      unauthFailedRes.status,
+      403,
+      "Failed private retest MUST return HTTP 403 signed-out (NEVER 200!)"
+    );
+    // 5t. P1 Retest Ownership Preservation: Original workspace owner keeps ownership & access; signed-in launcher cannot steal it!
+    assert.equal(failedAfter.user_id, creatorUid, "Workspace owner MUST remain owner of shared retest");
+    assert.equal(failedAfter.summary?.triggeredByUserId, uid, "Signed-in launcher MUST be tracked separately");
+    assert.equal(
+      canAccessScanReport(failedAfter, creatorUid, null),
+      true,
+      "Original workspace owner MUST get 200 on shared retest WITHOUT needing share link"
+    );
+    assert.equal(
+      canAccessScanReport(failedAfter, uid, null),
+      false,
+      "Signed-in client who launched shared retest MUST NOT steal ownership (requires share link)"
+    );
+    assert.equal(
+      canAccessScanReport(failedAfter, uid, createReportShareToken(failedAfter.id)),
+      true,
+      "Signed-in client CAN view shared retest via its explicit share token"
+    );
+    db.prepare("DELETE FROM scans WHERE id = ?").run(failedPrivRetest.id);
+
+    // 5r. P0 Durable Legacy Proof Cleanup Tracking & Retry After Simulated Deletion Outage!
+    const publicBucket = new Map<string, Buffer>([["rpt_mig_outage.png", fakePng1]]);
+    const privateBucket = new Map<string, Buffer>();
+    let simulateDeleteOutage = true;
+    const migScanState: ScanRecord = {
+      id: "rpt_mig_outage",
+      store_id: "st_1",
+      user_id: creatorUid,
+      is_private: true,
+      domain: "legacy-mig.example.com",
+      status: "completed",
+      bug_count: 0,
+      summary: { ...fullSummary, isPrivate: true },
+      bugs: [],
+      proof_png_url: "https://proj.supabase.co/storage/v1/object/public/pixelwarden-proofs/rpt_mig_outage.png",
+      error_message: null,
+      created_at: now,
+      completed_at: now,
+    };
+    const mockAdapter = {
+      downloadPublic: async (obj: string) => publicBucket.get(obj) || null,
+      uploadPrivate: async (obj: string, buf: Buffer) => {
+        privateBucket.set(obj, buf);
+        return { ok: true };
+      },
+      removePublic: async (obj: string) => {
+        if (simulateDeleteOutage) return { ok: false, error: "503 Storage Delete Outage" };
+        publicBucket.delete(obj);
+        return { ok: true };
+      },
+      updateScanProofState: async (
+        _id: string,
+        patch: { proofPngUrl?: string; pendingPublicProofCleanup: string | null }
+      ) => {
+        if (patch.proofPngUrl) migScanState.proof_png_url = patch.proofPngUrl;
+        migScanState.summary = {
+          ...(migScanState.summary!),
+          pendingPublicProofCleanup: patch.pendingPublicProofCleanup,
+        };
+        return { ok: true };
+      },
+    };
+    // Attempt 1 during deletion outage: switches to private bucket, keeps durable cleanup tombstone!
+    const mig1 = await migrateLegacyPrivateProofWithAdapter(migScanState, mockAdapter);
+    assert.equal(mig1.migrated, true);
+    assert.equal(mig1.publicDeleted, false);
+    assert.equal(mig1.pendingCleanup, "rpt_mig_outage.png");
+    assert.equal(migScanState.proof_png_url, "private:pixelwarden-private-proofs/rpt_mig_outage.png");
+    assert.equal(migScanState.summary?.pendingPublicProofCleanup, "rpt_mig_outage.png");
+    assert.equal(publicBucket.has("rpt_mig_outage.png"), true, "Simulated outage left public copy intact");
+
+    // Attempt 2 after outage recovers (next authorized read): retries deletion & clears tombstone!
+    simulateDeleteOutage = false;
+    const mig2 = await migrateLegacyPrivateProofWithAdapter(migScanState, mockAdapter);
+    assert.equal(mig2.publicDeleted, true, "Next read MUST retry pending public deletion until confirmed");
+    assert.equal(mig2.pendingCleanup, null);
+    assert.equal(migScanState.summary?.pendingPublicProofCleanup, null);
+    assert.equal(publicBucket.has("rpt_mig_outage.png"), false, "Public object MUST now be deleted");
+    assert.equal(privateBucket.has("rpt_mig_outage.png"), true);
+
+    // 5s. P1 Purchase Reconciliation Strict Order & Dual Browser+Server Meta CAPI Deduplication!
+    const reconStoreRes = await addMonitoredStore({
+      user: creator,
+      domain: "recon-strict.example.com",
+      alertEmail: "qa@example.test",
+    });
+    const reconStore = reconStoreRes.store!;
+    try {
+      // Browser-only Meta event_id with ZERO server event_id MUST NOT count as verified Meta CAPI deduplication!
+      await recordTelemetryEvent({
+        storeId: reconStore.id,
+        userId: creatorUid,
+        eventKind: "checkout_pixel",
+        orderRef: "55001122",
+        valueAmount: 149,
+        currency: "USD",
+        hasGa4Purchase: false,
+        hasMetaPurchase: true,
+        metaBrowserEventId: "evt_order_55001122",
+        metaServerEventId: null,
+      });
+      await recordTelemetryEvent({
+        storeId: reconStore.id,
+        userId: creatorUid,
+        eventKind: "shopify_order",
+        orderRef: "55001122",
+        valueAmount: 149,
+        currency: "USD",
+        metaServerEventId: null,
+      });
+      const reconBrowserOnly = await getStorePurchaseReconciliation(creatorUid, reconStore.id);
+      assert.ok(reconBrowserOnly);
+      assert.equal(reconBrowserOnly.matchedOrdersCount, 1);
+      assert.equal(reconBrowserOnly.ga4PurchaseCount, 0);
+      assert.equal(
+        reconBrowserOnly.metaEventIdPairedCount,
+        0,
+        "Browser-only event_id without matching server CAPI event_id MUST NOT count as verified Meta CAPI dedup"
+      );
+      assert.equal(reconBrowserOnly.recentOrders[0]?.hasMetaEventId, false);
+      assert.equal(reconBrowserOnly.recentOrders[0]?.metaBrowserEventId, "evt_order_55001122");
+
+      // Now deliver matching server CAPI event_id on the SAME order -> NOW counts as verified dedup!
+      await recordTelemetryEvent({
+        storeId: reconStore.id,
+        userId: creatorUid,
+        eventKind: "shopify_order",
+        orderRef: "55001122",
+        valueAmount: 149,
+        currency: "USD",
+        metaServerEventId: "evt_order_55001122",
+      });
+      const reconPaired = await getStorePurchaseReconciliation(creatorUid, reconStore.id);
+      assert.equal(
+        reconPaired?.metaEventIdPairedCount,
+        1,
+        "Matching browser + server Meta event IDs for the exact order MUST verify CAPI dedup"
+      );
+      assert.equal(reconPaired?.recentOrders[0]?.hasMetaEventId, true);
+    } finally {
+      db.prepare("DELETE FROM telemetry_events WHERE store_id = ?").run(reconStore.id);
+      db.prepare("DELETE FROM stores WHERE id = ?").run(reconStore.id);
+    }
+
+    console.log("✔ 5. Billing, Webhooks, TZ Revisions, Cloud Failure Privacy, Legacy Cleanup Retries, Strict Recon & Retest Ownership all verified!");
   } finally {
     // Clean up temporary QA test rows cleanly
     db.prepare("DELETE FROM partner_referrals WHERE partner_code = ?").run(partnerCode);

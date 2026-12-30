@@ -51,6 +51,13 @@ export async function POST(req: Request) {
     );
     const currency = String(body.currency || body.presentment_currency || "USD");
 
+    const metaServerEventId =
+      typeof body.metaServerEventId === "string"
+        ? body.metaServerEventId.trim().slice(0, 128)
+        : typeof body.capi_event_id === "string"
+          ? body.capi_event_id.trim().slice(0, 128)
+          : null;
+
     const res = await recordTelemetryEvent({
       storeId: store.id,
       userId: store.user_id,
@@ -58,6 +65,7 @@ export async function POST(req: Request) {
       orderRef,
       valueAmount,
       currency,
+      metaServerEventId,
     });
 
     if (!res.ok) {

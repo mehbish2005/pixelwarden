@@ -1788,9 +1788,11 @@ export function DashboardClient({
                                                   </td>
                                                   <td className="px-4 py-2">
                                                     {row.hasMetaEventId ? (
-                                                      <span className="text-[#065F46]">Present</span>
+                                                      <span className="text-[#065F46]">Matched (Browser + CAPI)</span>
+                                                    ) : row.metaBrowserEventId ? (
+                                                      <span className="text-[#B45309]">Browser ID only (CAPI unverified)</span>
                                                     ) : (
-                                                      <span className="text-[#737373]">Not detected</span>
+                                                      <span className="text-[#737373]">Not verified</span>
                                                     )}
                                                   </td>
                                                 </tr>

@@ -252,8 +252,9 @@ export function ReportClient({
         setRetesting(false);
         return;
       }
+      const isOwner = Boolean(user && scan.user_id && user.id === scan.user_id);
       const nextShare =
-        data.shareToken && !user
+        data.shareToken && !isOwner
           ? `?share=${encodeURIComponent(String(data.shareToken))}`
           : "";
       router.push(`/report/${data.scan.id}${nextShare}`);
@@ -746,14 +747,16 @@ export function ReportClient({
                                 : scan.summary.checkoutState === "blocked" ||
                                     scan.summary.checkoutGate === "otp_login_required"
                                   ? "Blocked by Login / OTP gate (verify in Extension)"
-                                  : scan.summary.checkoutState === "failed" ||
-                                      (typeof scan.summary.checkoutHttpStatus === "number" &&
-                                        scan.summary.checkoutHttpStatus >= 400)
-                                    ? scan.summary.checkoutMethod || "Checkout failed / unavailable"
-                                    : scan.summary.checkoutState === "attempted_not_reached" ||
-                                        scan.summary.checkoutAttempted
-                                      ? scan.summary.checkoutMethod || "Attempted (view did not open)"
-                                      : "Not tested automatically",
+                                  : scan.summary.checkoutState === "timed_out"
+                                    ? scan.summary.checkoutMethod || "Checkout timed out loading"
+                                    : scan.summary.checkoutState === "failed" ||
+                                        (typeof scan.summary.checkoutHttpStatus === "number" &&
+                                          scan.summary.checkoutHttpStatus >= 400)
+                                      ? scan.summary.checkoutMethod || "Checkout failed / unavailable"
+                                      : scan.summary.checkoutState === "attempted_not_reached" ||
+                                          scan.summary.checkoutAttempted
+                                        ? scan.summary.checkoutMethod || "Attempted (view did not open)"
+                                        : "Not tested automatically",
                           },
                         ]
                       : []),
@@ -1365,7 +1368,7 @@ export function ReportClient({
                 </div>
               )}
 
-            {scan.proof_png_url && (
+            {scan.proof_png_url ? (
               <div className="mt-12">
                 <div className="flex flex-wrap items-end justify-between gap-4">
                   <div>
@@ -1392,7 +1395,56 @@ export function ReportClient({
                   />
                 </div>
               </div>
-            )}
+            ) : scan.status === "completed" && scan.summary?.proofStatus === "failed" ? (
+              <div className="mt-12 rounded-[26px] border border-[#FCD34D] bg-[#FFFBEB] p-6">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-[#92400E]">
+                      PROOF PNG STATUS · ATTACHMENT FAILED
+                    </p>
+                    <h2 className="mt-1 font-display text-[22px] font-medium tracking-[-0.02em] text-[#0A0A0A]">
+                      Proof Card PNG could not be attached to this report.
+                    </h2>
+                    <p className="mt-1.5 text-[13.5px] text-[#78350F]">
+                      The diagnostic findings and event verification table above are complete and saved,
+                      but the shareable PNG attachment failed
+                      {scan.summary.proofError ? ` (${scan.summary.proofError})` : ""}.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    {canRetest && (
+                      <button
+                        type="button"
+                        onClick={handleRetest}
+                        disabled={retesting}
+                        className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-full bg-[#0A0A0A] px-4 text-[13px] font-medium text-white transition-colors hover:bg-[#262626] disabled:opacity-60"
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${retesting ? "animate-spin" : ""}`}
+                          strokeWidth={1.75}
+                        />
+                        <span>{retesting ? "Retrying…" : "Retry Proof (Re-run)"}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => window.print()}
+                      className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-full border border-[#D4D4D8] bg-white px-4 text-[13px] font-medium text-[#0A0A0A] transition-colors hover:border-[#0A0A0A]"
+                    >
+                      <Printer className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      <span>Print / PDF</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : scan.status === "completed" && !scan.id.startsWith("sample-") ? (
+              <div className="mt-12 rounded-[26px] border border-[#E4E4E7] bg-[#FAFAFA] px-6 py-4 text-[13px] text-[#52525B]">
+                <span className="font-mono text-[11px] uppercase tracking-[0.08em] text-[#737373]">
+                  PROOF CARD PNG · GENERATING
+                </span>{" "}
+                — Finalizing your downloadable Proof Card PNG from the saved findings…
+              </div>
+            ) : null}
 
             {/* Contextual Release QA Next Action Bar (Tailored to Verdict) */}
             <div className="mt-14 flex flex-col items-start justify-between gap-6 rounded-[28px] bg-[#0A0A0A] p-8 text-white sm:flex-row sm:items-center print:hidden">

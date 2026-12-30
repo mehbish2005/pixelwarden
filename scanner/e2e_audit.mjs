@@ -42,7 +42,7 @@ async function launchBrowser() {
   }
 }
 
-test("Enterprise Real-Chromium E2E Audit: 25 production & planted-fault storefront fixtures", { timeout: 360_000 }, async (t) => {
+test("Enterprise Real-Chromium E2E Audit: 30 production & planted-fault storefront fixtures", { timeout: 420_000 }, async (t) => {
   const browser = await launchBrowser();
 
   try {
@@ -1534,13 +1534,14 @@ test("Enterprise Real-Chromium E2E Audit: 25 production & planted-fault storefro
         assert.equal(res.atcConfirmed, true);
         assert.equal(res.checkoutAttempted, true);
         assert.equal(res.checkoutConfirmed, false, "Loading shell inside #checkout-main MUST NOT confirm checkout");
-        assert.equal(res.checkoutState, "failed");
+        assert.equal(res.checkoutState, "timed_out", "Loading shell still hydrating past timeout MUST report distinct timed_out state");
         const cov = evaluateResultCoverage(res);
         assert.equal(cov.verdict, "partial");
-        assert.match(cov.headline, /CHECKOUT FAILED TO LOAD/i);
+        assert.match(cov.headline, /CHECKOUT TIMED OUT LOADING/i);
         assert.ok(!/FULL FUNNEL VERIFIED/i.test(cov.headline));
         const pngHtml = buildProofCardHtml(res);
         assert.ok(pngHtml.includes('<div class="warn-box">') && !pngHtml.includes('<div class="pass-box">'));
+        assert.ok(pngHtml.includes("Timed out loading"));
       } finally {
         server.close();
       }
@@ -1699,6 +1700,404 @@ test("Enterprise Real-Chromium E2E Audit: 25 production & planted-fault storefro
         assert.ok(!/FULL FUNNEL VERIFIED/i.test(cov.headline));
         const pngHtml = buildProofCardHtml(res);
         assert.ok(pngHtml.includes('<div class="warn-box">') && !pngHtml.includes('<div class="pass-box">'));
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 26 (P0): Empty payment placeholder firing begin_checkout MUST NEVER earn Full Funnel Verified!
+    // -------------------------------------------------------------------------
+    await t.test("26. Seeded P0 fault: Empty payment placeholder firing begin_checkout MUST stay partial (NEVER Full Funnel Verified)", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 261, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/checkout") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><head><title>Checkout</title></head><body>
+            <main id="checkout-main">
+              <h1>Checkout</h1>
+              <div data-shopify-buttoncontainer style="width:300px;height:60px;"></div>
+              <iframe name="card-fields" src="about:blank" style="width:300px;height:50px;"></iframe>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-EMPTYPAY&en=begin_checkout&epn.value=130&cu=USD&gcd=13r3r3r3r5');
+            </script>
+          </body></html>`);
+          return;
+        }
+        if (u.pathname === "/products/empty-pay") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'emptypay.myshopify.com' };</script>
+            <main>
+              <form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form>
+              <a id="co-link" href="/checkout" style="display:none;">Proceed to Checkout</a>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-EMPTYPAY&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              fetch('/g/collect?v=2&tid=G-EMPTYPAY&en=view_item&epn.value=130&cu=USD&gcd=13r3r3r3r5');
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-EMPTYPAY&en=add_to_cart&epn.value=130&cu=USD&gcd=13r3r3r3r5');
+                document.getElementById('co-link').style.display = 'inline-block';
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'emptypay.myshopify.com' };</script>
+          <main><a href="/products/empty-pay">Empty Pay $130.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-EMPTYPAY&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture26", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.atcConfirmed, true);
+        assert.equal(res.checkoutConfirmed, false, "Empty payment placeholder MUST NOT confirm checkout");
+        assert.equal(res.checkoutState, "failed");
+        const cov = evaluateResultCoverage(res);
+        assert.equal(cov.verdict, "partial");
+        assert.ok(!/FULL FUNNEL VERIFIED/i.test(cov.headline));
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 27 (P0): Checkout covered by a blocking modal dialog MUST NOT earn Full Funnel Verified!
+    // -------------------------------------------------------------------------
+    await t.test("27. Seeded P0 fault: Checkout covered by a blocking modal dialog MUST report blocked (NEVER Full Funnel Verified)", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 271, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/checkout") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><head><title>Checkout</title></head><body>
+            <main id="checkout-main">
+              <h1>Checkout</h1>
+              <form action="/checkout">
+                <input type="email" autocomplete="email" name="checkout[email]" style="width:260px;height:36px;" />
+                <input type="text" autocomplete="shipping street-address" name="checkout[shipping_address][address1]" style="width:260px;height:36px;" />
+                <button type="submit">Continue to shipping</button>
+              </form>
+            </main>
+            <div role="dialog" aria-modal="true" style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.85);color:#fff;display:flex;align-items:center;justify-content:center;">
+              <div>Session expired — verify your store region to continue</div>
+            </div>
+            <script>
+              fetch('/g/collect?v=2&tid=G-BLOCKDLG&en=begin_checkout&epn.value=140&cu=USD&gcd=13r3r3r3r5');
+            </script>
+          </body></html>`);
+          return;
+        }
+        if (u.pathname === "/products/blocked-dlg") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'blockdlg.myshopify.com' };</script>
+            <main>
+              <form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form>
+              <a id="co-link" href="/checkout" style="display:none;">Proceed to Checkout</a>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-BLOCKDLG&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              fetch('/g/collect?v=2&tid=G-BLOCKDLG&en=view_item&epn.value=140&cu=USD&gcd=13r3r3r3r5');
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-BLOCKDLG&en=add_to_cart&epn.value=140&cu=USD&gcd=13r3r3r3r5');
+                document.getElementById('co-link').style.display = 'inline-block';
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'blockdlg.myshopify.com' };</script>
+          <main><a href="/products/blocked-dlg">Blocked Dialog $140.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-BLOCKDLG&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture27", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.atcConfirmed, true);
+        assert.equal(res.checkoutConfirmed, false, "Checkout covered by blocking dialog MUST NOT confirm");
+        assert.equal(res.checkoutState, "blocked");
+        assert.equal(res.checkoutGate, "blocking_dialog");
+        const cov = evaluateResultCoverage(res);
+        assert.equal(cov.verdict, "partial");
+        assert.match(cov.headline, /CHECKOUT BLOCKED BY MODAL DIALOG/i);
+        assert.ok(!/FULL FUNNEL VERIFIED/i.test(cov.headline));
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 28 (P0 false-negative check): Healthy checkout + unrelated gift-wrap notice MUST PASS!
+    // -------------------------------------------------------------------------
+    await t.test("28. Healthy checkout with unrelated gift-wrap notice MUST pass as Full Funnel Verified", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 281, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/checkout") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><head><title>Checkout</title></head><body>
+            <main id="checkout-main">
+              <h1>Checkout</h1>
+              <p class="notice">Gift wrap is temporarily unavailable for holiday orders.</p>
+              <form action="/checkout">
+                <input type="email" autocomplete="email" name="checkout[email]" style="width:260px;height:36px;" />
+                <input type="text" autocomplete="shipping street-address" name="checkout[shipping_address][address1]" style="width:260px;height:36px;" />
+                <button type="submit">Continue to shipping</button>
+              </form>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-GIFTWRAP&en=begin_checkout&epn.value=85&cu=USD&gcd=13r3r3r3r5');
+            </script>
+          </body></html>`);
+          return;
+        }
+        if (u.pathname === "/products/giftwrap-ok") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'giftwrap.myshopify.com' };</script>
+            <main>
+              <form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form>
+              <a id="co-link" href="/checkout" style="display:none;">Proceed to Checkout</a>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-GIFTWRAP&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              fetch('/g/collect?v=2&tid=G-GIFTWRAP&en=view_item&epn.value=85&cu=USD&gcd=13r3r3r3r5');
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-GIFTWRAP&en=add_to_cart&epn.value=85&cu=USD&gcd=13r3r3r3r5');
+                document.getElementById('co-link').style.display = 'inline-block';
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'giftwrap.myshopify.com' };</script>
+          <main><a href="/products/giftwrap-ok">Gift Wrap OK $85.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-GIFTWRAP&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture28", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.checkoutConfirmed, true, `Unrelated gift-wrap notice MUST NOT fail healthy checkout; got method=${res.checkoutMethod}`);
+        assert.equal(res.checkoutState, "verified");
+        const cov = evaluateResultCoverage(res);
+        assert.equal(cov.verdict, "pass");
+        assert.match(cov.headline, /FULL FUNNEL VERIFIED/i);
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 29 (P0 false-negative check): Healthy checkout + unrelated recommendations spinner MUST PASS!
+    // -------------------------------------------------------------------------
+    await t.test("29. Healthy checkout with unrelated recommendations spinner MUST pass as Full Funnel Verified", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 291, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/checkout") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><head><title>Checkout</title></head><body>
+            <main id="checkout-main">
+              <h1>Checkout</h1>
+              <form action="/checkout">
+                <input type="email" autocomplete="email" name="checkout[email]" style="width:260px;height:36px;" />
+                <input type="text" autocomplete="shipping street-address" name="checkout[shipping_address][address1]" style="width:260px;height:36px;" />
+                <button type="submit">Continue to shipping</button>
+              </form>
+            </main>
+            <aside class="recommendations" aria-busy="true">
+              <div role="progressbar" class="spinner">Loading recommendations...</div>
+            </aside>
+            <script>
+              fetch('/g/collect?v=2&tid=G-RECSPIN&en=begin_checkout&epn.value=92&cu=USD&gcd=13r3r3r3r5');
+            </script>
+          </body></html>`);
+          return;
+        }
+        if (u.pathname === "/products/recspin-ok") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'recspin.myshopify.com' };</script>
+            <main>
+              <form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form>
+              <a id="co-link" href="/checkout" style="display:none;">Proceed to Checkout</a>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-RECSPIN&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              fetch('/g/collect?v=2&tid=G-RECSPIN&en=view_item&epn.value=92&cu=USD&gcd=13r3r3r3r5');
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-RECSPIN&en=add_to_cart&epn.value=92&cu=USD&gcd=13r3r3r3r5');
+                document.getElementById('co-link').style.display = 'inline-block';
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'recspin.myshopify.com' };</script>
+          <main><a href="/products/recspin-ok">Rec Spinner OK $92.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-RECSPIN&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture29", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.checkoutConfirmed, true, `Unrelated recommendations spinner MUST NOT fail healthy checkout; got method=${res.checkoutMethod}`);
+        assert.equal(res.checkoutState, "verified");
+        const cov = evaluateResultCoverage(res);
+        assert.equal(cov.verdict, "pass");
+        assert.match(cov.headline, /FULL FUNNEL VERIFIED/i);
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 30 (P0 false-negative check): Healthy checkout hydrating after 2.1s MUST PASS!
+    // -------------------------------------------------------------------------
+    await t.test("30. Healthy checkout form hydrating after 2.1s MUST pass as Full Funnel Verified", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 301, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/checkout") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><head><title>Checkout</title></head><body>
+            <main id="checkout-main" aria-busy="true">
+              <div id="loader" role="progressbar">Loading checkout...</div>
+            </main>
+            <script>
+              setTimeout(() => {
+                const m = document.getElementById('checkout-main');
+                m.removeAttribute('aria-busy');
+                m.innerHTML = '<h1>Checkout</h1><form action="/checkout"><input type="email" autocomplete="email" name="checkout[email]" style="width:260px;height:36px;" /><input type="text" autocomplete="shipping street-address" name="checkout[shipping_address][address1]" style="width:260px;height:36px;" /><button type="submit">Continue to shipping</button></form>';
+                fetch('/g/collect?v=2&tid=G-HYDR2100&en=begin_checkout&epn.value=105&cu=USD&gcd=13r3r3r3r5');
+              }, 2100);
+            </script>
+          </body></html>`);
+          return;
+        }
+        if (u.pathname === "/products/hydrate-2100") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'hydr2100.myshopify.com' };</script>
+            <main>
+              <form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form>
+              <a id="co-link" href="/checkout" style="display:none;">Proceed to Checkout</a>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-HYDR2100&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              fetch('/g/collect?v=2&tid=G-HYDR2100&en=view_item&epn.value=105&cu=USD&gcd=13r3r3r3r5');
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-HYDR2100&en=add_to_cart&epn.value=105&cu=USD&gcd=13r3r3r3r5');
+                document.getElementById('co-link').style.display = 'inline-block';
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'hydr2100.myshopify.com' };</script>
+          <main><a href="/products/hydrate-2100">Hydrate 2.1s $105.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-HYDR2100&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture30", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.checkoutConfirmed, true, `Checkout hydrating at 2.1s MUST pass; got method=${res.checkoutMethod}`);
+        assert.equal(res.checkoutState, "verified");
+        const cov = evaluateResultCoverage(res);
+        assert.equal(cov.verdict, "pass");
+        assert.match(cov.headline, /FULL FUNNEL VERIFIED/i);
       } finally {
         server.close();
       }

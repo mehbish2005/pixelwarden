@@ -905,10 +905,16 @@ export async function removeMonitoredStore(userId: string, storeId: string): Pro
             ...(scan.summary || ({} as Partial<ScanSummary>)),
             isPrivate: true,
           };
-          await admin
+          const { error: lockErr } = await admin
             .from("scans")
-            .update({ summary_json: nextSummary })
+            .update({ is_private: true, summary_json: nextSummary })
             .eq("id", scan.id);
+          if (lockErr && /is_private/i.test(lockErr.message)) {
+            await admin
+              .from("scans")
+              .update({ summary_json: nextSummary })
+              .eq("id", scan.id);
+          }
           await migrateLegacyPrivateProofPng({ ...scan, is_private: true, summary: nextSummary as ScanSummary }).catch(
             () => {}
           );
@@ -1157,6 +1163,7 @@ export async function hasActiveStoreScan(storeId: string): Promise<boolean> {
 export async function createScanRecord(params: {
   domain: string;
   userId?: string | null;
+  triggeredByUserId?: string | null;
   storeId?: string | null;
   isPrivate?: boolean;
   requesterIp?: string | null;
@@ -1184,17 +1191,18 @@ export async function createScanRecord(params: {
   }
 
   // Persist privacy independently of `stores` right at creation so deleting a store
-  // (`store_id -> NULL`) or retesting from a shared link can NEVER make a private report public!
+  // (`store_id -> NULL`), failing a scan, or retesting from a shared link can NEVER make a private report public!
   const isPrivate = Boolean(
     params.isPrivate || params.storeId || (params.userId && isPreviewUrl)
   );
 
-  // Persist initial targetUrl, preview flag & independent privacy inside summary_json right at creation
+  // Persist initial targetUrl, preview flag, retest launcher & independent privacy inside summary_json right at creation
   let initialSummary: Partial<ScanSummary> | null = null;
-  if (params.targetUrl || isPrivate) {
+  if (params.targetUrl || isPrivate || params.triggeredByUserId) {
     initialSummary = {
       ...(params.targetUrl ? { targetUrl: params.targetUrl, isPreviewUrl } : {}),
       ...(isPrivate ? { isPrivate: true } : {}),
+      ...(params.triggeredByUserId ? { triggeredByUserId: params.triggeredByUserId } : {}),
       ga4Ids: [],
       metaIds: [],
       tiktokIds: [],
@@ -1213,24 +1221,34 @@ export async function createScanRecord(params: {
 
   if (isSupabaseServerConfigured()) {
     const admin = requireCloudAdmin();
-    const { data, error } = await admin
+    const baseInsert = {
+      id,
+      domain,
+      user_id: params.userId || null,
+      store_id: params.storeId || null,
+      requester_ip: params.requesterIp || null,
+      retest_of_scan_id: params.retestOfScanId || null,
+      execution_mode: executionMode,
+      lease_expires_at: leaseExpiresAt,
+      status: initialStatus,
+      bug_count: 0,
+      summary_json: initialSummary,
+      bugs_json: [],
+    };
+    let { data, error } = await admin
       .from("scans")
-      .insert({
-        id,
-        domain,
-        user_id: params.userId || null,
-        store_id: params.storeId || null,
-        requester_ip: params.requesterIp || null,
-        retest_of_scan_id: params.retestOfScanId || null,
-        execution_mode: executionMode,
-        lease_expires_at: leaseExpiresAt,
-        status: initialStatus,
-        bug_count: 0,
-        summary_json: initialSummary,
-        bugs_json: [],
-      })
+      .insert({ ...baseInsert, is_private: isPrivate })
       .select("*")
       .single();
+    if (error && /is_private/i.test(error.message)) {
+      const retry = await admin
+        .from("scans")
+        .insert(baseInsert)
+        .select("*")
+        .single();
+      data = retry.data;
+      error = retry.error;
+    }
     if (error || !data) {
       throw new Error(
         `Cloud scan persistence failed: ${error?.message || "No row returned"}`
@@ -1571,50 +1589,98 @@ export async function updateScanRecord(
 
   if (isSupabaseServerConfigured()) {
     const admin = requireCloudAdmin();
-    // Preserve sticky privacy monotonically even if caller/worker omitted `summary.isPrivate`
-    let finalSummary = patch.summary ?? null;
-    if (finalSummary) {
-      const { data: prevRow } = await admin
+    // ALWAYS read existing privacy & metadata before updating — even on `failed` or `running`
+    // transitions where `patch.summary` is omitted — so privacy & `summary_json` are NEVER cleared!
+    let prevRow: Record<string, unknown> | null = null;
+    const prevQuery = await admin
+      .from("scans")
+      .select("store_id, user_id, is_private, summary_json")
+      .eq("id", scanId)
+      .single();
+    if (prevQuery.error && /is_private/i.test(prevQuery.error.message)) {
+      const fallbackPrev = await admin
         .from("scans")
         .select("store_id, user_id, summary_json")
         .eq("id", scanId)
         .single();
-      const prevSummary =
-        prevRow?.summary_json && typeof prevRow.summary_json === "object"
-          ? (prevRow.summary_json as Partial<ScanSummary>)
-          : null;
-      const stickyPrivate = Boolean(
-        finalSummary.isPrivate ||
-          prevSummary?.isPrivate ||
-          patch.storeId ||
-          prevRow?.store_id ||
-          (prevRow?.user_id && (finalSummary.isPreviewUrl || prevSummary?.isPreviewUrl))
-      );
+      prevRow = (fallbackPrev.data as Record<string, unknown>) || null;
+    } else {
+      prevRow = (prevQuery.data as Record<string, unknown>) || null;
+    }
+
+    const prevSummary =
+      prevRow?.summary_json && typeof prevRow.summary_json === "object"
+        ? (prevRow.summary_json as Partial<ScanSummary>)
+        : null;
+    const stickyPrivate = Boolean(
+      prevRow?.is_private ||
+        prevSummary?.isPrivate ||
+        patch.summary?.isPrivate ||
+        patch.storeId ||
+        prevRow?.store_id ||
+        (prevRow?.user_id && (patch.summary?.isPreviewUrl || prevSummary?.isPreviewUrl))
+    );
+
+    let finalSummary: Partial<ScanSummary> | null = null;
+    if (patch.summary) {
       finalSummary = {
-        ...finalSummary,
+        ...patch.summary,
         ...(stickyPrivate ? { isPrivate: true } : {}),
-        proofStatus: patch.proofPngUrl ? "attached" : finalSummary.proofStatus || "pending",
+        ...(prevSummary?.triggeredByUserId && !patch.summary.triggeredByUserId
+          ? { triggeredByUserId: prevSummary.triggeredByUserId }
+          : {}),
+        ...(prevSummary?.targetUrl && !patch.summary.targetUrl
+          ? { targetUrl: prevSummary.targetUrl }
+          : {}),
+        ...(prevSummary?.isPreviewUrl && !patch.summary.isPreviewUrl
+          ? { isPreviewUrl: true }
+          : {}),
+        proofStatus: patch.proofPngUrl ? "attached" : patch.summary.proofStatus || "pending",
+      };
+    } else if (prevSummary || stickyPrivate) {
+      // NEVER wipe existing summary_json to null on `failed` / `running` updates!
+      finalSummary = {
+        ...(prevSummary || {}),
+        ...(stickyPrivate ? { isPrivate: true } : {}),
       };
     }
+
     // Atomic idempotency guard: once a scan is `completed`, NEVER overwrite it with a late `failed`
     // callback or a duplicate `completed` delivery (preserving summary, findings, proof_png_url & completed_at)!
     const updatePayload: Record<string, unknown> = {
       status: patch.status,
       bug_count: resolvedCriticalCount,
-      summary_json: finalSummary,
       bugs_json: patch.bugs ?? [],
       error_message: patch.errorMessage ?? null,
       completed_at: completedAt,
     };
+    if (finalSummary !== null) {
+      updatePayload.summary_json = finalSummary;
+    }
+    if (stickyPrivate) {
+      updatePayload.is_private = true;
+    }
     if (patch.proofPngUrl) {
       updatePayload.proof_png_url = patch.proofPngUrl;
     }
-    const { data: updatedRows, error: scanErr } = await admin
+    let { data: updatedRows, error: scanErr } = await admin
       .from("scans")
       .update(updatePayload)
       .eq("id", scanId)
       .neq("status", "completed")
       .select("id");
+    if (scanErr && /is_private/i.test(scanErr.message)) {
+      const payloadNoCol = { ...updatePayload };
+      delete payloadNoCol.is_private;
+      const retry = await admin
+        .from("scans")
+        .update(payloadNoCol)
+        .eq("id", scanId)
+        .neq("status", "completed")
+        .select("id");
+      updatedRows = retry.data;
+      scanErr = retry.error;
+    }
     if (scanErr) throw new Error(`Cloud scan update failed: ${scanErr.message}`);
     if (!updatedRows || updatedRows.length === 0) {
       return {
@@ -1698,9 +1764,14 @@ export async function updateScanRecord(
     ? {
         ...patch.summary,
         ...(stickyLocalPrivate ? { isPrivate: true } : {}),
+        ...(prevLocalSummary?.triggeredByUserId && !patch.summary.triggeredByUserId
+          ? { triggeredByUserId: prevLocalSummary.triggeredByUserId }
+          : {}),
         proofStatus: patch.proofPngUrl ? "attached" : patch.summary.proofStatus || "pending",
       }
-    : null;
+    : stickyLocalPrivate
+      ? { ...(prevLocalSummary || {}), isPrivate: true }
+      : null;
 
   // Atomic SQLite guard: never overwrite an already-completed scan or erase an existing proof_png_url!
   const updateRes = db
@@ -2014,69 +2085,218 @@ export async function downloadPrivateProofPng(
   return Buffer.from(await data.arrayBuffer());
 }
 
+export interface LegacyProofMigrationAdapter {
+  downloadPublic: (objectPath: string) => Promise<Buffer | null>;
+  uploadPrivate: (objectPath: string, buf: Buffer) => Promise<{ ok: boolean; error?: string }>;
+  removePublic: (objectPath: string) => Promise<{ ok: boolean; error?: string }>;
+  updateScanProofState: (
+    scanId: string,
+    patch: { proofPngUrl?: string; pendingPublicProofCleanup: string | null }
+  ) => Promise<{ ok: boolean; error?: string }>;
+}
+
 /**
- * Migrates a legacy private scan's Proof PNG out of the public `pixelwarden-proofs` bucket
- * into the private `pixelwarden-private-proofs` bucket, updates `scans.proof_png_url` to the
- * opaque `private:` locator, and deletes the public object.
+ * Durable, retryable legacy proof migration state machine:
+ *   1. If `scan.proof_png_url` still points to the public bucket, copies the PNG into the private
+ *      bucket AND writes `proof_png_url = private:...` together with a durable cleanup tombstone
+ *      (`summary.pendingPublicProofCleanup = objectPath`) BEFORE deleting the public object.
+ *   2. Attempts confirmed deletion of the public object (`removePublic`).
+ *   3. Clears `pendingPublicProofCleanup = null` ONLY AFTER public deletion succeeds without error.
+ *   4. On any subsequent read or inventory sweep where `pendingPublicProofCleanup` is still set,
+ *      retries `removePublic` until confirmed deleted!
  */
-export async function migrateLegacyPrivateProofPng(
-  scan: ScanRecord
-): Promise<{ migrated: boolean; locator: string | null }> {
-  if (!isSupabaseServerConfigured() || !isScanPrivateReport(scan)) {
-    return { migrated: false, locator: scan.proof_png_url };
+export async function migrateLegacyPrivateProofWithAdapter(
+  scan: ScanRecord,
+  adapter: LegacyProofMigrationAdapter
+): Promise<{
+  migrated: boolean;
+  publicDeleted: boolean;
+  pendingCleanup: string | null;
+  locator: string | null;
+}> {
+  if (!isScanPrivateReport(scan)) {
+    return {
+      migrated: false,
+      publicDeleted: false,
+      pendingCleanup: null,
+      locator: scan.proof_png_url,
+    };
   }
+
   const url = scan.proof_png_url?.trim() || "";
-  if (!url || url.startsWith("private:")) {
-    return { migrated: false, locator: url || null };
+  const existingPending = scan.summary?.pendingPublicProofCleanup?.trim() || null;
+
+  // Case A: Already switched to private locator, but prior public deletion failed -> retry cleanup!
+  if (url.startsWith("private:") && existingPending) {
+    const del = await adapter.removePublic(existingPending);
+    if (del.ok) {
+      await adapter.updateScanProofState(scan.id, { pendingPublicProofCleanup: null });
+      return {
+        migrated: false,
+        publicDeleted: true,
+        pendingCleanup: null,
+        locator: url,
+      };
+    }
+    return {
+      migrated: false,
+      publicDeleted: false,
+      pendingCleanup: existingPending,
+      locator: url,
+    };
   }
+
+  if (!url || url.startsWith("private:")) {
+    return {
+      migrated: false,
+      publicDeleted: true,
+      pendingCleanup: null,
+      locator: url || null,
+    };
+  }
+
   const match = url.match(
     new RegExp(`/storage/v1/object/public/${PUBLIC_PROOFS_BUCKET}/([^?#]+)`, "i")
   );
   if (!match) {
-    return { migrated: false, locator: url };
+    return {
+      migrated: false,
+      publicDeleted: false,
+      pendingCleanup: existingPending,
+      locator: url,
+    };
   }
 
   const objectPath = decodeURIComponent(match[1]);
-  const admin = requireCloudAdmin();
-  const { data: blob, error: dlErr } = await admin.storage
-    .from(PUBLIC_PROOFS_BUCKET)
-    .download(objectPath);
-  if (dlErr || !blob) {
-    return { migrated: false, locator: url };
+  const buf = await adapter.downloadPublic(objectPath);
+  if (!buf) {
+    return {
+      migrated: false,
+      publicDeleted: false,
+      pendingCleanup: existingPending,
+      locator: url,
+    };
   }
 
-  const buf = Buffer.from(await blob.arrayBuffer());
-  let { error: upErr } = await admin.storage
-    .from(PRIVATE_PROOFS_BUCKET)
-    .upload(objectPath, buf, { contentType: "image/png", upsert: false });
-  if (upErr && /bucket not found/i.test(upErr.message)) {
-    await admin.storage
-      .createBucket(PRIVATE_PROOFS_BUCKET, { public: false })
-      .catch(() => {});
-    const retry = await admin.storage
-      .from(PRIVATE_PROOFS_BUCKET)
-      .upload(objectPath, buf, { contentType: "image/png", upsert: false });
-    upErr = retry.error;
-  }
-  if (upErr && !/already exists|duplicate/i.test(upErr.message)) {
-    return { migrated: false, locator: url };
+  const up = await adapter.uploadPrivate(objectPath, buf);
+  if (!up.ok) {
+    return {
+      migrated: false,
+      publicDeleted: false,
+      pendingCleanup: existingPending,
+      locator: url,
+    };
   }
 
   const privateLocator = `private:${PRIVATE_PROOFS_BUCKET}/${objectPath}`;
-  const { error: dbErr } = await admin
-    .from("scans")
-    .update({ proof_png_url: privateLocator })
-    .eq("id", scan.id);
-  if (dbErr) {
-    return { migrated: false, locator: url };
+  // Write private locator + durable cleanup tombstone BEFORE deleting public copy!
+  const dbSwitch = await adapter.updateScanProofState(scan.id, {
+    proofPngUrl: privateLocator,
+    pendingPublicProofCleanup: objectPath,
+  });
+  if (!dbSwitch.ok) {
+    return {
+      migrated: false,
+      publicDeleted: false,
+      pendingCleanup: existingPending,
+      locator: url,
+    };
   }
 
-  await admin.storage
-    .from(PUBLIC_PROOFS_BUCKET)
-    .remove([objectPath])
-    .catch(() => {});
+  const del = await adapter.removePublic(objectPath);
+  if (del.ok) {
+    await adapter.updateScanProofState(scan.id, {
+      pendingPublicProofCleanup: null,
+    });
+    return {
+      migrated: true,
+      publicDeleted: true,
+      pendingCleanup: null,
+      locator: privateLocator,
+    };
+  }
 
-  return { migrated: true, locator: privateLocator };
+  // Deletion failed (e.g. storage outage) -> tombstone stays set so next authorized read / sweep retries!
+  return {
+    migrated: true,
+    publicDeleted: false,
+    pendingCleanup: objectPath,
+    locator: privateLocator,
+  };
+}
+
+/**
+ * Migrates a legacy private scan's Proof PNG out of the public `pixelwarden-proofs` bucket
+ * into the private `pixelwarden-private-proofs` bucket, tracks public deletion until confirmed,
+ * and retries any previously failed cleanup tombstones.
+ */
+export async function migrateLegacyPrivateProofPng(
+  scan: ScanRecord
+): Promise<{
+  migrated: boolean;
+  publicDeleted: boolean;
+  pendingCleanup: string | null;
+  locator: string | null;
+}> {
+  if (!isSupabaseServerConfigured() || !isScanPrivateReport(scan)) {
+    return {
+      migrated: false,
+      publicDeleted: false,
+      pendingCleanup: scan.summary?.pendingPublicProofCleanup || null,
+      locator: scan.proof_png_url,
+    };
+  }
+
+  const admin = requireCloudAdmin();
+  return migrateLegacyPrivateProofWithAdapter(scan, {
+    downloadPublic: async (objectPath) => {
+      const { data: blob, error } = await admin.storage
+        .from(PUBLIC_PROOFS_BUCKET)
+        .download(objectPath);
+      if (error || !blob) return null;
+      return Buffer.from(await blob.arrayBuffer());
+    },
+    uploadPrivate: async (objectPath, buf) => {
+      let { error } = await admin.storage
+        .from(PRIVATE_PROOFS_BUCKET)
+        .upload(objectPath, buf, { contentType: "image/png", upsert: false });
+      if (error && /bucket not found/i.test(error.message)) {
+        await admin.storage
+          .createBucket(PRIVATE_PROOFS_BUCKET, { public: false })
+          .catch(() => {});
+        const retry = await admin.storage
+          .from(PRIVATE_PROOFS_BUCKET)
+          .upload(objectPath, buf, { contentType: "image/png", upsert: false });
+        error = retry.error;
+      }
+      if (error && !/already exists|duplicate/i.test(error.message)) {
+        return { ok: false, error: error.message };
+      }
+      return { ok: true };
+    },
+    removePublic: async (objectPath) => {
+      const { error } = await admin.storage
+        .from(PUBLIC_PROOFS_BUCKET)
+        .remove([objectPath]);
+      if (error && !/not found|no such/i.test(error.message)) {
+        return { ok: false, error: error.message };
+      }
+      return { ok: true };
+    },
+    updateScanProofState: async (scanId, patch) => {
+      const current = await getScanRecord(scanId);
+      const nextSummary = {
+        ...(current?.summary || ({} as Partial<ScanSummary>)),
+        isPrivate: true,
+        pendingPublicProofCleanup: patch.pendingPublicProofCleanup,
+      };
+      const updateObj: Record<string, unknown> = { summary_json: nextSummary };
+      if (patch.proofPngUrl) updateObj.proof_png_url = patch.proofPngUrl;
+      const { error } = await admin.from("scans").update(updateObj).eq("id", scanId);
+      if (error) return { ok: false, error: error.message };
+      return { ok: true };
+    },
+  });
 }
 
 export interface DueMonitoredStoreJob {
@@ -3385,6 +3605,8 @@ export async function recordTelemetryEvent(params: {
   hasGa4Purchase?: boolean;
   hasMetaPurchase?: boolean;
   hasMetaEventId?: boolean;
+  metaBrowserEventId?: string | null;
+  metaServerEventId?: string | null;
 }): Promise<{ ok: boolean; tableReady: boolean; error?: string }> {
   const orderRef = sanitizeOrderRef(params.orderRef);
   if (!orderRef) {
@@ -3397,7 +3619,16 @@ export async function recordTelemetryEvent(params: {
   const currency = /^[A-Z]{3}$/.test(rawCur) ? rawCur : "USD";
   const hasGa4 = Boolean(params.hasGa4Purchase);
   const hasMeta = Boolean(params.hasMetaPurchase);
-  const hasEid = Boolean(params.hasMetaEventId);
+  const metaBrowserEventId = params.metaBrowserEventId
+    ? String(params.metaBrowserEventId).trim().slice(0, 128)
+    : null;
+  const metaServerEventId = params.metaServerEventId
+    ? String(params.metaServerEventId).trim().slice(0, 128)
+    : null;
+  // Deduplication is ONLY verified when BOTH matching browser + server event IDs exist!
+  const hasEid = Boolean(
+    metaBrowserEventId && metaServerEventId && metaBrowserEventId === metaServerEventId
+  );
   const now = new Date().toISOString();
 
   if (isSupabaseServerConfigured()) {
@@ -3405,22 +3636,33 @@ export async function recordTelemetryEvent(params: {
     if (!admin) {
       return { ok: false, tableReady: false, error: "Supabase admin client unavailable." };
     }
-    const { error } = await admin.from("telemetry_events").upsert(
+    const baseRow = {
+      id: generateId("tel"),
+      store_id: params.storeId,
+      user_id: params.userId,
+      event_kind: params.eventKind,
+      order_ref: orderRef,
+      value_amount: valueAmount,
+      currency,
+      has_ga4_purchase: hasGa4,
+      has_meta_purchase: hasMeta,
+      has_meta_event_id: hasEid,
+      recorded_at: now,
+    };
+    let { error } = await admin.from("telemetry_events").upsert(
       {
-        id: generateId("tel"),
-        store_id: params.storeId,
-        user_id: params.userId,
-        event_kind: params.eventKind,
-        order_ref: orderRef,
-        value_amount: valueAmount,
-        currency,
-        has_ga4_purchase: hasGa4,
-        has_meta_purchase: hasMeta,
-        has_meta_event_id: hasEid,
-        recorded_at: now,
+        ...baseRow,
+        meta_browser_event_id: metaBrowserEventId,
+        meta_server_event_id: metaServerEventId,
       },
       { onConflict: "store_id,event_kind,order_ref" }
     );
+    if (error && /meta_browser_event_id|meta_server_event_id/i.test(error.message)) {
+      const retry = await admin
+        .from("telemetry_events")
+        .upsert(baseRow, { onConflict: "store_id,event_kind,order_ref" });
+      error = retry.error;
+    }
     if (error) {
       if (isMissingTelemetryTable(error.message)) {
         return { ok: false, tableReady: false, error: "Telemetry table migration pending." };
@@ -3433,14 +3675,16 @@ export async function recordTelemetryEvent(params: {
   const db = getLocalSqlite();
   db.prepare(
     `INSERT INTO telemetry_events
-       (id, store_id, user_id, event_kind, order_ref, value_amount, currency, has_ga4_purchase, has_meta_purchase, has_meta_event_id, recorded_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       (id, store_id, user_id, event_kind, order_ref, value_amount, currency, has_ga4_purchase, has_meta_purchase, has_meta_event_id, meta_browser_event_id, meta_server_event_id, recorded_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(store_id, event_kind, order_ref) DO UPDATE SET
        value_amount = excluded.value_amount,
        currency = excluded.currency,
        has_ga4_purchase = max(telemetry_events.has_ga4_purchase, excluded.has_ga4_purchase),
        has_meta_purchase = max(telemetry_events.has_meta_purchase, excluded.has_meta_purchase),
-       has_meta_event_id = max(telemetry_events.has_meta_event_id, excluded.has_meta_event_id)`
+       has_meta_event_id = max(telemetry_events.has_meta_event_id, excluded.has_meta_event_id),
+       meta_browser_event_id = COALESCE(excluded.meta_browser_event_id, telemetry_events.meta_browser_event_id),
+       meta_server_event_id = COALESCE(excluded.meta_server_event_id, telemetry_events.meta_server_event_id)`
   ).run(
     generateId("tel"),
     params.storeId,
@@ -3452,6 +3696,8 @@ export async function recordTelemetryEvent(params: {
     hasGa4 ? 1 : 0,
     hasMeta ? 1 : 0,
     hasEid ? 1 : 0,
+    metaBrowserEventId,
+    metaServerEventId,
     now
   );
   return { ok: true, tableReady: true };
@@ -3522,8 +3768,17 @@ export async function getStorePurchaseReconciliation(
       hasGa4Purchase: false,
       hasMetaPurchase: false,
       hasMetaEventId: false,
+      metaBrowserEventId: null,
+      metaServerEventId: null,
       recordedAt: String(r.recorded_at || new Date().toISOString()),
     };
+
+    if (r.meta_browser_event_id && !existing.metaBrowserEventId) {
+      existing.metaBrowserEventId = String(r.meta_browser_event_id).trim();
+    }
+    if (r.meta_server_event_id && !existing.metaServerEventId) {
+      existing.metaServerEventId = String(r.meta_server_event_id).trim();
+    }
 
     if (kind === "shopify_order") {
       existing.shopifyOrderSeen = true;
@@ -3539,16 +3794,26 @@ export async function getStorePurchaseReconciliation(
         existing.hasMetaPurchase = true;
         metaPurchaseCount++;
       }
-      if (Boolean(r.has_meta_event_id)) {
-        existing.hasMetaEventId = true;
-        metaEventIdPairedCount++;
-      }
     }
 
     if (Number(r.value_amount ?? 0) > 0 && existing.valueAmount === 0) {
       existing.valueAmount = Number(r.value_amount);
     }
     byOrder.set(orderRef, existing);
+  }
+
+  // Strictly count Meta CAPI deduplication ONLY when BOTH browser + server event IDs
+  // were observed AND match for that exact order!
+  for (const row of byOrder.values()) {
+    const dedupMatched = Boolean(
+      row.metaBrowserEventId &&
+        row.metaServerEventId &&
+        row.metaBrowserEventId === row.metaServerEventId
+    );
+    row.hasMetaEventId = dedupMatched;
+    if (dedupMatched) {
+      metaEventIdPairedCount++;
+    }
   }
 
   const allOrders = [...byOrder.values()].sort(

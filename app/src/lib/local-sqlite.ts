@@ -162,6 +162,8 @@ export function getLocalSqlite(): DatabaseSync {
       has_ga4_purchase INTEGER NOT NULL DEFAULT 0,
       has_meta_purchase INTEGER NOT NULL DEFAULT 0,
       has_meta_event_id INTEGER NOT NULL DEFAULT 0,
+      meta_browser_event_id TEXT,
+      meta_server_event_id TEXT,
       recorded_at TEXT NOT NULL,
       UNIQUE(store_id, event_kind, order_ref)
     );
@@ -182,6 +184,8 @@ export function getLocalSqlite(): DatabaseSync {
     "ALTER TABLE stores ADD COLUMN last_alerted_fingerprint TEXT",
     "ALTER TABLE stores ADD COLUMN last_alerted_at TEXT",
     "ALTER TABLE partner_referrals ADD COLUMN payment_id TEXT",
+    "ALTER TABLE telemetry_events ADD COLUMN meta_browser_event_id TEXT",
+    "ALTER TABLE telemetry_events ADD COLUMN meta_server_event_id TEXT",
   ];
   for (const sql of migrations) {
     try {

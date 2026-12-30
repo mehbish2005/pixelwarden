@@ -227,6 +227,18 @@ create trigger trg_enforce_store_limit
   for each row execute procedure public.enforce_store_limit();
 
 alter table public.scans add column if not exists is_private boolean not null default false;
+alter table public.telemetry_events add column if not exists meta_browser_event_id text;
+alter table public.telemetry_events add column if not exists meta_server_event_id text;
+
+-- Backfill independent privacy flag on all pre-existing monitored or authenticated draft preview scans
+update public.scans
+set is_private = true
+where is_private = false
+  and (
+    store_id is not null
+    or coalesce((summary_json->>'isPrivate')::boolean, false) = true
+    or (user_id is not null and coalesce((summary_json->>'isPreviewUrl')::boolean, false) = true)
+  );
 
 -- =============================================================================
 -- ROW-LEVEL SECURITY (Enterprise Multi-Tenant Isolation — Idempotent)

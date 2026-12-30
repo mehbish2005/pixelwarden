@@ -802,25 +802,35 @@ export function evaluateScanCoverage(
     (typeof summary?.checkoutHttpStatus === "number" && summary.checkoutHttpStatus >= 400) ||
       /returned HTTP [45]\d\d/i.test(String(summary?.checkoutMethod || ""))
   );
+  const checkoutTimedOut = Boolean(
+    !checkoutHttpFailed &&
+      (summary?.checkoutState === "timed_out" ||
+        /timed out loading/i.test(String(summary?.checkoutMethod || "")))
+  );
   const checkoutUnavailableFailed = Boolean(
     summary?.checkoutState === "failed" ||
-      /unavailable|without (?:a rendered checkout view|usable checkout controls)|loading shell|verfügbar|failed to load/i.test(
+      /unavailable|without (?:a rendered checkout view|usable checkout controls|interactive checkout controls)|loading shell|verfügbar|failed to load/i.test(
         String(summary?.checkoutMethod || "")
       )
   );
   const checkoutFailed = checkoutHttpFailed || checkoutUnavailableFailed;
   const checkoutBlocked = Boolean(
     !checkoutFailed &&
+      !checkoutTimedOut &&
       (summary?.checkoutState === "blocked" ||
         summary?.checkoutGate === "otp_login_required" ||
-        /otp\s*\/\s*login\s*gate/i.test(String(summary?.checkoutMethod || "")))
+        summary?.checkoutGate === "blocking_dialog" ||
+        /otp\s*\/\s*login\s*gate|blocking_dialog|modal dialog covering/i.test(
+          String(summary?.checkoutMethod || "")
+        ))
   );
   const checkoutInitiated =
-    Boolean(summary?.checkoutConfirmed) && !checkoutFailed && !checkoutBlocked;
+    Boolean(summary?.checkoutConfirmed) && !checkoutFailed && !checkoutBlocked && !checkoutTimedOut;
   const checkoutAttemptedNotReached = Boolean(
     !checkoutInitiated &&
       !checkoutFailed &&
       !checkoutBlocked &&
+      !checkoutTimedOut &&
       (summary?.checkoutState === "attempted_not_reached" ||
         summary?.checkoutAttempted === true ||
         summary?.checkoutBeaconObserved === true ||
@@ -937,9 +947,16 @@ export function evaluateScanCoverage(
         summary?.checkoutMethod ||
           `Checkout failed to load (${summary?.checkoutHttpStatus ? `HTTP ${summary.checkoutHttpStatus}` : "unavailable"})`
       );
+    } else if (checkoutTimedOut) {
+      missingSteps.push(
+        summary?.checkoutMethod ||
+          "Checkout form timed out while loading (still hydrating past observation window)"
+      );
     } else if (checkoutBlocked) {
       missingSteps.push(
-        "Checkout attempted, but blocked by storefront login / OTP gate (verify in Chrome Extension)"
+        summary?.checkoutGate === "blocking_dialog"
+          ? summary?.checkoutMethod || "Checkout controls were covered by a blocking modal dialog"
+          : "Checkout attempted, but blocked by storefront login / OTP gate (verify in Chrome Extension)"
       );
     } else if (checkoutAttemptedNotReached) {
       missingSteps.push(
@@ -1072,6 +1089,7 @@ export function evaluateScanCoverage(
     cartMutationVerified &&
     !hasMissingCartSignal &&
     !checkoutFailed &&
+    !checkoutTimedOut &&
     !checkoutBlocked &&
     !checkoutAttemptedNotReached &&
     !hasUnconfirmedCheckoutSignal
@@ -1104,27 +1122,35 @@ export function evaluateScanCoverage(
   if (pixelsDetected) {
     const partialHeadline = checkoutFailed
       ? "PARTIAL CHECK · CHECKOUT FAILED TO LOAD"
-      : checkoutBlocked
-        ? "PARTIAL CHECK · CHECKOUT BLOCKED BY LOGIN GATE"
-        : checkoutAttemptedNotReached
-          ? "PARTIAL CHECK · CHECKOUT ATTEMPTED BUT NOT REACHED"
-          : hasUnconfirmedCheckoutSignal
-            ? "PARTIAL CHECK · CHECKOUT SIGNAL UNCONFIRMED"
-            : hasMissingCartSignal
-              ? "PARTIAL CHECK · CART SIGNAL UNCONFIRMED"
-              : hasUnconfirmedHomepageSignal
-                ? "PARTIAL CHECK · HOMEPAGE SIGNAL UNCONFIRMED"
-                : hasUnconfirmedProductSignal
-                  ? "PARTIAL CHECK · PRODUCT SIGNAL UNCONFIRMED"
-                  : !primaryPixelsDetected
-                    ? "PARTIAL CHECK · UNCONFIRMED COLLECTOR OR SECONDARY TAGS"
-                    : "PARTIAL CHECK · INCOMPLETE FUNNEL COVERAGE";
+      : checkoutTimedOut
+        ? "PARTIAL CHECK · CHECKOUT TIMED OUT LOADING"
+        : checkoutBlocked
+          ? summary?.checkoutGate === "blocking_dialog"
+            ? "PARTIAL CHECK · CHECKOUT BLOCKED BY MODAL DIALOG"
+            : "PARTIAL CHECK · CHECKOUT BLOCKED BY LOGIN GATE"
+          : checkoutAttemptedNotReached
+            ? "PARTIAL CHECK · CHECKOUT ATTEMPTED BUT NOT REACHED"
+            : hasUnconfirmedCheckoutSignal
+              ? "PARTIAL CHECK · CHECKOUT SIGNAL UNCONFIRMED"
+              : hasMissingCartSignal
+                ? "PARTIAL CHECK · CART SIGNAL UNCONFIRMED"
+                : hasUnconfirmedHomepageSignal
+                  ? "PARTIAL CHECK · HOMEPAGE SIGNAL UNCONFIRMED"
+                  : hasUnconfirmedProductSignal
+                    ? "PARTIAL CHECK · PRODUCT SIGNAL UNCONFIRMED"
+                    : !primaryPixelsDetected
+                      ? "PARTIAL CHECK · UNCONFIRMED COLLECTOR OR SECONDARY TAGS"
+                      : "PARTIAL CHECK · INCOMPLETE FUNNEL COVERAGE";
 
     const partialExplanation = checkoutFailed
-      ? `Checkout was attempted, but failed to render a usable checkout view (${summary?.checkoutMethod || `HTTP ${summary?.checkoutHttpStatus || "error"}`}), so checkout tracking could not be verified.`
-      : checkoutBlocked
-        ? "Homepage, consent banner, product page, and confirmed Add-to-Cart passed, but checkout was attempted and blocked by a storefront login/OTP gate. Use the PixelWarden Chrome Extension in a signed-in browser session to complete checkout verification."
-        : checkoutAttemptedNotReached
+      ? `Checkout was attempted, but failed to render interactive checkout controls (${summary?.checkoutMethod || `HTTP ${summary?.checkoutHttpStatus || "error"}`}), so checkout tracking could not be verified.`
+      : checkoutTimedOut
+        ? `Checkout was attempted, but the checkout form remained in a loading state past the observation timeout (${summary?.checkoutMethod || "still loading"}), so checkout tracking could not be confirmed.`
+        : checkoutBlocked
+          ? summary?.checkoutGate === "blocking_dialog"
+            ? `Checkout was attempted, but a blocking modal dialog covered the checkout controls (${summary?.checkoutMethod || "blocking overlay"}), preventing verified checkout interaction.`
+            : "Homepage, consent banner, product page, and confirmed Add-to-Cart passed, but checkout was attempted and blocked by a storefront login/OTP gate. Use the PixelWarden Chrome Extension in a signed-in browser session to complete checkout verification."
+          : checkoutAttemptedNotReached
           ? `Checkout was attempted, but the browser did not open a rendered checkout view (${summary?.checkoutMethod || "stayed on prior page"}), so checkout tracking could not be confirmed.`
           : hasUnconfirmedCheckoutSignal
             ? `Checkout was reached, but one or more expected checkout events were missing or lacked a confirmed terminal HTTP 2xx collector response (${

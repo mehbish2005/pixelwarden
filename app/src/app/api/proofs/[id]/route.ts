@@ -81,10 +81,17 @@ export async function GET(
     return NextResponse.json({ error: "Proof card not found." }, { status: 404 });
   }
 
-  // Opportunistically migrate any legacy private proof still sitting in public storage!
-  if (isPrivate && !remoteUrl.startsWith("private:") && /^https:\/\//i.test(remoteUrl)) {
+  // Opportunistically migrate any legacy private proof still sitting in public storage
+  // OR retry deleting a leftover public object whose prior deletion failed!
+  if (
+    isPrivate &&
+    ((!remoteUrl.startsWith("private:") && /^https:\/\//i.test(remoteUrl)) ||
+      Boolean(scan.summary?.pendingPublicProofCleanup))
+  ) {
     const mig = await migrateLegacyPrivateProofPng(scan).catch(() => ({
       migrated: false,
+      publicDeleted: false,
+      pendingCleanup: scan.summary?.pendingPublicProofCleanup || null,
       locator: remoteUrl,
     }));
     if (mig.locator) remoteUrl = mig.locator;
