@@ -7,6 +7,7 @@ import {
   getCurrentUser,
   getScanRecord,
   isScanPrivateReport,
+  migrateLegacyPrivateProofPng,
 } from "@/lib/data";
 
 const PROOFS_DIR = path.resolve(process.cwd(), ".data/proofs");
@@ -75,9 +76,18 @@ export async function GET(
     return new NextResponse(buf, { status: 200, headers: buildHeaders() });
   }
 
-  const remoteUrl = scan.proof_png_url?.trim();
+  let remoteUrl = scan.proof_png_url?.trim();
   if (!remoteUrl) {
     return NextResponse.json({ error: "Proof card not found." }, { status: 404 });
+  }
+
+  // Opportunistically migrate any legacy private proof still sitting in public storage!
+  if (isPrivate && !remoteUrl.startsWith("private:") && /^https:\/\//i.test(remoteUrl)) {
+    const mig = await migrateLegacyPrivateProofPng(scan).catch(() => ({
+      migrated: false,
+      locator: remoteUrl,
+    }));
+    if (mig.locator) remoteUrl = mig.locator;
   }
 
   // 2. Private Supabase Storage proof (`private:<bucket>/<path>`)

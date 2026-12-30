@@ -804,7 +804,7 @@ export function evaluateScanCoverage(
   );
   const checkoutUnavailableFailed = Boolean(
     summary?.checkoutState === "failed" ||
-      /unavailable|without a rendered checkout view|failed to load/i.test(
+      /unavailable|without (?:a rendered checkout view|usable checkout controls)|loading shell|verfügbar|failed to load/i.test(
         String(summary?.checkoutMethod || "")
       )
   );

@@ -53,6 +53,7 @@ create table if not exists public.scans (
   id text primary key,
   store_id text references public.stores(id) on delete set null,
   user_id uuid references public.profiles(id) on delete set null,
+  is_private boolean not null default false,
   requester_ip text,
   retest_of_scan_id text,
   execution_mode text not null default 'ondemand' check (execution_mode in ('ondemand', 'scheduled')),
@@ -224,6 +225,8 @@ drop trigger if exists trg_enforce_store_limit on public.stores;
 create trigger trg_enforce_store_limit
   before insert on public.stores
   for each row execute procedure public.enforce_store_limit();
+
+alter table public.scans add column if not exists is_private boolean not null default false;
 
 -- =============================================================================
 -- ROW-LEVEL SECURITY (Enterprise Multi-Tenant Isolation — Idempotent)

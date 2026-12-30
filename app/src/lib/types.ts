@@ -113,6 +113,9 @@ export interface ScanTimingMs {
 export interface ScanSummary {
   targetUrl?: string;
   isPreviewUrl?: boolean;
+  isPrivate?: boolean;
+  proofStatus?: "pending" | "attached" | "failed";
+  proofError?: string | null;
   previewCoverageNote?: string;
   siteType?: "ecommerce" | "website";
   detectedPlatform?: string;
@@ -202,6 +205,7 @@ export interface ScanRecord {
   id: string;
   store_id: string | null;
   user_id: string | null;
+  is_private?: boolean;
   retest_of_scan_id?: string | null;
   execution_mode?: "ondemand" | "scheduled";
   lease_expires_at?: string | null;

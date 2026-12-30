@@ -1664,7 +1664,7 @@ export function evaluateResultCoverage(result = {}) {
   );
   const checkoutUnavailableFailed = Boolean(
     result.checkoutState === "failed" ||
-      /unavailable|without a rendered checkout view|failed to load/i.test(
+      /unavailable|without (?:a rendered checkout view|usable checkout controls)|loading shell|verfügbar|failed to load/i.test(
         String(result.checkoutMethod || "")
       )
   );

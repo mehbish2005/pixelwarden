@@ -185,6 +185,31 @@ function rowToStore(row: Record<string, unknown>): MonitoredStore {
   };
 }
 
+/**
+ * Normalizes Postgres TIMESTAMPTZ (`+00:00` / microseconds) and JS ISO-8601 (`Z`)
+ * timestamps to a single canonical UTC millisecond ISO string so revision checks never
+ * fail with `409 revision_mismatch` across Postgres vs Node formats.
+ */
+export function normalizeIsoTimestamp(ts?: string | null): string | null {
+  const raw = String(ts || "").trim();
+  if (!raw) return null;
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) return raw;
+  return new Date(ms).toISOString();
+}
+
+export function areRevisionsEqual(a?: string | null, b?: string | null): boolean {
+  const rawA = String(a || "").trim();
+  const rawB = String(b || "").trim();
+  if (!rawA || !rawB) return false;
+  const msA = Date.parse(rawA);
+  const msB = Date.parse(rawB);
+  if (Number.isFinite(msA) && Number.isFinite(msB)) {
+    return msA === msB;
+  }
+  return rawA === rawB;
+}
+
 function rowToScan(row: Record<string, unknown>): ScanRecord {
   const summaryRaw = row.summary_json ?? row.summary;
   const bugsRaw = row.bugs_json ?? row.bugs;
@@ -208,10 +233,17 @@ function rowToScan(row: Record<string, unknown>): ScanRecord {
   } else if (Array.isArray(bugsRaw)) {
     bugs = (bugsRaw as TelemetryBug[]).map(enrichBugWithPlaybook);
   }
+  const isPrivate = Boolean(
+    row.is_private ||
+      summary?.isPrivate ||
+      row.store_id ||
+      (row.user_id && summary?.isPreviewUrl)
+  );
   return {
     id: String(row.id),
     store_id: row.store_id ? String(row.store_id) : null,
     user_id: row.user_id ? String(row.user_id) : null,
+    is_private: isPrivate,
     retest_of_scan_id: row.retest_of_scan_id ? String(row.retest_of_scan_id) : null,
     execution_mode:
       row.execution_mode === "scheduled" ? "scheduled" : "ondemand",
@@ -223,8 +255,8 @@ function rowToScan(row: Record<string, unknown>): ScanRecord {
     bugs,
     proof_png_url: row.proof_png_url ? String(row.proof_png_url) : null,
     error_message: row.error_message ? String(row.error_message) : null,
-    created_at: String(row.created_at),
-    completed_at: row.completed_at ? String(row.completed_at) : null,
+    created_at: normalizeIsoTimestamp(String(row.created_at)) || String(row.created_at),
+    completed_at: row.completed_at ? normalizeIsoTimestamp(String(row.completed_at)) : null,
   };
 }
 
@@ -294,20 +326,26 @@ export function verifyReportShareToken(scanId: string, token?: string | null): b
 }
 
 /**
- * Canonical privacy predicate: monitored store scans (`store_id !== null`) and authenticated
- * draft theme preview scans (`user_id !== null && isPreviewUrl`) are private by default.
+ * Canonical privacy predicate (independent of live `stores` rows!):
+ * Persisted `is_private` / `summary.isPrivate` ensures monitored reports stay private
+ * even after a monitored store is deleted (`store_id -> NULL`) and retests inherit privacy.
  */
 export function isScanPrivateReport(
-  scan: Pick<ScanRecord, "store_id" | "user_id" | "summary">
+  scan: Pick<ScanRecord, "store_id" | "user_id" | "summary" | "is_private">
 ): boolean {
-  return Boolean(scan.store_id || (scan.user_id && scan.summary?.isPreviewUrl));
+  return Boolean(
+    scan.is_private ||
+      scan.summary?.isPrivate ||
+      scan.store_id ||
+      (scan.user_id && scan.summary?.isPreviewUrl)
+  );
 }
 
 /**
  * Private-by-default report access gate:
- * - Monitored store scans (`store_id !== null`) and authenticated draft preview scans
- *   (`user_id !== null && isPreviewUrl`) require either the authenticated owner OR an
- *   explicit signed share token (`?share=...`).
+ * - Private scans (persisted `is_private`/`summary.isPrivate`, monitored store scans,
+ *   private retests, and authenticated draft preview scans) require either the authenticated
+ *   owner OR an explicit signed share token (`?share=...`).
  * - Anonymous public homepage checks remain accessible via their scan ID, with preview
  *   tokens redacted for non-owners.
  */
@@ -321,6 +359,33 @@ export function canAccessScanReport(
   }
   if (!isScanPrivateReport(scan)) return true;
   return verifyReportShareToken(scan.id, shareToken);
+}
+
+/**
+ * Separate baseline authorization for Fix Receipt views:
+ * NEVER exposes a private baseline scan's findings inside a public report or to an unauthorized viewer!
+ * Allows viewing the baseline ONLY if the viewer is directly authorized for the baseline itself,
+ * OR holds a valid share token for a PRIVATE retest linked to that same owner's baseline.
+ */
+export function canAccessBaselineForRetest(
+  retestScan: ScanRecord,
+  baselineScan: ScanRecord,
+  viewerUserId?: string | null,
+  retestShareToken?: string | null,
+  baselineShareToken?: string | null
+): boolean {
+  if (canAccessScanReport(baselineScan, viewerUserId, baselineShareToken)) {
+    return true;
+  }
+  if (
+    isScanPrivateReport(retestScan) &&
+    verifyReportShareToken(retestScan.id, retestShareToken) &&
+    retestScan.retest_of_scan_id === baselineScan.id &&
+    (!baselineScan.user_id || retestScan.user_id === baselineScan.user_id)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -819,6 +884,39 @@ export async function removeMonitoredStore(userId: string, storeId: string): Pro
   if (isSupabaseServerConfigured()) {
     const supabase = await createSupabaseServerClient();
     if (!supabase) return false;
+    // Before ON DELETE SET NULL clears `scans.store_id`, lock `summary_json.isPrivate = true`
+    // on every historical scan for this store AND migrate any legacy public-bucket PNGs!
+    try {
+      const admin = requireCloudAdmin();
+      const { data: storeRow } = await admin
+        .from("stores")
+        .select("id")
+        .eq("id", storeId)
+        .eq("user_id", userId)
+        .single();
+      if (storeRow) {
+        const { data: linkedScans } = await admin
+          .from("scans")
+          .select("*")
+          .eq("store_id", storeId);
+        for (const rawRow of linkedScans || []) {
+          const scan = rowToScan(rawRow as Record<string, unknown>);
+          const nextSummary = {
+            ...(scan.summary || ({} as Partial<ScanSummary>)),
+            isPrivate: true,
+          };
+          await admin
+            .from("scans")
+            .update({ summary_json: nextSummary })
+            .eq("id", scan.id);
+          await migrateLegacyPrivateProofPng({ ...scan, is_private: true, summary: nextSummary as ScanSummary }).catch(
+            () => {}
+          );
+        }
+      }
+    } catch {
+      // Never block store removal if opportunistic pre-lock hits transient error; new scans already persist isPrivate=true
+    }
     const { error } = await supabase
       .from("stores")
       .delete()
@@ -826,7 +924,25 @@ export async function removeMonitoredStore(userId: string, storeId: string): Pro
       .eq("user_id", userId);
     return !error;
   }
+
   const db = getLocalSqlite();
+  // Lock privacy independently on all historical scans BEFORE ON DELETE SET NULL runs!
+  const linkedRows = db
+    .prepare("SELECT id, summary_json FROM scans WHERE store_id = ? AND user_id = ?")
+    .all(storeId, userId) as Array<{ id: string; summary_json: string | null }>;
+  const lockStmt = db.prepare(
+    "UPDATE scans SET is_private = 1, summary_json = ? WHERE id = ?"
+  );
+  for (const r of linkedRows) {
+    let parsed: Record<string, unknown> = {};
+    if (r.summary_json) {
+      try {
+        parsed = JSON.parse(r.summary_json);
+      } catch {}
+    }
+    parsed.isPrivate = true;
+    lockStmt.run(JSON.stringify(parsed), r.id);
+  }
   const res = db
     .prepare("DELETE FROM stores WHERE id = ? AND user_id = ?")
     .run(storeId, userId);
@@ -1042,6 +1158,7 @@ export async function createScanRecord(params: {
   domain: string;
   userId?: string | null;
   storeId?: string | null;
+  isPrivate?: boolean;
   requesterIp?: string | null;
   retestOfScanId?: string | null;
   executionMode?: "ondemand" | "scheduled";
@@ -1058,18 +1175,26 @@ export async function createScanRecord(params: {
     nowMs + (executionMode === "scheduled" ? SCHEDULED_LEASE_MS : ON_DEMAND_LEASE_MS)
   ).toISOString();
 
-  // Persist initial exact targetUrl & preview flag inside summary_json right at creation
-  // so 1-click Retest and comparability checks always know the exact target even before completion!
-  let initialSummary: Partial<ScanSummary> | null = null;
+  let isPreviewUrl = false;
   if (params.targetUrl) {
-    let isPreviewUrl = false;
     try {
       const u = new URL(params.targetUrl);
       isPreviewUrl = Boolean(u.searchParams.get("preview_theme_id") || u.searchParams.get("pb"));
     } catch {}
+  }
+
+  // Persist privacy independently of `stores` right at creation so deleting a store
+  // (`store_id -> NULL`) or retesting from a shared link can NEVER make a private report public!
+  const isPrivate = Boolean(
+    params.isPrivate || params.storeId || (params.userId && isPreviewUrl)
+  );
+
+  // Persist initial targetUrl, preview flag & independent privacy inside summary_json right at creation
+  let initialSummary: Partial<ScanSummary> | null = null;
+  if (params.targetUrl || isPrivate) {
     initialSummary = {
-      targetUrl: params.targetUrl,
-      isPreviewUrl,
+      ...(params.targetUrl ? { targetUrl: params.targetUrl, isPreviewUrl } : {}),
+      ...(isPrivate ? { isPrivate: true } : {}),
       ga4Ids: [],
       metaIds: [],
       tiktokIds: [],
@@ -1116,12 +1241,13 @@ export async function createScanRecord(params: {
 
   const db = getLocalSqlite();
   db.prepare(
-    `INSERT INTO scans (id, store_id, user_id, requester_ip, retest_of_scan_id, execution_mode, lease_expires_at, domain, status, bug_count, summary_json, bugs_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '[]', ?)`
+    `INSERT INTO scans (id, store_id, user_id, is_private, requester_ip, retest_of_scan_id, execution_mode, lease_expires_at, domain, status, bug_count, summary_json, bugs_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '[]', ?)`
   ).run(
     id,
     params.storeId || null,
     params.userId || null,
+    isPrivate ? 1 : 0,
     params.requesterIp || null,
     params.retestOfScanId || null,
     executionMode,
@@ -1445,12 +1571,37 @@ export async function updateScanRecord(
 
   if (isSupabaseServerConfigured()) {
     const admin = requireCloudAdmin();
+    // Preserve sticky privacy monotonically even if caller/worker omitted `summary.isPrivate`
+    let finalSummary = patch.summary ?? null;
+    if (finalSummary) {
+      const { data: prevRow } = await admin
+        .from("scans")
+        .select("store_id, user_id, summary_json")
+        .eq("id", scanId)
+        .single();
+      const prevSummary =
+        prevRow?.summary_json && typeof prevRow.summary_json === "object"
+          ? (prevRow.summary_json as Partial<ScanSummary>)
+          : null;
+      const stickyPrivate = Boolean(
+        finalSummary.isPrivate ||
+          prevSummary?.isPrivate ||
+          patch.storeId ||
+          prevRow?.store_id ||
+          (prevRow?.user_id && (finalSummary.isPreviewUrl || prevSummary?.isPreviewUrl))
+      );
+      finalSummary = {
+        ...finalSummary,
+        ...(stickyPrivate ? { isPrivate: true } : {}),
+        proofStatus: patch.proofPngUrl ? "attached" : finalSummary.proofStatus || "pending",
+      };
+    }
     // Atomic idempotency guard: once a scan is `completed`, NEVER overwrite it with a late `failed`
     // callback or a duplicate `completed` delivery (preserving summary, findings, proof_png_url & completed_at)!
     const updatePayload: Record<string, unknown> = {
       status: patch.status,
       bug_count: resolvedCriticalCount,
-      summary_json: patch.summary ?? null,
+      summary_json: finalSummary,
       bugs_json: patch.bugs ?? [],
       error_message: patch.errorMessage ?? null,
       completed_at: completedAt,
@@ -1523,12 +1674,41 @@ export async function updateScanRecord(
   }
 
   const db = getLocalSqlite();
+  // Preserve sticky privacy monotonically on SQLite too!
+  const prevLocal = db
+    .prepare("SELECT store_id, user_id, is_private, summary_json FROM scans WHERE id = ?")
+    .get(scanId) as
+    | { store_id?: string | null; user_id?: string | null; is_private?: number; summary_json?: string | null }
+    | undefined;
+  let prevLocalSummary: Partial<ScanSummary> | null = null;
+  if (prevLocal?.summary_json) {
+    try {
+      prevLocalSummary = JSON.parse(prevLocal.summary_json);
+    } catch {}
+  }
+  const stickyLocalPrivate = Boolean(
+    prevLocal?.is_private ||
+      prevLocalSummary?.isPrivate ||
+      patch.summary?.isPrivate ||
+      patch.storeId ||
+      prevLocal?.store_id ||
+      (prevLocal?.user_id && (patch.summary?.isPreviewUrl || prevLocalSummary?.isPreviewUrl))
+  );
+  const finalLocalSummary = patch.summary
+    ? {
+        ...patch.summary,
+        ...(stickyLocalPrivate ? { isPrivate: true } : {}),
+        proofStatus: patch.proofPngUrl ? "attached" : patch.summary.proofStatus || "pending",
+      }
+    : null;
+
   // Atomic SQLite guard: never overwrite an already-completed scan or erase an existing proof_png_url!
   const updateRes = db
     .prepare(
       `UPDATE scans
        SET status = ?,
            bug_count = ?,
+           is_private = CASE WHEN is_private = 1 OR ? = 1 THEN 1 ELSE 0 END,
            summary_json = COALESCE(?, summary_json),
            bugs_json = ?,
            proof_png_url = COALESCE(?, proof_png_url),
@@ -1539,7 +1719,8 @@ export async function updateScanRecord(
     .run(
       patch.status,
       resolvedCriticalCount,
-      patch.summary ? JSON.stringify(patch.summary) : null,
+      stickyLocalPrivate ? 1 : 0,
+      finalLocalSummary ? JSON.stringify(finalLocalSummary) : null,
       JSON.stringify(patch.bugs ?? []),
       patch.proofPngUrl ?? null,
       patch.errorMessage ?? null,
@@ -1626,7 +1807,11 @@ export async function attachScanProofPng(
     if (error) {
       throw new Error(`Cloud proof PNG attach failed: ${error.message}`);
     }
-    return { attached: Boolean(data && data.length > 0) };
+    const attached = Boolean(data && data.length > 0);
+    if (attached) {
+      await recordScanProofStatus(scanId, { status: "attached", error: null }).catch(() => {});
+    }
+    return { attached };
   }
 
   const db = getLocalSqlite();
@@ -1637,7 +1822,47 @@ export async function attachScanProofPng(
        WHERE id = ? AND status = 'completed' AND (proof_png_url IS NULL OR proof_png_url = '')`
     )
     .run(proofPngUrl, scanId);
-  return { attached: Number(res.changes || 0) > 0 };
+  const attached = Number(res.changes || 0) > 0;
+  if (attached) {
+    await recordScanProofStatus(scanId, { status: "attached", error: null }).catch(() => {});
+  }
+  return { attached };
+}
+
+/**
+ * Persists Phase-2 Proof PNG status (`attached` or `failed` + `proofError`) independently
+ * inside `summary_json` WITHOUT ever touching `status`, `bug_count`, `bugs_json`,
+ * `proof_png_url`, or `completed_at`.
+ */
+export async function recordScanProofStatus(
+  scanId: string,
+  params: { status: "attached" | "failed"; error?: string | null }
+): Promise<void> {
+  const existing = await getScanRecord(scanId);
+  if (!existing || !existing.summary) return;
+  // Never downgrade an already-attached proof back to `failed` on a late error!
+  if (params.status === "failed" && existing.proof_png_url) return;
+
+  const updatedSummary: ScanSummary = {
+    ...existing.summary,
+    proofStatus: params.status,
+    proofError: params.status === "failed" ? (params.error || "Proof PNG upload failed").slice(0, 240) : null,
+  };
+
+  if (isSupabaseServerConfigured()) {
+    const admin = requireCloudAdmin();
+    await admin
+      .from("scans")
+      .update({ summary_json: updatedSummary })
+      .eq("id", scanId)
+      .eq("status", "completed");
+    return;
+  }
+
+  const db = getLocalSqlite();
+  db.prepare(
+    "UPDATE scans SET summary_json = ? WHERE id = ? AND status = 'completed'"
+  ).run(JSON.stringify(updatedSummary), scanId);
 }
 
 /**
@@ -1787,6 +2012,71 @@ export async function downloadPrivateProofPng(
   const { data, error } = await admin.storage.from(bucket).download(objectPath);
   if (error || !data) return null;
   return Buffer.from(await data.arrayBuffer());
+}
+
+/**
+ * Migrates a legacy private scan's Proof PNG out of the public `pixelwarden-proofs` bucket
+ * into the private `pixelwarden-private-proofs` bucket, updates `scans.proof_png_url` to the
+ * opaque `private:` locator, and deletes the public object.
+ */
+export async function migrateLegacyPrivateProofPng(
+  scan: ScanRecord
+): Promise<{ migrated: boolean; locator: string | null }> {
+  if (!isSupabaseServerConfigured() || !isScanPrivateReport(scan)) {
+    return { migrated: false, locator: scan.proof_png_url };
+  }
+  const url = scan.proof_png_url?.trim() || "";
+  if (!url || url.startsWith("private:")) {
+    return { migrated: false, locator: url || null };
+  }
+  const match = url.match(
+    new RegExp(`/storage/v1/object/public/${PUBLIC_PROOFS_BUCKET}/([^?#]+)`, "i")
+  );
+  if (!match) {
+    return { migrated: false, locator: url };
+  }
+
+  const objectPath = decodeURIComponent(match[1]);
+  const admin = requireCloudAdmin();
+  const { data: blob, error: dlErr } = await admin.storage
+    .from(PUBLIC_PROOFS_BUCKET)
+    .download(objectPath);
+  if (dlErr || !blob) {
+    return { migrated: false, locator: url };
+  }
+
+  const buf = Buffer.from(await blob.arrayBuffer());
+  let { error: upErr } = await admin.storage
+    .from(PRIVATE_PROOFS_BUCKET)
+    .upload(objectPath, buf, { contentType: "image/png", upsert: false });
+  if (upErr && /bucket not found/i.test(upErr.message)) {
+    await admin.storage
+      .createBucket(PRIVATE_PROOFS_BUCKET, { public: false })
+      .catch(() => {});
+    const retry = await admin.storage
+      .from(PRIVATE_PROOFS_BUCKET)
+      .upload(objectPath, buf, { contentType: "image/png", upsert: false });
+    upErr = retry.error;
+  }
+  if (upErr && !/already exists|duplicate/i.test(upErr.message)) {
+    return { migrated: false, locator: url };
+  }
+
+  const privateLocator = `private:${PRIVATE_PROOFS_BUCKET}/${objectPath}`;
+  const { error: dbErr } = await admin
+    .from("scans")
+    .update({ proof_png_url: privateLocator })
+    .eq("id", scan.id);
+  if (dbErr) {
+    return { migrated: false, locator: url };
+  }
+
+  await admin.storage
+    .from(PUBLIC_PROOFS_BUCKET)
+    .remove([objectPath])
+    .catch(() => {});
+
+  return { migrated: true, locator: privateLocator };
 }
 
 export interface DueMonitoredStoreJob {
@@ -2035,8 +2325,8 @@ export async function listDueMonitoredStoresAndCreateScans(
     });
 
     const insertScanStmt = db.prepare(
-      `INSERT INTO scans (id, store_id, user_id, execution_mode, lease_expires_at, domain, status, bug_count, bugs_json, created_at)
-       VALUES (?, ?, ?, 'scheduled', ?, ?, 'running', 0, '[]', ?)`
+      `INSERT INTO scans (id, store_id, user_id, is_private, execution_mode, lease_expires_at, domain, status, bug_count, summary_json, bugs_json, created_at)
+       VALUES (?, ?, ?, 1, 'scheduled', ?, ?, 'running', 0, '{"isPrivate":true}', '[]', ?)`
     );
 
     const dueJobs: DueMonitoredStoreJob[] = [];

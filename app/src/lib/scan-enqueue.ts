@@ -17,6 +17,8 @@ export interface EnqueueScanParams {
   ip: string;
   domainInput?: string | null;
   storeId?: string | null;
+  isPrivate?: boolean;
+  ownerUserId?: string | null;
   pinnedProductUrl?: string | null;
   retestOfScanId?: string | null;
   allowReservedFixRetest?: boolean;
@@ -171,11 +173,12 @@ export async function enqueueLiveScan(
     };
   }
 
-  // 5. Create scan record with explicit on-demand lease, persisted targetUrl & dispatch
+  // 5. Create scan record with explicit on-demand lease, persisted targetUrl, independent privacy & dispatch
   const scan = await createScanRecord({
     domain: targetDomain,
-    userId: user?.id || null,
+    userId: user?.id || params.ownerUserId || null,
     storeId: ownedStore?.id || null,
+    isPrivate: Boolean(params.isPrivate || ownedStore?.id),
     requesterIp: ip,
     retestOfScanId: params.retestOfScanId || null,
     executionMode: "ondemand",

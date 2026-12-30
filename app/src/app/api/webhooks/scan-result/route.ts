@@ -6,12 +6,14 @@ import {
   evaluateScanCoverage,
 } from "@/lib/diagnostics";
 import {
+  areRevisionsEqual,
   attachScanProofPng,
   commitStoreAlertDelivery,
   getMonitoredStoreById,
   getScanRecord,
   isScanPrivateReport,
   persistProofPngFromBase64,
+  recordScanProofStatus,
   updateScanRecord,
 } from "@/lib/data";
 import { sendTransactionalEmail } from "@/lib/mailer";
@@ -79,7 +81,11 @@ export async function POST(req: Request) {
       );
     }
     const expectedRevision = payload.completedAt ? String(payload.completedAt).trim() : "";
-    if (expectedRevision && existing.completed_at && expectedRevision !== existing.completed_at) {
+    if (
+      expectedRevision &&
+      existing.completed_at &&
+      !areRevisionsEqual(expectedRevision, existing.completed_at)
+    ) {
       return NextResponse.json(
         {
           ok: false,
@@ -92,11 +98,14 @@ export async function POST(req: Request) {
       );
     }
     if (payload.proofError) {
+      const errText = String(payload.proofError).slice(0, 200);
+      await recordScanProofStatus(scanId, { status: "failed", error: errText }).catch(() => {});
       return NextResponse.json({
         ok: true,
         proofOnly: true,
         proofAttached: Boolean(existing.proof_png_url),
-        proofError: String(payload.proofError).slice(0, 200),
+        proofStatus: existing.proof_png_url ? "attached" : "failed",
+        proofError: errText,
       });
     }
     // Preserve already-attached proof PNG on duplicate callbacks without overwriting storage or DB!
@@ -242,8 +251,15 @@ export async function POST(req: Request) {
   const isPrivateScan = isScanPrivateReport({
     store_id: storeId,
     user_id: existing?.user_id || null,
-    summary,
+    is_private: existing?.is_private,
+    summary: {
+      ...(summary || ({} as ScanSummary)),
+      isPrivate: Boolean(existing?.is_private || existing?.summary?.isPrivate || summary?.isPrivate),
+    },
   });
+  if (summary && isPrivateScan) {
+    summary.isPrivate = true;
+  }
 
   // Persist Proof Card PNG if included inline by the remote runner (routing private scans to private storage)
   let proofPngUrl = payload.proofPngUrl ? String(payload.proofPngUrl) : null;

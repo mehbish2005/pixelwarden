@@ -9,6 +9,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { GET as getProofRoute } from "../src/app/api/proofs/[id]/route";
+import { GET as getScanRoute } from "../src/app/api/scans/[id]/route";
 import { POST as postScanResultWebhook } from "../src/app/api/webhooks/scan-result/route";
 import {
   classifyBugSeverity,
@@ -20,7 +21,9 @@ import {
 import {
   addMonitoredStore,
   applyPlanUpgrade,
+  areRevisionsEqual,
   attachScanProofPng,
+  canAccessBaselineForRetest,
   canAccessScanReport,
   claimBillingWebhookEvent,
   createBillingCheckout,
@@ -31,8 +34,11 @@ import {
   getScanRecord,
   getStoreHealthHistory,
   grantCreatorAccessByUserId,
+  isScanPrivateReport,
   lookupUserIdByPaymentId,
+  normalizeIsoTimestamp,
   releaseBillingWebhookClaim,
+  removeMonitoredStore,
   toPublicScanDto,
   updateBillingEntitlementStatus,
   updateScanRecord,
@@ -1244,7 +1250,253 @@ async function main() {
     assert.match(covUnavail.headline, /CHECKOUT FAILED TO LOAD/i);
     assert.ok(!/FULL FUNNEL VERIFIED/i.test(covUnavail.headline));
 
-    console.log("✔ 5. Billing, Idempotent Webhooks, Private Proof Gate, Write-Once Proofs, Strict Product/Theme Fix Receipts & Checkout States all verified!");
+    // 5n. P0 #1 Regression Gate: Postgres `+00:00` TIMESTAMPTZ vs JS `Z` ISO string MUST match revision cleanly (NEVER 409!),
+    //     and `proofError` persists `proofStatus: "failed"` independently of scan completion!
+    assert.equal(
+      normalizeIsoTimestamp("2026-12-29T19:01:02.123000+00:00"),
+      "2026-12-29T19:01:02.123Z"
+    );
+    assert.equal(
+      areRevisionsEqual("2026-12-29T19:01:02.123Z", "2026-12-29T19:01:02.123000+00:00"),
+      true
+    );
+    const tzScan = await createScanRecord({
+      domain: "tz-proof.example.com",
+      userId: null,
+      storeId: null,
+    });
+    const tzProofPath = path.resolve(process.cwd(), ".data/proofs", `${tzScan.id}.png`);
+    const prevSecret2 = process.env.SCANNER_WEBHOOK_SECRET;
+    process.env.SCANNER_WEBHOOK_SECRET = "qa_tz_secret_456";
+    const sign2 = (obj: Record<string, unknown>) => {
+      const raw = JSON.stringify(obj);
+      const sig = crypto
+        .createHmac("sha256", process.env.SCANNER_WEBHOOK_SECRET!)
+        .update(raw)
+        .digest("hex");
+      return { raw, sig };
+    };
+    try {
+      await updateScanRecord(tzScan.id, {
+        status: "completed",
+        bugCount: 0,
+        summary: fullSummary,
+        bugs: [],
+        domain: "tz-proof.example.com",
+      });
+      // Force Postgres-style `+00:00` with microseconds directly into SQLite `completed_at`!
+      db.prepare("UPDATE scans SET completed_at = ? WHERE id = ?").run(
+        "2026-12-29T19:01:02.123000+00:00",
+        tzScan.id
+      );
+      const zProofBody = sign2({
+        scanId: tzScan.id,
+        domain: "tz-proof.example.com",
+        proofOnly: true,
+        completedAt: "2026-12-29T19:01:02.123Z",
+        proofPngBase64: fakePng1.toString("base64"),
+      });
+      const zProofRes = await postScanResultWebhook(
+        new Request("http://localhost/api/webhooks/scan-result", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-pixelwarden-signature": zProofBody.sig,
+          },
+          body: zProofBody.raw,
+        })
+      );
+      assert.equal(
+        zProofRes.status,
+        200,
+        "Postgres +00:00 completed_at vs JS Z callback MUST attach cleanly (NEVER 409 revision_mismatch!)"
+      );
+      const tzAfter = await getScanRecord(tzScan.id);
+      assert.ok(tzAfter?.proof_png_url);
+      assert.equal(tzAfter?.summary?.proofStatus, "attached");
+
+      // Separate scan verifying proofError persists proofStatus="failed" without touching completed report!
+      const errProofScan = await createScanRecord({ domain: "err-proof.example.com" });
+      await updateScanRecord(errProofScan.id, {
+        status: "completed",
+        bugCount: 1,
+        summary: fullSummary,
+        bugs: [criticalBug],
+        domain: "err-proof.example.com",
+      });
+      const errBody = sign2({
+        scanId: errProofScan.id,
+        domain: "err-proof.example.com",
+        proofOnly: true,
+        proofError: "Chromium screenshot timeout",
+      });
+      const errRes = await postScanResultWebhook(
+        new Request("http://localhost/api/webhooks/scan-result", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-pixelwarden-signature": errBody.sig,
+          },
+          body: errBody.raw,
+        })
+      );
+      assert.equal(errRes.status, 200);
+      const errAfter = await getScanRecord(errProofScan.id);
+      assert.equal(errAfter?.status, "completed");
+      assert.equal(errAfter?.bugs.length, 1);
+      assert.equal(errAfter?.summary?.proofStatus, "failed");
+      assert.match(errAfter?.summary?.proofError || "", /screenshot timeout/i);
+      db.prepare("DELETE FROM scans WHERE id = ?").run(errProofScan.id);
+    } finally {
+      if (prevSecret2 === undefined) delete process.env.SCANNER_WEBHOOK_SECRET;
+      else process.env.SCANNER_WEBHOOK_SECRET = prevSecret2;
+      if (fs.existsSync(tzProofPath)) fs.unlinkSync(tzProofPath);
+      db.prepare("DELETE FROM scans WHERE id = ?").run(tzScan.id);
+    }
+
+    // 5o. P0 #3a Regression Gate: Deleting a monitored store MUST keep its old reports & Proof PNGs 403 while signed out!
+    const delStoreRes = await addMonitoredStore({
+      user: creator,
+      domain: "delete-privacy.example.com",
+      alertEmail: "qa@example.test",
+    });
+    const delStore = delStoreRes.store!;
+    const legacyStoreScan = await createScanRecord({
+      domain: "delete-privacy.example.com",
+      userId: creatorUid,
+      storeId: delStore.id,
+    });
+    await updateScanRecord(legacyStoreScan.id, {
+      status: "completed",
+      bugCount: 1,
+      summary: fullSummary,
+      bugs: [criticalBug],
+      proofPngUrl: `/api/proofs/${legacyStoreScan.id}`,
+      storeId: delStore.id,
+      domain: "delete-privacy.example.com",
+    });
+    // Simulate a legacy pre-patch monitored scan whose `is_private` was 0 and `summary.isPrivate` wasn't set yet!
+    const legacySummaryNoFlag = { ...fullSummary };
+    delete (legacySummaryNoFlag as Record<string, unknown>).isPrivate;
+    db.prepare("UPDATE scans SET is_private = 0, summary_json = ? WHERE id = ?").run(
+      JSON.stringify(legacySummaryNoFlag),
+      legacyStoreScan.id
+    );
+    const delProofFile = path.resolve(process.cwd(), ".data/proofs", `${legacyStoreScan.id}.png`);
+    fs.mkdirSync(path.dirname(delProofFile), { recursive: true });
+    fs.writeFileSync(delProofFile, fakePng1);
+
+    try {
+      const removed = await removeMonitoredStore(creatorUid, delStore.id);
+      assert.equal(removed, true);
+      const afterStoreDelete = await getScanRecord(legacyStoreScan.id);
+      assert.ok(afterStoreDelete);
+      assert.equal(afterStoreDelete.store_id, null, "ON DELETE SET NULL clears store_id");
+      assert.equal(
+        isScanPrivateReport(afterStoreDelete),
+        true,
+        "Historical monitored scan MUST remain private after store deletion!"
+      );
+
+      // Actual HTTP routes MUST still return 403 while signed out!
+      const scanAfterDelRes = await getScanRoute(
+        new Request(`http://localhost/api/scans/${legacyStoreScan.id}`),
+        { params: Promise.resolve({ id: legacyStoreScan.id }) }
+      );
+      assert.equal(
+        scanAfterDelRes.status,
+        403,
+        "Old monitored report MUST return 403 signed-out AFTER store removal"
+      );
+      const proofAfterDelRes = await getProofRoute(
+        new Request(`http://localhost/api/proofs/${legacyStoreScan.id}`),
+        { params: Promise.resolve({ id: legacyStoreScan.id }) }
+      );
+      assert.equal(
+        proofAfterDelRes.status,
+        403,
+        "Old monitored proof PNG MUST return 403 signed-out AFTER store removal"
+      );
+
+      // 5p. P0 #3b Regression Gate: Retests inherit privacy AND public scans NEVER leak a private baseline's findings!
+      const inheritedRetest = await createScanRecord({
+        domain: "delete-privacy.example.com",
+        userId: afterStoreDelete.user_id,
+        storeId: null,
+        isPrivate: isScanPrivateReport(afterStoreDelete),
+        retestOfScanId: afterStoreDelete.id,
+      });
+      await updateScanRecord(inheritedRetest.id, {
+        status: "completed",
+        bugCount: 0,
+        summary: { ...fullSummary, checkoutConfirmed: true },
+        bugs: [],
+        domain: "delete-privacy.example.com",
+      });
+      // Signed-out WITHOUT share token -> HTTP 403!
+      const unauthRetestRes = await getScanRoute(
+        new Request(`http://localhost/api/scans/${inheritedRetest.id}`),
+        { params: Promise.resolve({ id: inheritedRetest.id }) }
+      );
+      assert.equal(
+        unauthRetestRes.status,
+        403,
+        "Retest of a private report MUST inherit privacy and return 403 without share token"
+      );
+      // Signed-out WITH valid retest share token -> HTTP 200 with baseline comparison!
+      const retestShare = createReportShareToken(inheritedRetest.id);
+      const authRetestRes = await getScanRoute(
+        new Request(`http://localhost/api/scans/${inheritedRetest.id}?share=${retestShare}`),
+        { params: Promise.resolve({ id: inheritedRetest.id }) }
+      );
+      assert.equal(authRetestRes.status, 200);
+      const authRetestJson = await authRetestRes.json();
+      assert.equal(authRetestJson.baselineScan?.id, afterStoreDelete.id);
+
+      // Separate baseline authorization check: even if a PUBLIC scan links to a private baseline,
+      // signed-out callers MUST receive baselineScan=null & retestComparison=null (ZERO baseline leakage!)
+      const publicLinkedScan = await createScanRecord({
+        domain: "delete-privacy.example.com",
+        userId: null,
+        storeId: null,
+        isPrivate: false,
+        retestOfScanId: afterStoreDelete.id,
+      });
+      await updateScanRecord(publicLinkedScan.id, {
+        status: "completed",
+        bugCount: 0,
+        summary: fullSummary,
+        bugs: [],
+        domain: "delete-privacy.example.com",
+      });
+      assert.equal(
+        canAccessBaselineForRetest(publicLinkedScan, afterStoreDelete, null, null),
+        false
+      );
+      const pubLinkedRes = await getScanRoute(
+        new Request(`http://localhost/api/scans/${publicLinkedScan.id}`),
+        { params: Promise.resolve({ id: publicLinkedScan.id }) }
+      );
+      assert.equal(pubLinkedRes.status, 200);
+      const pubLinkedJson = await pubLinkedRes.json();
+      assert.equal(
+        pubLinkedJson.baselineScan,
+        null,
+        "Public report referencing a private baseline MUST NEVER expose baselineScan findings!"
+      );
+      assert.equal(pubLinkedJson.retestComparison, null);
+
+      db.prepare("DELETE FROM scans WHERE id IN (?, ?)").run(
+        inheritedRetest.id,
+        publicLinkedScan.id
+      );
+    } finally {
+      if (fs.existsSync(delProofFile)) fs.unlinkSync(delProofFile);
+      db.prepare("DELETE FROM scans WHERE id = ?").run(legacyStoreScan.id);
+      db.prepare("DELETE FROM stores WHERE id = ?").run(delStore.id);
+    }
+
+    console.log("✔ 5. Billing, Idempotent Webhooks, TZ Revision Normalization, Private Lifecycle (Store Delete + Retest + Baseline Auth) & Checkout States all verified!");
   } finally {
     // Clean up temporary QA test rows cleanly
     db.prepare("DELETE FROM partner_referrals WHERE partner_code = ?").run(partnerCode);

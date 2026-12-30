@@ -1229,12 +1229,23 @@ async function tryCheckoutInitiation(page) {
               return true;
             }
           }
-          // 2. Full-page HTTP 200 login / OTP wall rendered directly on /checkout (no shipping/payment checkout form!)
-          const hasCheckoutFields = Boolean(
-            document.querySelector(
-              'input[autocomplete*="shipping" i], input[name*="checkout[shipping" i], input[name*="address" i], #checkout-main, [data-testid*="checkout-form" i], [name*="payment" i], [id*="payment" i], iframe[src*="card" i], iframe[title*="card" i]'
+          // 2. Full-page HTTP 200 login / OTP wall rendered directly on /checkout (never let a bare container hide a login wall!)
+          const hasCheckoutFields = Array.from(
+            document.querySelectorAll(
+              'input[autocomplete*="shipping" i], input[name*="checkout[shipping" i], input[name*="address1" i], input[name*="postal" i], input[name*="payment" i], iframe[src*="card-fields" i], iframe[title*="card" i]'
             )
-          );
+          ).some((el) => {
+            const st = window.getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            return (
+              st.display !== "none" &&
+              st.visibility !== "hidden" &&
+              r.width > 4 &&
+              r.height > 4 &&
+              !el.disabled &&
+              el.getAttribute("aria-disabled") !== "true"
+            );
+          });
           if (!hasCheckoutFields) {
             const hasPasswordOrOtp = Boolean(
               document.querySelector(
@@ -1311,109 +1322,187 @@ async function tryCheckoutInitiation(page) {
         };
       }
       // STRICT POSITIVE DOM VERIFICATION:
-      // 1. Reject URL changes to /checkout that leave the product Add-to-Cart form visibly on screen (e.g. pushState)
-      // 2. Reject HTTP 200 login / OTP walls
-      // 3. Reject HTTP 200 outage / error / unavailable / empty-cart pages (e.g. "Checkout temporarily unavailable")
-      // 4. Require POSITIVE rendered evidence of an interactive checkout view (checkout form/inputs/payment/shipping controls)
-      const domInspection = await page
-        .evaluate(() => {
-          const isVisible = (el) => {
-            if (!el) return false;
-            const st = window.getComputedStyle(el);
-            if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") === 0) {
-              return false;
-            }
-            const r = el.getBoundingClientRect();
-            return r.width > 4 && r.height > 4;
-          };
+      // 1. Require actual visible, ENABLED, usable checkout controls (NEVER a bare #checkout-main / form wrapper!)
+      // 2. Active error/outage banners (English, German, French, Spanish, or [role="alert"] outages) ALWAYS take precedence over any container!
+      // 3. Active loading shells (aria-busy, progressbar, spinner/skeleton, "Loading checkout..." / "Kasse wird geladen...")
+      //    get a brief settle window (up to 1.2s) for real SPAs, then fail cleanly if still loading or missing usable controls!
+      const inspectCheckoutDom = () =>
+        page
+          .evaluate(() => {
+            const isVisible = (el) => {
+              if (!el) return false;
+              if (el.closest('[aria-hidden="true"], [inert], [hidden]')) return false;
+              const st = window.getComputedStyle(el);
+              if (
+                st.display === "none" ||
+                st.visibility === "hidden" ||
+                parseFloat(st.opacity || "1") === 0
+              ) {
+                return false;
+              }
+              const r = el.getBoundingClientRect();
+              return r.width > 4 && r.height > 4;
+            };
 
-          const prodForms = Array.from(
-            document.querySelectorAll(
-              'form[action*="/cart/add"], button[name="add"], button.single_add_to_cart_button'
+            const isUsableControl = (el) => {
+              if (!isVisible(el)) return false;
+              if (el.disabled || el.readOnly) return false;
+              if (el.getAttribute("aria-disabled") === "true") return false;
+              if (el.closest('fieldset[disabled], [aria-busy="true"]')) return false;
+              return true;
+            };
+
+            const prodForms = Array.from(
+              document.querySelectorAll(
+                'form[action*="/cart/add"], button[name="add"], button.single_add_to_cart_button'
+              )
+            );
+            const hasVisibleProductForm = prodForms.some((el) => {
+              const st = window.getComputedStyle(el);
+              const r = el.getBoundingClientRect();
+              return st.display !== "none" && st.visibility !== "hidden" && r.width > 12 && r.height > 12;
+            });
+
+            // ONLY real interactive checkout inputs (NEVER bare containers like #checkout-main or form wrappers!)
+            const usableCheckoutInputSelectors = [
+              'input[autocomplete*="shipping" i]',
+              'input[autocomplete*="billing" i]',
+              'input[autocomplete*="address" i]',
+              'input[autocomplete*="cc-" i]',
+              'input[name*="checkout[" i]',
+              'input[name*="shipping" i]',
+              'input[name*="address1" i]',
+              'input[name*="postal" i]',
+              'input[name*="zip" i]',
+              'select[autocomplete*="shipping" i]',
+              'select[name*="checkout[" i]',
+            ].join(", ");
+
+            const hasUsableCheckoutInput = Array.from(
+              document.querySelectorAll(usableCheckoutInputSelectors)
+            ).some(isUsableControl);
+
+            const hasUsableContactEmailInput = Array.from(
+              document.querySelectorAll(
+                'input[type="email"], input[autocomplete*="email" i], input[name*="email" i]'
+              )
+            ).some(isUsableControl);
+
+            const hasVisiblePaymentControl = Array.from(
+              document.querySelectorAll(
+                [
+                  'iframe[src*="card-fields" i]',
+                  'iframe[name*="card-fields" i]',
+                  'iframe[src*="stripe" i]',
+                  'iframe[src*="paypal" i]',
+                  'iframe[src*="shop.app" i]',
+                  'iframe[src*="checkout" i]',
+                  "[data-shopify-buttoncontainer]",
+                  "shop-pay-wallet-button",
+                ].join(", ")
+              )
+            ).some(isVisible);
+
+            const hasPasswordField = Array.from(
+              document.querySelectorAll('input[type="password"]')
+            ).some(isVisible);
+
+            const hasUsableCheckoutActionBtn = Array.from(
+              document.querySelectorAll('button, input[type="submit"], [role="button"]')
+            ).some((el) => {
+              if (!isUsableControl(el)) return false;
+              const txt = (el.innerText || el.value || el.getAttribute("aria-label") || "")
+                .replace(/\s+/g, " ")
+                .trim();
+              return /\b(?:pay now|complete order|place order|continue to shipping|continue to payment|continue to delivery|review order|shop pay|apple pay|google pay|paypal|express checkout|weiter zum versand|weiter zur zahlung|jetzt bezahlen|kostenpflichtig bestellen|bestellung abschlie(?:ß|ss)en)\b/i.test(
+                txt
+              );
+            });
+
+            const bodyText = `${document.title || ""} ${(document.body?.innerText || "").replace(/\s+/g, " ")}`.trim();
+            const alertText = Array.from(
+              document.querySelectorAll(
+                '[role="alert"], [aria-live="assertive"], .error, .checkout-error, [class*="error" i], [class*="unavailable" i], [class*="outage" i], [class*="maintenance" i]'
+              )
             )
-          );
-          const hasVisibleProductForm = prodForms.some((el) => {
-            const st = window.getComputedStyle(el);
-            const r = el.getBoundingClientRect();
-            return st.display !== "none" && st.visibility !== "hidden" && r.width > 12 && r.height > 12;
-          });
+              .filter(isVisible)
+              .map((el) => (el.innerText || "").replace(/\s+/g, " ").trim())
+              .join(" ");
 
-          const explicitCheckoutSelectors = [
-            "#checkout-main",
-            "#Form0",
-            'form[action*="checkout" i]',
-            '[data-testid*="checkout-form" i]',
-            '[data-checkout-field]',
-            'input[autocomplete*="shipping" i]',
-            'input[autocomplete*="billing" i]',
-            'input[autocomplete*="address" i]',
-            'input[autocomplete*="cc-" i]',
-            'input[name*="checkout[" i]',
-            'input[name*="shipping" i]',
-            'input[name*="address1" i]',
-            'input[name*="postal" i]',
-            'input[name*="zip" i]',
-            'iframe[src*="card-fields" i]',
-            'iframe[name*="card-fields" i]',
-            'iframe[src*="stripe" i]',
-            'iframe[src*="paypal" i]',
-            'iframe[src*="shop.app" i]',
-            'iframe[src*="checkout" i]',
-            "[data-shopify-buttoncontainer]",
-            "shop-pay-wallet-button",
-          ].join(", ");
+            const combinedText = `${alertText} ${bodyText}`.trim();
 
-          const hasExplicitCheckoutControl = Array.from(
-            document.querySelectorAll(explicitCheckoutSelectors)
-          ).some(isVisible);
+            const OUTAGE_RE =
+              /(?:checkout(?:\s+is)?\s+(?:temporarily|currently)?\s*unavailable|temporarily\s+unavailable|currently\s+unavailable|service\s+unavailable|store(?:\s+is)?\s+(?:currently\s+)?unavailable|something\s+went\s+wrong|unexpected\s+error|error\s+loading\s+checkout|checkout\s+error|under\s+maintenance|scheduled\s+maintenance|cannot\s+proceed\s+to\s+checkout|unable\s+to\s+(?:load|process|open)\s+checkout|your\s+cart\s+is\s+empty|cart\s+is\s+empty|no\s+items\s+in\s+(?:your\s+)?cart|page\s+not\s+found|404\s+not\s+found|kasse(?:\s+ist)?\s+(?:vorübergehend|derzeit|aktuell|momentan)?\s*nicht\s+verfügbar|checkout(?:\s+ist)?\s+(?:vorübergehend|derzeit|aktuell|momentan)?\s*nicht\s+verfügbar|bezahlvorgang(?:\s+ist)?\s+(?:vorübergehend|derzeit|aktuell|momentan)?\s*nicht\s+verfügbar|vorübergehend\s+nicht\s+verfügbar|derzeit\s+nicht\s+verfügbar|aktuell\s+nicht\s+verfügbar|wartungsarbeiten|etwas\s+ist\s+schiefgelaufen|ein\s+fehler\s+ist\s+aufgetreten|fehler\s+beim\s+laden|kasse\s+kann\s+(?:derzeit\s+)?nicht\s+geladen\s+werden|warenkorb\s+ist\s+leer|störung\s+im\s+checkout|paiement(?:\s+est)?\s+(?:temporairement\s+)?indisponible|temporairement\s+indisponible|pago\s+(?:temporalmente\s+)?no\s+disponible|temporalmente\s+no\s+disponible)/i;
 
-          const hasContactEmailInput = Array.from(
-            document.querySelectorAll('input[type="email"], input[autocomplete*="email" i], input[name*="email" i]')
-          ).some(isVisible);
+            const unavailableMatch = combinedText.match(OUTAGE_RE);
 
-          const hasPasswordField = Array.from(
-            document.querySelectorAll('input[type="password"]')
-          ).some(isVisible);
+            const hasVisibleBusyOrSpinner = Array.from(
+              document.querySelectorAll(
+                '[aria-busy="true"], [role="progressbar"], [data-loading="true"], .spinner, .loading-spinner, [class*="skeleton" i], [class*="loading-shell" i]'
+              )
+            ).some(isVisible);
 
-          const hasCheckoutSubmitOrPaymentBtn = Array.from(
-            document.querySelectorAll('button, input[type="submit"], [role="button"]')
-          ).some((el) => {
-            if (!isVisible(el)) return false;
-            const txt = (el.innerText || el.value || el.getAttribute("aria-label") || "")
-              .replace(/\s+/g, " ")
-              .trim();
-            return /\b(?:pay now|complete order|place order|continue to shipping|continue to payment|continue to delivery|review order|shop pay|apple pay|google pay|paypal|express checkout)\b/i.test(
-              txt
-            );
-          });
-
-          const bodyText = `${document.title || ""} ${(document.body?.innerText || "").replace(/\s+/g, " ")}`.trim();
-          const hasOrderSummaryText =
-            /\b(?:order summary|subtotal|shipping method|delivery method|payment method|billing address|shipping address|contact information)\b/i.test(
-              bodyText
+            const loadingTextMatch = bodyText.match(
+              /(?:loading\s+checkout|preparing\s+(?:your\s+)?checkout|initializing\s+checkout|redirecting\s+to\s+checkout|checkout\s+is\s+loading|kasse\s+wird\s+geladen|checkout\s+wird\s+geladen|bezahlvorgang\s+wird\s+geladen|bitte\s+warten)/i
             );
 
-          const unavailableMatch = bodyText.match(
-            /\b(?:checkout(?:\s+is)?\s+(?:temporarily\s+)?unavailable|temporarily\s+unavailable|service\s+unavailable|store(?:\s+is)?\s+(?:currently\s+)?unavailable|something\s+went\s+wrong|unexpected\s+error|under\s+maintenance|scheduled\s+maintenance|cannot\s+proceed\s+to\s+checkout|unable\s+to\s+(?:load|process|open)\s+checkout|your\s+cart\s+is\s+empty|cart\s+is\s+empty|no\s+items\s+in\s+(?:your\s+)?cart|page\s+not\s+found|404\s+not\s+found)\b/i
-          );
+            const hasOrderSummaryText =
+              /\b(?:order summary|subtotal|shipping method|delivery method|payment method|billing address|shipping address|contact information|bestellübersicht|zwischensumme|versandart|zahlungsmethode|lieferadresse)\b/i.test(
+                bodyText
+              );
 
-          const hasPositiveCheckoutEvidence = Boolean(
-            hasExplicitCheckoutControl ||
-              (hasContactEmailInput && !hasPasswordField && (hasOrderSummaryText || hasCheckoutSubmitOrPaymentBtn)) ||
-              (hasCheckoutSubmitOrPaymentBtn && hasOrderSummaryText)
-          );
+            const hasUsableControls = Boolean(
+              hasUsableCheckoutInput ||
+                hasVisiblePaymentControl ||
+                (hasUsableContactEmailInput &&
+                  !hasPasswordField &&
+                  (hasOrderSummaryText || hasUsableCheckoutActionBtn)) ||
+                (hasUsableCheckoutActionBtn && hasOrderSummaryText)
+            );
 
-          return {
-            productStillOnScreen: hasVisibleProductForm && !hasExplicitCheckoutControl,
-            unavailableReason: unavailableMatch ? unavailableMatch[0] : "",
-            hasPositiveCheckoutEvidence,
-          };
-        })
-        .catch(() => ({
-          productStillOnScreen: false,
-          unavailableReason: "",
-          hasPositiveCheckoutEvidence: false,
-        }));
+            const loadingShellActive = Boolean(
+              hasVisibleBusyOrSpinner || (loadingTextMatch && !hasUsableControls)
+            );
+
+            return {
+              productStillOnScreen: hasVisibleProductForm && !hasUsableControls,
+              unavailableReason: unavailableMatch ? unavailableMatch[0] : "",
+              loadingShellActive,
+              loadingReason: loadingTextMatch
+                ? loadingTextMatch[0]
+                : hasVisibleBusyOrSpinner
+                  ? "aria-busy / loading indicator active"
+                  : "",
+              hasUsableControls,
+            };
+          })
+          .catch(() => ({
+            productStillOnScreen: false,
+            unavailableReason: "",
+            loadingShellActive: false,
+            loadingReason: "",
+            hasUsableControls: false,
+          }));
+
+      let domInspection = await inspectCheckoutDom();
+      // Give legitimate SPA checkouts up to 1.2s to hydrate out of an initial loading shell
+      if (
+        !domInspection.productStillOnScreen &&
+        !domInspection.unavailableReason &&
+        (domInspection.loadingShellActive || !domInspection.hasUsableControls)
+      ) {
+        const settleStart = Date.now();
+        while (Date.now() - settleStart < 1200) {
+          await page.waitForTimeout(150);
+          domInspection = await inspectCheckoutDom();
+          if (
+            domInspection.unavailableReason ||
+            (domInspection.hasUsableControls && !domInspection.loadingShellActive)
+          ) {
+            break;
+          }
+        }
+      }
 
       if (domInspection.productStillOnScreen) {
         return {
@@ -1439,7 +1528,8 @@ async function tryCheckoutInitiation(page) {
           method: "Blocked by OTP / Login gate on checkout route",
         };
       }
-      if (domInspection.unavailableReason && !domInspection.hasPositiveCheckoutEvidence) {
+      // Active error/outage ALWAYS takes precedence over any retained container or partial DOM!
+      if (domInspection.unavailableReason) {
         return {
           attempted: true,
           confirmed: false,
@@ -1450,7 +1540,8 @@ async function tryCheckoutInitiation(page) {
           method: `Checkout unavailable (${domInspection.unavailableReason})`,
         };
       }
-      if (!domInspection.hasPositiveCheckoutEvidence) {
+      // Active loading shell ALWAYS takes precedence over a bare container!
+      if (domInspection.loadingShellActive) {
         return {
           attempted: true,
           confirmed: false,
@@ -1458,27 +1549,52 @@ async function tryCheckoutInitiation(page) {
           httpStatus: checkoutNavTerminalStatus,
           gate: "",
           url: "",
-          method: "Checkout route loaded without a rendered checkout view",
+          method: `Checkout stuck in loading shell (${domInspection.loadingReason || "no usable controls rendered"})`,
+        };
+      }
+      if (!domInspection.hasUsableControls) {
+        return {
+          attempted: true,
+          confirmed: false,
+          state: "failed",
+          httpStatus: checkoutNavTerminalStatus,
+          gate: "",
+          url: "",
+          method: "Checkout route loaded without usable checkout controls",
         };
       }
     } else {
-      // Check if an unmistakable embedded checkout shell opened (never confuse a product page for checkout!)
+      // Check if an unmistakable embedded checkout shell with USABLE controls opened (never bare containers!)
       try {
         reachedCheckoutComponent = await page.evaluate(() => {
           const isVisible = (el) => {
+            if (!el || el.closest('[aria-hidden="true"], [inert], [hidden]')) return false;
             const st = window.getComputedStyle(el);
             const r = el.getBoundingClientRect();
             return st.display !== "none" && st.visibility !== "hidden" && r.width > 12 && r.height > 12;
           };
+          const isUsable = (el) =>
+            isVisible(el) &&
+            !el.disabled &&
+            el.getAttribute("aria-disabled") !== "true" &&
+            !el.closest('fieldset[disabled], [aria-busy="true"]');
           const hasProductForm = Array.from(
             document.querySelectorAll('form[action*="/cart/add"], button[name="add"]')
           ).some(isVisible);
           if (hasProductForm) return false;
+          const bodyTxt = (document.body?.innerText || "").replace(/\s+/g, " ");
+          if (
+            /(?:temporarily\s+unavailable|nicht\s+verfügbar|loading\s+checkout|kasse\s+wird\s+geladen|something\s+went\s+wrong)/i.test(
+              bodyTxt
+            )
+          ) {
+            return false;
+          }
           return Array.from(
             document.querySelectorAll(
-              '#checkout-main, [data-testid*="checkout-form" i], input[autocomplete="shipping street-address"], input[name*="checkout[email]"]'
+              'input[autocomplete="shipping street-address"], input[name*="checkout[email]"], input[name*="checkout[shipping"], iframe[src*="card-fields" i]'
             )
-          ).some(isVisible);
+          ).some(isUsable);
         });
       } catch {}
     }

@@ -172,7 +172,12 @@ export async function deliverWarmJobResult({
     };
   }
 
-  const acceptedRevision = phase1?.data?.completedAt || null;
+  const acceptedRevision = phase1?.data?.completedAt
+    ? (() => {
+        const ms = Date.parse(String(phase1.data.completedAt));
+        return Number.isFinite(ms) ? new Date(ms).toISOString() : String(phase1.data.completedAt);
+      })()
+    : null;
 
   // Phase 2: Async Proof Card PNG off the user's critical wait (bound to accepted report revision!)
   // Isolate PNG rendering failures from scan completion so an image error never fails an accepted report!

@@ -79,6 +79,7 @@ export function getLocalSqlite(): DatabaseSync {
       id TEXT PRIMARY KEY,
       store_id TEXT REFERENCES stores(id) ON DELETE SET NULL,
       user_id TEXT REFERENCES profiles(id) ON DELETE SET NULL,
+      is_private INTEGER NOT NULL DEFAULT 0,
       requester_ip TEXT,
       retest_of_scan_id TEXT,
       execution_mode TEXT NOT NULL DEFAULT 'ondemand' CHECK (execution_mode IN ('ondemand','scheduled')),
@@ -168,6 +169,7 @@ export function getLocalSqlite(): DatabaseSync {
 
   // Non-destructive column migrations for pre-existing local SQLite files
   const migrations = [
+    "ALTER TABLE scans ADD COLUMN is_private INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE scans ADD COLUMN requester_ip TEXT",
     "ALTER TABLE scans ADD COLUMN retest_of_scan_id TEXT",
     "ALTER TABLE scans ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'ondemand'",

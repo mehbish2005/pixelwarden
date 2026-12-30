@@ -60,8 +60,16 @@ async function signedPostJson(endpointPath, bodyObj, maxAttempts = 3) {
         }
       }
       lastErr = new Error(`HTTP ${res.status} from ${endpointPath}: ${text.slice(0, 200)}`);
+      // Retry only transient 429 / 5xx server failures; fail fast on 4xx client errors
+      const retryable = res.status === 429 || res.status >= 500;
+      if (!retryable) {
+        throw lastErr;
+      }
     } catch (err) {
       lastErr = err;
+      if (err instanceof Error && /^HTTP 4(?!29)\d\d /.test(err.message)) {
+        throw err;
+      }
     }
 
     if (attempt < maxAttempts) {
@@ -241,7 +249,13 @@ async function executeSingleJob(job) {
 
     // Phase 2: Render & upload Proof Card PNG AFTER server saves final verdict + baseline findings!
     // Every PNG is keyed strictly by scanId and rendered with server-authoritative `finalCriticalBugs` + `coverage`.
+    // Failures persist `proofStatus="failed"` on the report AND exit non-zero in CI so a green workflow NEVER hides missing evidence!
+    let proofAttached = true;
     if (outcome.ok && rec && rec.status === "OK") {
+      proofAttached = false;
+      const acceptedRevision = outcome.res?.completedAt
+        ? new Date(outcome.res.completedAt).toISOString()
+        : null;
       try {
         const tPng0 = Date.now();
         const serverAwareRec =
@@ -249,34 +263,44 @@ async function executeSingleJob(job) {
             ? { ...rec, criticalBugs: outcome.res.finalCriticalBugs }
             : rec;
         await renderProofCard(browser, serverAwareRec, pngOut, outcome.res?.coverage || null);
-        if (fs.existsSync(pngOut)) {
-          const buf = fs.readFileSync(pngOut);
-          if (buf.length >= 32 && buf.length <= 2_500_000) {
-            await signedPostJson("/api/webhooks/scan-result", {
-              scanId: job.scanId,
-              storeId: job.storeId || null,
-              domain: job.domain,
-              proofOnly: true,
-              completedAt: outcome.res?.completedAt || null,
-              proofPngBase64: buf.toString("base64"),
-            });
-            console.log(`[ci-runner] Attached async Proof PNG (${safeId}) in ${Date.now() - tPng0}ms`);
-          }
+        if (!fs.existsSync(pngOut)) {
+          throw new Error("Proof PNG file was not written by Chromium renderer.");
         }
+        const buf = fs.readFileSync(pngOut);
+        if (buf.length < 32 || buf.length > 2_500_000) {
+          throw new Error(`Proof PNG size out of bounds (${buf.length} bytes).`);
+        }
+        const proofRes = await signedPostJson("/api/webhooks/scan-result", {
+          scanId: job.scanId,
+          storeId: job.storeId || null,
+          domain: job.domain,
+          proofOnly: true,
+          completedAt: acceptedRevision,
+          proofPngBase64: buf.toString("base64"),
+        });
+        if (!proofRes?.proofAttached) {
+          throw new Error(
+            `Proof PNG webhook returned proofAttached=false (${proofRes?.reason || "unknown"})`
+          );
+        }
+        proofAttached = true;
+        console.log(`[ci-runner] Attached async Proof PNG (${safeId}) in ${Date.now() - tPng0}ms`);
       } catch (pngErr) {
         const pngMsg = pngErr instanceof Error ? pngErr.message : String(pngErr);
-        console.warn("[ci-runner] Non-fatal async Proof PNG error:", pngMsg);
-        // Report PNG failure independently — NEVER overwrite or fail the completed scan!
+        console.error("[ci-runner] Proof PNG attachment failed:", pngMsg);
+        // Persist proof failure independently — NEVER overwrite or fail the completed scan report!
         await signedPostJson("/api/webhooks/scan-result", {
           scanId: job.scanId,
           storeId: job.storeId || null,
           domain: job.domain,
           proofOnly: true,
+          completedAt: acceptedRevision,
           proofError: pngMsg,
         }).catch(() => {});
+        return { ...outcome, ok: false, proofAttached: false, proofError: pngMsg };
       }
     }
-    return outcome;
+    return { ...outcome, proofAttached };
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
     try {
@@ -337,38 +361,53 @@ async function executeBatchedSchedule(jobs) {
           );
           const outcome = await deliverRecordForJob(job, rec);
           if (outcome.ok) {
-            totalOk += 1;
+            let jobFullyOk = true;
             if (rec && rec.status === "OK") {
+              const acceptedRevision = outcome.res?.completedAt
+                ? new Date(outcome.res.completedAt).toISOString()
+                : null;
               try {
                 const serverAwareRec =
                   Array.isArray(outcome.res?.finalCriticalBugs)
                     ? { ...rec, criticalBugs: outcome.res.finalCriticalBugs }
                     : rec;
                 await renderProofCard(browser, serverAwareRec, pngOut, outcome.res?.coverage || null);
-                if (fs.existsSync(pngOut)) {
-                  const buf = fs.readFileSync(pngOut);
-                  if (buf.length >= 32 && buf.length <= 2_500_000) {
-                    await signedPostJson("/api/webhooks/scan-result", {
-                      scanId: job.scanId,
-                      storeId: job.storeId || null,
-                      domain: job.domain,
-                      proofOnly: true,
-                      completedAt: outcome.res?.completedAt || null,
-                      proofPngBase64: buf.toString("base64"),
-                    });
-                  }
+                if (!fs.existsSync(pngOut)) {
+                  throw new Error("Proof PNG file was not written by Chromium renderer.");
+                }
+                const buf = fs.readFileSync(pngOut);
+                if (buf.length < 32 || buf.length > 2_500_000) {
+                  throw new Error(`Proof PNG size out of bounds (${buf.length} bytes).`);
+                }
+                const proofRes = await signedPostJson("/api/webhooks/scan-result", {
+                  scanId: job.scanId,
+                  storeId: job.storeId || null,
+                  domain: job.domain,
+                  proofOnly: true,
+                  completedAt: acceptedRevision,
+                  proofPngBase64: buf.toString("base64"),
+                });
+                if (!proofRes?.proofAttached) {
+                  throw new Error(
+                    `Scheduled Proof PNG webhook returned proofAttached=false (${proofRes?.reason || "unknown"})`
+                  );
                 }
               } catch (pngErr) {
+                jobFullyOk = false;
                 const pngMsg = pngErr instanceof Error ? pngErr.message : String(pngErr);
-                console.warn(`[ci-runner] Non-fatal scheduled Proof PNG error for ${job.domain}:`, pngMsg);
+                console.error(`[ci-runner] Scheduled Proof PNG attachment failed for ${job.domain}:`, pngMsg);
                 await signedPostJson("/api/webhooks/scan-result", {
                   scanId: job.scanId,
                   storeId: job.storeId || null,
                   domain: job.domain,
                   proofOnly: true,
+                  completedAt: acceptedRevision,
                   proofError: pngMsg,
                 }).catch(() => {});
               }
+            }
+            if (jobFullyOk) {
+              totalOk += 1;
             }
           }
         } catch (err) {

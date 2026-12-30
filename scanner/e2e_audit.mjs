@@ -42,7 +42,7 @@ async function launchBrowser() {
   }
 }
 
-test("Enterprise Real-Chromium E2E Audit: 22 production & planted-fault storefront fixtures", { timeout: 300_000 }, async (t) => {
+test("Enterprise Real-Chromium E2E Audit: 25 production & planted-fault storefront fixtures", { timeout: 360_000 }, async (t) => {
   const browser = await launchBrowser();
 
   try {
@@ -1462,6 +1462,243 @@ test("Enterprise Real-Chromium E2E Audit: 22 production & planted-fault storefro
         const pngHtml = buildProofCardHtml(res);
         assert.ok(pngHtml.includes('<div class="warn-box">') && !pngHtml.includes('<div class="pass-box">'));
         assert.ok(pngHtml.includes("Failed / Unavailable"));
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 23 (P0): Retained #checkout-main LOADING SHELL firing begin_checkout MUST NEVER earn Full Funnel Verified!
+    // -------------------------------------------------------------------------
+    await t.test("23. Seeded P0 fault: Retained #checkout-main loading shell firing begin_checkout MUST stay partial (NEVER Full Funnel Verified)", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 231, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/checkout") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><head><title>Checkout</title></head><body>
+            <main id="checkout-main" aria-busy="true">
+              <div role="progressbar" class="loading-spinner">Loading checkout...</div>
+              <form action="/checkout"><input type="email" name="checkout[email]" disabled /></form>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-LOADSHELL&en=begin_checkout&epn.value=110&cu=USD&gcd=13r3r3r3r5');
+            </script>
+          </body></html>`);
+          return;
+        }
+        if (u.pathname === "/products/loading-co") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'loadshell.myshopify.com' };</script>
+            <main>
+              <form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form>
+              <a id="co-link" href="/checkout" style="display:none;">Proceed to Checkout</a>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-LOADSHELL&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              fetch('/g/collect?v=2&tid=G-LOADSHELL&en=view_item&epn.value=110&cu=USD&gcd=13r3r3r3r5');
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-LOADSHELL&en=add_to_cart&epn.value=110&cu=USD&gcd=13r3r3r3r5');
+                document.getElementById('co-link').style.display = 'inline-block';
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'loadshell.myshopify.com' };</script>
+          <main><a href="/products/loading-co">Loading Shell $110.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-LOADSHELL&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture23", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.atcConfirmed, true);
+        assert.equal(res.checkoutAttempted, true);
+        assert.equal(res.checkoutConfirmed, false, "Loading shell inside #checkout-main MUST NOT confirm checkout");
+        assert.equal(res.checkoutState, "failed");
+        const cov = evaluateResultCoverage(res);
+        assert.equal(cov.verdict, "partial");
+        assert.match(cov.headline, /CHECKOUT FAILED TO LOAD/i);
+        assert.ok(!/FULL FUNNEL VERIFIED/i.test(cov.headline));
+        const pngHtml = buildProofCardHtml(res);
+        assert.ok(pngHtml.includes('<div class="warn-box">') && !pngHtml.includes('<div class="pass-box">'));
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 24 (P0): Retained #checkout-main ENGLISH OUTAGE firing begin_checkout MUST NEVER earn Full Funnel Verified!
+    // -------------------------------------------------------------------------
+    await t.test("24. Seeded P0 fault: Retained #checkout-main English outage firing begin_checkout MUST stay partial (NEVER Full Funnel Verified)", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 241, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/checkout") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><head><title>Checkout</title></head><body>
+            <main id="checkout-main">
+              <div role="alert" class="checkout-error">Checkout temporarily unavailable. Something went wrong.</div>
+              <form action="/checkout"><input type="email" name="checkout[email]" /></form>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-ENOUTAGE&en=begin_checkout&epn.value=120&cu=USD&gcd=13r3r3r3r5');
+            </script>
+          </body></html>`);
+          return;
+        }
+        if (u.pathname === "/products/en-outage") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(`<!doctype html><html><body>
+            <script>window.Shopify = { shop: 'enoutage.myshopify.com' };</script>
+            <main>
+              <form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form>
+              <a id="co-link" href="/checkout" style="display:none;">Proceed to Checkout</a>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-ENOUTAGE&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              fetch('/g/collect?v=2&tid=G-ENOUTAGE&en=view_item&epn.value=120&cu=USD&gcd=13r3r3r3r5');
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-ENOUTAGE&en=add_to_cart&epn.value=120&cu=USD&gcd=13r3r3r3r5');
+                document.getElementById('co-link').style.display = 'inline-block';
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><html><body>
+          <script>window.Shopify = { shop: 'enoutage.myshopify.com' };</script>
+          <main><a href="/products/en-outage">English Outage $120.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-ENOUTAGE&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture24", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.atcConfirmed, true);
+        assert.equal(res.checkoutAttempted, true);
+        assert.equal(res.checkoutConfirmed, false, "Active English outage inside #checkout-main MUST override container & form inputs");
+        assert.equal(res.checkoutState, "failed");
+        const cov = evaluateResultCoverage(res);
+        assert.equal(cov.verdict, "partial");
+        assert.match(cov.headline, /CHECKOUT FAILED TO LOAD/i);
+        assert.ok(!/FULL FUNNEL VERIFIED/i.test(cov.headline));
+        const pngHtml = buildProofCardHtml(res);
+        assert.ok(pngHtml.includes('<div class="warn-box">') && !pngHtml.includes('<div class="pass-box">'));
+      } finally {
+        server.close();
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // FIXTURE 25 (P0): Retained #checkout-main GERMAN OUTAGE firing begin_checkout MUST NEVER earn Full Funnel Verified!
+    // -------------------------------------------------------------------------
+    await t.test("25. Seeded P0 fault: Retained #checkout-main German outage firing begin_checkout MUST stay partial (NEVER Full Funnel Verified)", async () => {
+      const { server, baseUrl } = await startFixtureServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/g/collect") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cart/add.js" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 251, quantity: 1 }));
+          return;
+        }
+        if (u.pathname === "/checkout") {
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+          res.end(`<!doctype html><html lang="de"><head><meta charset="utf-8" /><title>Kasse</title></head><body>
+            <main id="checkout-main">
+              <div role="alert">Kasse vorübergehend nicht verfügbar. Bitte versuchen Sie es später erneut.</div>
+              <form action="/checkout"><input type="email" name="checkout[email]" /></form>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-DEOUTAGE&en=begin_checkout&epn.value=89&cu=EUR&gcd=13r3r3r3r5');
+            </script>
+          </body></html>`);
+          return;
+        }
+        if (u.pathname === "/products/de-outage") {
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+          res.end(`<!doctype html><html lang="de"><body>
+            <script>window.Shopify = { shop: 'deoutage.myshopify.com' };</script>
+            <main>
+              <form action="/cart/add" id="f"><button type="submit" name="add">Add to Cart</button></form>
+              <a id="co-link" href="/checkout" style="display:none;">Proceed to Checkout</a>
+            </main>
+            <script>
+              fetch('/g/collect?v=2&tid=G-DEOUTAGE&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));
+              fetch('/g/collect?v=2&tid=G-DEOUTAGE&en=view_item&epn.value=89&cu=EUR&gcd=13r3r3r3r5');
+              document.getElementById('f').addEventListener('submit', async (ev) => {
+                ev.preventDefault();
+                await fetch('/cart/add.js', { method: 'POST', body: '{}' });
+                fetch('/g/collect?v=2&tid=G-DEOUTAGE&en=add_to_cart&epn.value=89&cu=EUR&gcd=13r3r3r3r5');
+                document.getElementById('co-link').style.display = 'inline-block';
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html><html lang="de"><body>
+          <script>window.Shopify = { shop: 'deoutage.myshopify.com' };</script>
+          <main><a href="/products/de-outage">German Outage €89.00</a></main>
+          <script>fetch('/g/collect?v=2&tid=G-DEOUTAGE&en=page_view&gcd=13r3r3r3r5&dl=' + encodeURIComponent(location.href));</script>
+        </body></html>`);
+      });
+
+      try {
+        const res = await scanDomain(
+          browser,
+          { domain: "127.0.0.1", targetUrl: `${baseUrl}/`, notes: "fixture25", pinnedProductUrl: "" },
+          { allowLocalhost: true, skipProof: true }
+        );
+        assert.equal(res.atcConfirmed, true);
+        assert.equal(res.checkoutAttempted, true);
+        assert.equal(res.checkoutConfirmed, false, "Active German outage inside #checkout-main MUST override container & form inputs");
+        assert.equal(res.checkoutState, "failed");
+        const cov = evaluateResultCoverage(res);
+        assert.equal(cov.verdict, "partial");
+        assert.match(cov.headline, /CHECKOUT FAILED TO LOAD/i);
+        assert.ok(!/FULL FUNNEL VERIFIED/i.test(cov.headline));
+        const pngHtml = buildProofCardHtml(res);
+        assert.ok(pngHtml.includes('<div class="warn-box">') && !pngHtml.includes('<div class="pass-box">'));
       } finally {
         server.close();
       }

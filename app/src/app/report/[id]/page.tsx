@@ -3,6 +3,7 @@ import { Navbar } from "@/components/Navbar";
 import { Footer } from "@/components/Footer";
 import { ReportClient } from "@/components/ReportClient";
 import {
+  canAccessBaselineForRetest,
   canAccessScanReport,
   getCurrentUser,
   getScanRecord,
@@ -19,9 +20,15 @@ export default async function ReportPage(props: {
   const isPrivateBlocked = Boolean(
     scan && !canAccessScanReport(scan, user?.id, shareToken)
   );
-  const baselineScan =
+  const rawBaselineScan =
     scan && !isPrivateBlocked && scan.retest_of_scan_id
       ? await getScanRecord(scan.retest_of_scan_id)
+      : null;
+  const baselineScan =
+    scan &&
+    rawBaselineScan &&
+    canAccessBaselineForRetest(scan, rawBaselineScan, user?.id, shareToken)
+      ? rawBaselineScan
       : null;
   const safeScan = scan && !isPrivateBlocked ? toPublicScanDto(scan, user?.id) : null;
   const safeBaseline = baselineScan ? toPublicScanDto(baselineScan, user?.id) : null;

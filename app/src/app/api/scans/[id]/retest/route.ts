@@ -1,9 +1,11 @@
 import { NextResponse } from "next/server";
 import {
   canAccessScanReport,
+  createReportShareToken,
   getCurrentUser,
   getMonitoredStoreById,
   getScanRecord,
+  isScanPrivateReport,
 } from "@/lib/data";
 import { enqueueLiveScan } from "@/lib/scan-enqueue";
 import { getClientIp } from "@/lib/security";
@@ -88,12 +90,18 @@ export async function POST(
     // Preserve exact product path & Shopify `?preview_theme_id=...` parameters across 1-click Retests!
     const preservedTargetInput =
       overrideTargetUrl || original.summary?.targetUrl || original.domain;
+    // CRITICAL PRIVACY LIFECYCLE: A retest launched from ANY private report (including a signed-out
+    // visitor using a valid `?share=` link!) MUST inherit privacy & original ownership so it NEVER
+    // turns a private baseline into a public report!
+    const inheritPrivate = isScanPrivateReport(original);
 
     const outcome = await enqueueLiveScan({
       user,
       ip,
       domainInput: preservedTargetInput,
       storeId: linkedStoreId,
+      isPrivate: inheritPrivate,
+      ownerUserId: inheritPrivate ? original.user_id : null,
       pinnedProductUrl: overrideTargetUrl ? null : original.summary?.productUrl || null,
       retestOfScanId: rootIncidentId,
       allowReservedFixRetest: hasReportedIssue,
@@ -118,6 +126,10 @@ export async function POST(
       {
         scan: outcome.scan,
         baselineScanId: rootIncidentId,
+        shareToken:
+          inheritPrivate && outcome.scan
+            ? createReportShareToken(outcome.scan.id)
+            : null,
         runnerMode: outcome.runnerMode,
       },
       { status: 201 }

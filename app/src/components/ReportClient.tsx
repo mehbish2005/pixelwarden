@@ -137,8 +137,12 @@ export function ReportClient({
       return () => clearInterval(interval);
     }
 
-    // Phase 2 async Proof PNG pickup (fast 1s poll for up to 16s after verdict is live)
-    if (scan.status === "completed" && !scan.proof_png_url) {
+    // Phase 2 async Proof PNG pickup (fast 1s poll for up to 16s after verdict is live, stopping immediately if failed)
+    if (
+      scan.status === "completed" &&
+      !scan.proof_png_url &&
+      scan.summary?.proofStatus !== "failed"
+    ) {
       let checks = 0;
       const pngTimer = setInterval(async () => {
         checks += 1;
@@ -153,14 +157,32 @@ export function ReportClient({
           if (!compactRes.ok) return;
           const compact = await compactRes.json();
           if (compact.hasProof && compact.proofPngUrl) {
-            setScan((prev) => ({ ...prev, proof_png_url: String(compact.proofPngUrl) }));
+            setScan((prev) => ({
+              ...prev,
+              proof_png_url: String(compact.proofPngUrl),
+              summary: prev.summary
+                ? { ...prev.summary, proofStatus: "attached", proofError: null }
+                : prev.summary,
+            }));
+            clearInterval(pngTimer);
+          } else if (compact.proofStatus === "failed") {
+            setScan((prev) => ({
+              ...prev,
+              summary: prev.summary
+                ? {
+                    ...prev.summary,
+                    proofStatus: "failed",
+                    proofError: compact.proofError || "Proof PNG failed to attach",
+                  }
+                : prev.summary,
+            }));
             clearInterval(pngTimer);
           }
         } catch {}
       }, 1000);
       return () => clearInterval(pngTimer);
     }
-  }, [isRunning, scan.id, scan.status, scan.proof_png_url]);
+  }, [isRunning, scan.id, scan.status, scan.proof_png_url, scan.summary?.proofStatus]);
 
   function handleCopyLink() {
     if (typeof window === "undefined") return;
@@ -220,7 +242,8 @@ export function ReportClient({
     setRetesting(true);
     setRetestError(null);
     try {
-      const res = await fetch(`/api/scans/${scan.id}/retest`, {
+      const shareQuery = shareToken ? `?share=${encodeURIComponent(shareToken)}` : "";
+      const res = await fetch(`/api/scans/${scan.id}/retest${shareQuery}`, {
         method: "POST",
       });
       const data = await res.json();
@@ -229,7 +252,11 @@ export function ReportClient({
         setRetesting(false);
         return;
       }
-      router.push(`/report/${data.scan.id}`);
+      const nextShare =
+        data.shareToken && !user
+          ? `?share=${encodeURIComponent(String(data.shareToken))}`
+          : "";
+      router.push(`/report/${data.scan.id}${nextShare}`);
     } catch {
       setRetestError("Network error while launching retest.");
       setRetesting(false);
