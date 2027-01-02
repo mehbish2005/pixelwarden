@@ -1209,6 +1209,37 @@ export function evaluateScanCoverage(
     };
   }
 
+  if (checkoutInitiated || cartMutationVerified || productPageVerified) {
+    const reachedLabel = checkoutInitiated
+      ? "CHECKOUT REACHED · NO TRACKING SIGNALS OBSERVED"
+      : cartMutationVerified
+        ? "CART CONFIRMED · NO TRACKING SIGNALS OBSERVED"
+        : "PRODUCT REACHED · NO TRACKING SIGNALS OBSERVED";
+    const reachedSteps: string[] = [];
+    if (productPageVerified) reachedSteps.push("product page");
+    if (cartMutationVerified) reachedSteps.push("confirmed add-to-cart");
+    if (checkoutInitiated) reachedSteps.push("checkout");
+    return {
+      verdict: "unverified",
+      storeHealthStatus: "warn",
+      siteType: "ecommerce",
+      botBlocked: false,
+      homepageLoaded,
+      pixelsDetected: false,
+      primaryPixelsDetected: false,
+      totalTagHitCount: 0,
+      productPageVerified,
+      secondaryPageVerified: false,
+      cartMutationVerified,
+      checkoutInitiated,
+      criticalCount: 0,
+      advisoryCount,
+      missingSteps,
+      headline: reachedLabel,
+      explanation: `PixelWarden verified the storefront funnel (${reachedSteps.join(" -> ")}), but zero accepted GA4, Meta, or ad-pixel network requests were observed in this browser session. Confirm whether tracking tags are installed, gated behind a consent banner, or server-side only.`,
+    };
+  }
+
   return {
     verdict: "unverified",
     storeHealthStatus: "warn",

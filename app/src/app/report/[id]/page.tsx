@@ -5,8 +5,10 @@ import { ReportClient } from "@/components/ReportClient";
 import {
   canAccessBaselineForRetest,
   canAccessScanReport,
+  createReportShareToken,
   getCurrentUser,
   getScanRecord,
+  isScanPrivateReport,
   toPublicScanDto,
 } from "@/lib/data";
 
@@ -32,6 +34,13 @@ export default async function ReportPage(props: {
       : null;
   const safeScan = scan && !isPrivateBlocked ? toPublicScanDto(scan, user?.id) : null;
   const safeBaseline = baselineScan ? toPublicScanDto(baselineScan, user?.id) : null;
+  const ownerShareToken =
+    scan &&
+    user &&
+    scan.user_id === user.id &&
+    isScanPrivateReport(scan)
+      ? createReportShareToken(scan.id)
+      : null;
 
   return (
     <div className="min-h-screen bg-white text-[#0A0A0A]">
@@ -92,6 +101,7 @@ export default async function ReportPage(props: {
             initialBaselineScan={safeBaseline}
             user={user}
             shareToken={shareToken}
+            ownerShareToken={ownerShareToken}
           />
         )}
       </main>

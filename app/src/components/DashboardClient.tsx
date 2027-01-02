@@ -621,11 +621,21 @@ export function DashboardClient({
     }
   }
 
-  function handleCopyShareUrl(scanId: string) {
+  async function handleCopyShareUrl(scanId: string) {
     if (typeof window === "undefined") return;
-    navigator.clipboard
-      ?.writeText(`${window.location.origin}/report/${scanId}`)
-      .catch(() => {});
+    let shareUrl = `${window.location.origin}/report/${encodeURIComponent(scanId)}`;
+    try {
+      const res = await fetch(`/api/scans/${encodeURIComponent(scanId)}/share`, {
+        method: "POST",
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (typeof data?.sharePath === "string" && data.sharePath.startsWith("/")) {
+          shareUrl = `${window.location.origin}${data.sharePath}`;
+        }
+      }
+    } catch {}
+    navigator.clipboard?.writeText(shareUrl).catch(() => {});
     setCopiedId(scanId);
     setTimeout(() => setCopiedId(null), 2000);
   }

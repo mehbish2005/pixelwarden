@@ -9,6 +9,7 @@ import {
 import {
   commitStoreAlertDelivery,
   getMonitoredStoreById,
+  isShopifyPreviewUrl,
   updateScanRecord,
 } from "./data";
 import { sendTransactionalEmail } from "./mailer";
@@ -74,6 +75,13 @@ export async function dispatchLiveScan(params: {
   if (ghToken && ghRepo) {
     await updateScanRecord(params.scanId, { status: "running", storeId: params.storeId });
     try {
+      const hasSensitivePreviewOrPrivate =
+        Boolean(params.storeId) ||
+        isShopifyPreviewUrl(params.targetUrl) ||
+        isShopifyPreviewUrl(params.domain);
+      const safeDispatchDomain = isShopifyPreviewUrl(params.domain)
+        ? "redacted-preview.shopifypreview.com"
+        : params.domain;
       const ghRes = await fetch(
         `https://api.github.com/repos/${ghRepo}/actions/workflows/pixelwarden-scanner.yml/dispatches`,
         {
@@ -88,10 +96,12 @@ export async function dispatchLiveScan(params: {
             ref: process.env.GITHUB_ACTIONS_REF || "main",
             inputs: {
               scan_id: params.scanId,
-              domain: params.domain,
+              domain: safeDispatchDomain,
               store_id: params.storeId || "",
-              pinned_product_url: params.pinnedProductUrl || "",
-              target_url: params.targetUrl || "",
+              pinned_product_url: hasSensitivePreviewOrPrivate
+                ? ""
+                : params.pinnedProductUrl || "",
+              target_url: hasSensitivePreviewOrPrivate ? "" : params.targetUrl || "",
             },
           }),
         }

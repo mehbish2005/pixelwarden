@@ -53,6 +53,7 @@ interface ReportClientProps {
   initialBaselineScan?: ScanRecord | null;
   user: UserProfile | null;
   shareToken?: string | null;
+  ownerShareToken?: string | null;
 }
 
 function formatUtcTimestamp(iso: string, short = false): string {
@@ -87,6 +88,7 @@ export function ReportClient({
   initialBaselineScan = null,
   user,
   shareToken = null,
+  ownerShareToken = null,
 }: ReportClientProps) {
   const router = useRouter();
   const [scan, setScan] = useState<ScanRecord>(initialScan);
@@ -184,9 +186,18 @@ export function ReportClient({
     }
   }, [isRunning, scan.id, scan.status, scan.proof_png_url, scan.summary?.proofStatus]);
 
+  function getShareableReportUrl() {
+    if (typeof window === "undefined") return "";
+    const effectiveToken = shareToken || ownerShareToken;
+    if (effectiveToken) {
+      return `${window.location.origin}/report/${encodeURIComponent(scan.id)}?share=${encodeURIComponent(effectiveToken)}`;
+    }
+    return `${window.location.origin}/report/${encodeURIComponent(scan.id)}`;
+  }
+
   function handleCopyLink() {
     if (typeof window === "undefined") return;
-    navigator.clipboard?.writeText(window.location.href).catch(() => {});
+    navigator.clipboard?.writeText(getShareableReportUrl()).catch(() => {});
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   }
@@ -221,7 +232,7 @@ export function ReportClient({
         ? ["", `Coverage notes: ${cov.missingSteps.join("; ")}`]
         : []),
       "",
-      `Full report & evidence: ${window.location.href}`,
+      `Full report & evidence: ${getShareableReportUrl()}`,
     ];
     navigator.clipboard?.writeText(lines.join("\n")).catch(() => {});
     setCopiedSlack(true);
@@ -230,7 +241,7 @@ export function ReportClient({
 
   function handleCopyDevTicket(bug: TelemetryBug, key: string) {
     if (typeof window === "undefined") return;
-    const ticket = buildDevTicket(scan.domain, bug, window.location.href);
+    const ticket = buildDevTicket(scan.domain, bug, getShareableReportUrl());
     navigator.clipboard?.writeText(ticket).catch(() => {});
     setCopiedBugKey(key);
     setTimeout(() => {

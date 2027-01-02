@@ -442,12 +442,35 @@ async function main() {
 
   if (mode === "single") {
     const scanId = process.env.SCAN_ID || "";
-    const domain = process.env.DOMAIN || "";
-    const storeId = process.env.STORE_ID || null;
-    const pinnedProductUrl = process.env.PINNED_PRODUCT_URL || "";
-    const targetUrl = process.env.TARGET_URL || "";
-    if (!scanId || !domain) {
-      console.error("[ci-runner] --mode=single requires SCAN_ID and DOMAIN.");
+    let domain = process.env.DOMAIN || "";
+    let storeId = process.env.STORE_ID || null;
+    let pinnedProductUrl = process.env.PINNED_PRODUCT_URL || "";
+    let targetUrl = process.env.TARGET_URL || "";
+    if (!scanId) {
+      console.error("[ci-runner] --mode=single requires SCAN_ID.");
+      process.exit(1);
+    }
+    // Hydrate private/preview targetUrl & domain securely via signed API when omitted from public workflow inputs
+    const needsHydration =
+      !domain ||
+      domain.startsWith("redacted-") ||
+      (!targetUrl && (Boolean(storeId) || !domain.includes("."))) ||
+      !targetUrl;
+    if (needsHydration && process.env.APP_URL && process.env.SCANNER_WEBHOOK_SECRET) {
+      try {
+        const job = await signedPostJson("/api/webhooks/scan-job", { scanId });
+        if (job?.ok) {
+          if (job.domain) domain = job.domain;
+          if (job.storeId) storeId = job.storeId;
+          if (job.targetUrl) targetUrl = job.targetUrl;
+          if (job.pinnedProductUrl) pinnedProductUrl = job.pinnedProductUrl;
+        }
+      } catch (err) {
+        console.warn(`[ci-runner] /api/webhooks/scan-job hydrate fallback: ${err.message}`);
+      }
+    }
+    if (!domain || domain.startsWith("redacted-")) {
+      console.error("[ci-runner] Could not resolve real target domain for scanId:", scanId);
       process.exit(1);
     }
     const outcome = await executeSingleJob({ scanId, domain, storeId, pinnedProductUrl, targetUrl });

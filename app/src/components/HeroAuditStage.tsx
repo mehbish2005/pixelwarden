@@ -420,7 +420,7 @@ export function HeroAuditStage() {
                       isBrokenDay ? "text-[#FB7185]" : "text-white"
                     }`}
                   >
-                    {activePoint.reported.toLocaleString()} reported
+                    {activePoint.reported.toLocaleString("en-US")} reported
                   </div>
                 </div>
                 <div className="h-6 w-px bg-[#242424]" />
@@ -429,7 +429,7 @@ export function HeroAuditStage() {
                     Verified carts
                   </div>
                   <div className="font-mono text-[#10B981]">
-                    {activePoint.verified.toLocaleString()}{" "}
+                    {activePoint.verified.toLocaleString("en-US")}{" "}
                     <span
                       className={
                         isBrokenDay ? "text-[#FB7185]" : "text-[#A3A3A3]"

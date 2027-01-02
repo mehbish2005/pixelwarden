@@ -271,16 +271,42 @@ const SENSITIVE_PREVIEW_PARAMS = [
 ];
 
 /**
+ * Detects BOTH query-param Shopify draft previews (`?preview_theme_id=...`, `?pb=...`)
+ * AND Shopify's current visitor preview hostname format (`*.shopifypreview.com`).
+ */
+export function isShopifyPreviewUrl(rawUrl?: string | null): boolean {
+  const input = String(rawUrl || "").trim();
+  if (!input) return false;
+  try {
+    const hasProto = /^https?:\/\//i.test(input);
+    const u = new URL(hasProto ? input : `https://${input}`);
+    const host = u.hostname.toLowerCase();
+    if (host.endsWith(".shopifypreview.com") || host === "shopifypreview.com") {
+      return true;
+    }
+    return Boolean(u.searchParams.get("preview_theme_id") || u.searchParams.get("pb"));
+  } catch {
+    return /\.shopifypreview\.com\b|[?&](?:preview_theme_id|pb)=/i.test(input);
+  }
+}
+
+/**
  * Strips sensitive draft preview query tokens (e.g. Shopify `preview_theme_id`, `pb`, `key`)
- * from URLs before exposing them to non-owner viewers.
+ * AND token-bearing `*.shopifypreview.com` subdomains before exposing URLs to non-owner viewers.
  */
 export function redactPreviewUrlParams(rawUrl: string): string {
   const input = String(rawUrl || "");
-  if (!input || !input.includes("?")) return input;
+  if (!input) return input;
+  const hasPreviewHost = /\.shopifypreview\.com\b/i.test(input);
+  if (!input.includes("?") && !hasPreviewHost) return input;
   try {
     const hasProto = /^https?:\/\//i.test(input);
     const u = new URL(hasProto ? input : `https://${input}`);
     let mutated = false;
+    if (u.hostname.toLowerCase().endsWith(".shopifypreview.com")) {
+      u.hostname = "redacted.shopifypreview.com";
+      mutated = true;
+    }
     for (const p of SENSITIVE_PREVIEW_PARAMS) {
       if (u.searchParams.has(p)) {
         u.searchParams.delete(p);
@@ -290,10 +316,12 @@ export function redactPreviewUrlParams(rawUrl: string): string {
     if (!mutated) return input;
     return hasProto ? u.toString() : `${u.host}${u.pathname}${u.search}`;
   } catch {
-    return input.replace(
-      /([?&](?:preview_theme_id|pb|key|token|_ab|_fd|_sc)=)[^&\s]+/gi,
-      "$1[redacted]"
-    );
+    return input
+      .replace(/[a-z0-9-]+\.shopifypreview\.com/gi, "redacted.shopifypreview.com")
+      .replace(
+        /([?&](?:preview_theme_id|pb|key|token|_ab|_fd|_sc)=)[^&\s]+/gi,
+        "$1[redacted]"
+      );
   }
 }
 
@@ -433,8 +461,13 @@ export function toPublicScanDto(
     url: b.url ? redactPreviewUrlParams(b.url) : b.url,
   }));
 
+  const safeDomain = scan.domain.toLowerCase().endsWith(".shopifypreview.com")
+    ? "redacted.shopifypreview.com"
+    : scan.domain;
+
   return {
     ...scan,
+    domain: safeDomain,
     user_id: null,
     store_id: null,
     proof_png_url: safeProofUrl,
@@ -1182,13 +1215,8 @@ export async function createScanRecord(params: {
     nowMs + (executionMode === "scheduled" ? SCHEDULED_LEASE_MS : ON_DEMAND_LEASE_MS)
   ).toISOString();
 
-  let isPreviewUrl = false;
-  if (params.targetUrl) {
-    try {
-      const u = new URL(params.targetUrl);
-      isPreviewUrl = Boolean(u.searchParams.get("preview_theme_id") || u.searchParams.get("pb"));
-    } catch {}
-  }
+  const isPreviewUrl =
+    isShopifyPreviewUrl(params.targetUrl) || isShopifyPreviewUrl(domain);
 
   // Persist privacy independently of `stores` right at creation so deleting a store
   // (`store_id -> NULL`), failing a scan, or retesting from a shared link can NEVER make a private report public!
@@ -1198,9 +1226,13 @@ export async function createScanRecord(params: {
 
   // Persist initial targetUrl, preview flag, retest launcher & independent privacy inside summary_json right at creation
   let initialSummary: Partial<ScanSummary> | null = null;
-  if (params.targetUrl || isPrivate || params.triggeredByUserId) {
+  if (params.targetUrl || isPreviewUrl || isPrivate || params.triggeredByUserId) {
     initialSummary = {
-      ...(params.targetUrl ? { targetUrl: params.targetUrl, isPreviewUrl } : {}),
+      ...(params.targetUrl
+        ? { targetUrl: params.targetUrl, isPreviewUrl }
+        : isPreviewUrl
+          ? { targetUrl: `https://${domain}`, isPreviewUrl: true }
+          : {}),
       ...(isPrivate ? { isPrivate: true } : {}),
       ...(params.triggeredByUserId ? { triggeredByUserId: params.triggeredByUserId } : {}),
       ga4Ids: [],

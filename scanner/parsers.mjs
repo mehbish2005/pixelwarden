@@ -1949,6 +1949,25 @@ export function evaluateResultCoverage(result = {}) {
     };
   }
 
+  if (checkoutInitiated || cartMutationVerified || productPageVerified) {
+    const reachedLabel = checkoutInitiated
+      ? "CHECKOUT REACHED · NO TRACKING SIGNALS OBSERVED"
+      : cartMutationVerified
+        ? "CART CONFIRMED · NO TRACKING SIGNALS OBSERVED"
+        : "PRODUCT REACHED · NO TRACKING SIGNALS OBSERVED";
+    const reachedSteps = [];
+    if (productPageVerified) reachedSteps.push("product page");
+    if (cartMutationVerified) reachedSteps.push("confirmed add-to-cart");
+    if (checkoutInitiated) reachedSteps.push("checkout");
+    return {
+      verdict: "unverified",
+      headline: reachedLabel,
+      explanation: `Storefront funnel reached (${reachedSteps.join(" -> ")}), but zero accepted GA4, Meta, or ad-pixel requests were observed in this browser session.`,
+      missingSteps,
+      checkoutInitiated,
+    };
+  }
+
   return {
     verdict: "unverified",
     headline: "NOT TESTED · NO PIXELS OR FUNNEL OBSERVED",

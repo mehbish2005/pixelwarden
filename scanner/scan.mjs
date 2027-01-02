@@ -2220,6 +2220,7 @@ async function tryCheckoutInitiation(page) {
 export function redactPreviewParamsInText(input) {
   let s = String(input ?? "");
   if (!s) return s;
+  s = s.replace(/[a-z0-9-]+\.shopifypreview\.com/gi, "redacted.shopifypreview.com");
   s = s.replace(
     /([?&])(?:preview_theme_id|pb|key|token|_ab|_fd|_sc)=[^&#\s"'<>)]*/gi,
     (_match, sep) => (sep === "?" ? "?" : "")
@@ -2399,6 +2400,7 @@ export async function scanDomain(browser, target, opts = {}) {
   const rawTargetUrl = target.targetUrl && /^https?:\/\//i.test(target.targetUrl) ? target.targetUrl : "";
   const homeUrl = rawTargetUrl || `https://${domain}`;
   let previewThemeId = "";
+  let isShopifyPreviewHost = false;
   let targetUrlIsProduct = false;
   try {
     const parsedTarget = new URL(homeUrl);
@@ -2406,9 +2408,12 @@ export async function scanDomain(browser, target, opts = {}) {
       parsedTarget.searchParams.get("preview_theme_id") ||
       parsedTarget.searchParams.get("pb") ||
       "";
+    const h = parsedTarget.hostname.toLowerCase();
+    isShopifyPreviewHost =
+      h.endsWith(".shopifypreview.com") || h === "shopifypreview.com";
     targetUrlIsProduct = /\/products?\/[^/?#]+|\/p\/[^/?#]+|\/item\/[^/?#]+/i.test(parsedTarget.pathname);
   } catch {}
-  const isPreviewUrl = Boolean(previewThemeId);
+  const isPreviewUrl = Boolean(previewThemeId || isShopifyPreviewHost);
   const scannedAt = new Date().toISOString();
   const skipProof = Boolean(opts.skipProof);
   const allowLocalhost = Boolean(opts.allowLocalhost);
@@ -3204,10 +3209,21 @@ export async function scanDomain(browser, target, opts = {}) {
 
         const dlAtc = await readDataLayerEvents(page, dlProd.len);
         dlAtcEvents = dlAtc.events;
-        prodSessionGa4.push(...stageGA4);
-        prodSessionMeta.push(...stageMeta);
-        allGa4.push(...stageGA4);
-        allMeta.push(...stageMeta);
+        // Retain any late product-page events (e.g. view_item / ViewContent) that landed during Stage 3
+        const lateProdGa4 = stageGA4.map((e) =>
+          e.event === "view_item" && productActionId
+            ? { ...e, stage: "product_page", actionId: productActionId }
+            : e
+        );
+        const lateProdMeta = stageMeta.map((e) =>
+          e.event === "ViewContent" && productActionId
+            ? { ...e, stage: "product_page", actionId: productActionId }
+            : e
+        );
+        prodSessionGa4.push(...lateProdGa4);
+        prodSessionMeta.push(...lateProdMeta);
+        allGa4.push(...lateProdGa4);
+        allMeta.push(...lateProdMeta);
         allTikTok.push(...stageTikTok);
         flushStageExtra();
 
@@ -3225,6 +3241,62 @@ export async function scanDomain(browser, target, opts = {}) {
         });
         allCritical.push(...atcAnalysis.criticalBugs);
         allWarnings.push(...atcAnalysis.warnings);
+      } else {
+        // Even when no Add-to-Cart action was triggered, NEVER discard late product-page beacons
+        // (e.g., GA4 view_item returning HTTP 204 at 4.7s while Stage 3 searched for a cart button)!
+        const expectedProdGa4IdsLate = [
+          ...new Set(allGa4.filter((e) => e.deliveryState !== "failed").map((e) => e.tid).filter(Boolean)),
+        ];
+        const expectedProdMetaIdsLate = [
+          ...new Set(allMeta.filter((e) => e.deliveryState !== "failed").map((e) => e.pixelId).filter(Boolean)),
+        ];
+        const missingProdGa4 = expectedProdGa4IdsLate.some(
+          (tid) =>
+            !prodSessionGa4.some((e) => e.tid === tid && e.event === "view_item" && e.deliveryState !== "failed") &&
+            !stageGA4.some((e) => e.tid === tid && e.event === "view_item" && e.deliveryState !== "failed")
+        );
+        const missingProdMeta = expectedProdMetaIdsLate.some(
+          (pid) =>
+            !prodSessionMeta.some((e) => e.pixelId === pid && e.event === "ViewContent" && e.deliveryState !== "failed") &&
+            !stageMeta.some((e) => e.pixelId === pid && e.event === "ViewContent" && e.deliveryState !== "failed")
+        );
+        if (missingProdGa4 || missingProdMeta) {
+          await waitUntilSettled(page, {
+            isReady: () => {
+              const gOk = expectedProdGa4IdsLate.every(
+                (tid) =>
+                  prodSessionGa4.some((e) => e.tid === tid && e.event === "view_item" && e.deliveryState !== "failed") ||
+                  stageGA4.some((e) => e.tid === tid && e.event === "view_item" && e.deliveryState !== "failed")
+              );
+              const mOk = expectedProdMetaIdsLate.every(
+                (pid) =>
+                  prodSessionMeta.some((e) => e.pixelId === pid && e.event === "ViewContent" && e.deliveryState !== "failed") ||
+                  stageMeta.some((e) => e.pixelId === pid && e.event === "ViewContent" && e.deliveryState !== "failed")
+              );
+              return gOk && mOk;
+            },
+            minMs: 300,
+            maxMs: 1400,
+            quietMs: 400,
+            getLastEventAt: () => lastAnalyticsEventAt,
+          });
+        }
+        const lateProdGa4 = stageGA4.map((e) =>
+          e.event === "view_item" && productActionId
+            ? { ...e, stage: "product_page", actionId: productActionId }
+            : e
+        );
+        const lateProdMeta = stageMeta.map((e) =>
+          e.event === "ViewContent" && productActionId
+            ? { ...e, stage: "product_page", actionId: productActionId }
+            : e
+        );
+        prodSessionGa4.push(...lateProdGa4);
+        prodSessionMeta.push(...lateProdMeta);
+        allGa4.push(...lateProdGa4);
+        allMeta.push(...lateProdMeta);
+        allTikTok.push(...stageTikTok);
+        flushStageExtra();
       }
       timingMs.cartMs = Date.now() - tCart0;
 
